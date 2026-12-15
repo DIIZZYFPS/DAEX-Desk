@@ -1,0 +1,4 @@
+.backup/
+__pycache__/
+experiments/fixture/
+experiments/results/*.transcripts.jsonl
