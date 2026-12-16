@@ -85,7 +85,7 @@ export class LineEditor {
   }
 
   /** draw at x,y within width; the cursor blinks while `on` */
-  draw(G: Grid, x: number, y: number, width: number, on: boolean, t: number, colours: { mark: number; text: number; hint: number; dim: number }, hint = "", label = "") {
+  draw(G: Grid, x: number, y: number, width: number, on: boolean, t: number, colours: { mark: number; text: number; hint: number; dim: number }, hint = "", label = "", lead?: { n: number; col: number }) {
     G.str(x, y, "› ", on ? colours.mark : colours.dim)
     G.str(x + 2, y, label, colours.dim)
     const room = Math.max(8, width - 3 - label.length), s = this.text
@@ -98,6 +98,8 @@ export class LineEditor {
     const vis = s.slice(from, from + room - 1), X = x + 2 + label.length
     if (vis) G.str(X, y, vis, colours.text)
     else if (hint) G.str(X + 2, y, hint, colours.hint)
+    // the start of the line in its own colour: a command being typed
+    if (lead) for (let i = from; i < Math.min(lead.n, from + vis.length); i++) G.chr(X + i - from, y, s[i]!, lead.col)
     if (from > 0) G.chr(X - 1, y, "…", colours.dim)
     if (on && t % 1.1 < 0.65) {
       // at the end a thin bar, as drawn; inside the text the letter under it is inverted

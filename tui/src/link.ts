@@ -7,7 +7,10 @@ export interface Link {
   term: string
   truecolor: boolean
   utf8: boolean
-  /** frames a second: while something moves, at rest, and when the window is not looked at */
+  /**
+   * frames a second: while something moves, at rest, and when the window is not looked at.
+   * Locally he rests at 30 too: at 15 his drift steps visibly (frames 67 ms apart), for 4% CPU saved.
+   */
   fps: { live: number; rest: number; blur: number }
   /** bytes a second the drawing may send; frames are spaced out to stay under it */
   budget: number
@@ -22,14 +25,17 @@ export function link(env = process.env): Link {
   const truecolor = /truecolor|24bit/.test(env.COLORTERM ?? "") || term === "kitty" || !!env.OPENTUI_FORCE_TRUECOLOR
   const utf8 = /utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "")
   const kbps = Number(env.DAEX_TUI_KBPS) // an explicit budget wins, in kilobytes a second
+  // an explicit pace wins too: "live,rest,blur" frames a second, e.g. DAEX_TUI_FPS=60,30,2
+  const [live, rest, blur] = (env.DAEX_TUI_FPS ?? "").split(",").map(Number)
   return {
     remote,
     mux,
     term,
     truecolor,
     utf8,
-    fps: remote ? { live: 12, rest: 4, blur: 1 } : { live: 30, rest: 15, blur: 2 },
-    budget: (kbps > 0 ? kbps : remote ? 150 : 2500) * 1000,
+    fps: live! > 0 ? { live: live!, rest: rest! > 0 ? rest! : live!, blur: blur! > 0 ? blur! : 2 } : remote ? { live: 12, rest: 4, blur: 1 } : { live: 30, rest: 30, blur: 2 },
+    // locally the terminal reads from memory: a cap would only cost frames (crop needs ~7 MB/s)
+    budget: kbps > 0 ? kbps * 1000 : remote ? 150_000 : Infinity,
     quant: remote ? 0xf0 : 0xfc,
   }
 }

@@ -254,7 +254,7 @@ function overlay(lines: string[], y: number, w: number) {
     }
   })
 }
-// moving: 30 a second, resting: 15, not looked at: 2 (less over SSH). A frame that would send
+// moving or resting: 30 a second; not looked at: 2 (less over SSH; see link.ts). A frame that would send
 // more than the link's budget delays the next one, so a slow link gets fewer, whole frames.
 const next = (t0: number, bytes: number) => {
   const f = !focused ? L.fps.blur : app.pace() === "live" ? L.fps.live : L.fps.rest

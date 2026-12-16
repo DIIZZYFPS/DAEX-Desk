@@ -6,9 +6,11 @@ import { clamp, hex, plural, shade, wrap } from "./util"
 
 export const WHITE = hex("#d9d6cf"), DIM = hex("#6c6862"), FAINT = hex("#3f3c38"), HINT = hex("#57534d")
 export const SOFT = hex("#a8a49c"), META = hex("#4b4843"), TOOL = hex("#9a958c"), BODY = hex("#c4c0b8")
+/** the full chat's surfaces, a step above the void: your messages, the composer, the side panel */
+export const RAISED = hex("#141416"), FIELD = hex("#0f0f11"), PANEL = hex("#0b0b0d"), WARN = hex("#c9a06a")
 
 export type Entry =
-  | { k: "say"; who: string; text: string; done?: boolean; reason?: string }
+  | { k: "say"; who: string; text: string; done?: boolean; reason?: string; secs?: number }
   | { k: "tool"; who: string; text: string; raw: string; out: string; chars: number }
   | { k: "sys"; who: string; text: string } // stopped, failed, a fresh conversation: shown as text, never as speech
 
@@ -34,6 +36,32 @@ const plain = (s: string) =>
     .replace(/\n{2,}/g, "\n")
     .trim()
 
+/** a reply as prose for the full-width chat: headings, hanging list items, indented code */
+function prose(text: string, width: number, accent: number): [string, number][] {
+  const rows: [string, number][] = []
+  let code = false
+  for (const line of text.split("\n")) {
+    if (/^\s*```/.test(line)) {
+      code = !code
+      continue
+    }
+    if (code) wrap(line, width - 2).forEach((q) => rows.push(["  " + q, TOOL]))
+    else if (/^#{1,6}\s/.test(line)) {
+      if (rows.length && rows.at(-1)![0]) rows.push(["", 0])
+      wrap(line.replace(/^#+\s+/, "").replace(/\*\*|__|`/g, ""), width).forEach((q) => rows.push([q, accent]))
+    } else {
+      const t = line.replace(/\*\*|__|`/g, ""), bullet = /^\s*([-*•]|\d+[.)])\s+/.exec(t)
+      if (bullet) {
+        // a list item hangs under its own text, not under its mark
+        const pad = " ".repeat(bullet[0].length)
+        wrap(t.slice(bullet[0].length), width - pad.length).forEach((q, j) => rows.push([(j ? pad : bullet[0]) + q, WHITE]))
+      } else wrap(t, width).forEach((q) => rows.push([q, WHITE]))
+    }
+  }
+  while (rows.length && !rows.at(-1)![0]) rows.pop()
+  return rows
+}
+
 interface Row {
   who?: string
   s?: string
@@ -41,6 +69,7 @@ interface Row {
   dim?: boolean
   meta?: string
   open?: number
+  read?: boolean // the message was cut: its count opens the full chat there
 }
 
 export interface ChatFrame {
@@ -52,6 +81,23 @@ export interface ChatFrame {
   inputOn: boolean
   hint: string
   status: string
+  model?: string
+  side?: boolean // the side panel is there, and says what the status line would
+  lead?: { n: number; col: number } // a command at the start of the prompt
+}
+
+const ICON: [RegExp, string][] = [[/^(read|open)/, "→"], [/^(list|find|glob|search|grep)/, "✱"], [/note/, "◆"]]
+const icon = (raw: string) => ICON.find(([r]) => r.test(raw))?.[1] ?? "•"
+const took = (s: number) => (s < 60 ? `${Math.max(1, Math.round(s))}s` : `${(s / 60) | 0}m ${String(Math.round(s % 60)).padStart(2, "0")}s`)
+
+interface FRow {
+  s?: string
+  col?: number
+  block?: boolean // your message: a raised block with a bar
+  tool?: string // a step, with its icon
+  foot?: [string, number][]
+  spin?: boolean
+  at?: number
 }
 
 export class Chat {
@@ -60,8 +106,15 @@ export class Chat {
   private lastL = 0
   raw = false
   trace = false
-  drawer = 0 // eased toward trace
+  /** the full chat: every reply whole, steps inline; he moves to the side panel, or leaves if there is no room */
+  full = false // set by the app each frame
+  wants = false // a click asked for the full chat: the app takes it from here
+  side = false
+  drawer = 0 // eased toward the art being gone
   private sel = -1
+  private jump = -1 // a message to bring to the top on the next draw
+  private visible = 10
+  private lastCut = -1 // the latest reply, if it did not fit
   private dscroll = 0
   private drawerRows = 0
   private drawerVisible = 1
@@ -73,7 +126,11 @@ export class Chat {
   clear() {
     this.log = []
     this.scroll = this.dscroll = 0
-    this.sel = -1
+    this.sel = this.jump = this.lastCut = -1
+  }
+  /** the art is gone: a trace, or the full chat without a side panel */
+  get open() {
+    return this.trace || (this.full && !this.side)
   }
   /** the work since the last thing said: [steps, latest phrase] */
   work(): [number, string] {
@@ -86,6 +143,13 @@ export class Chat {
     }
     return [n, text]
   }
+  /** the chat alone, with every reply whole; `at` is brought to the top, else the latest reply that did not fit */
+  openFull(at = this.lastCut) {
+    this.wants = true
+    this.trace = false
+    this.jump = at
+    this.scroll = 0
+  }
   openTrace(at = -1) {
     this.trace = true
     this.sel = at
@@ -96,7 +160,7 @@ export class Chat {
     else this.scroll = Math.max(0, this.scroll + d)
   }
   get pageSize() {
-    return this.trace ? Math.max(3, this.drawerVisible - 2) : 10
+    return this.trace ? Math.max(3, this.drawerVisible - 2) : Math.max(3, this.visible - 2)
   }
 
   /** speech, with the steps before each reply folded into a count */
@@ -114,6 +178,7 @@ export class Chat {
   }
 
   draw(G: Grid, R: Layout, o: ChatFrame) {
+    if (this.full) return this.drawFull(G, R, o)
     const { h } = G, { x, w: cwid } = R.chat!, body = Math.max(16, Math.min(cwid - 12, 68)), L: Row[] = []
     const accent = o.accent
     if (this.raw)
@@ -126,6 +191,7 @@ export class Chat {
       const D = this.digest()
       // the reply you are reading now is shown whole; earlier ones fold, so history stays compact
       const latest = D.findLast(({ m }) => m.k === "say" && m.who !== "you")?.i
+      this.lastCut = -1
       D.forEach(({ m, i, steps }, j) => {
         const same = j > 0 && D[j - 1]!.m.who === m.who && D[j - 1]!.m.k === m.k
         if (j && !same) L.push({}) // a blank row only when the speaker changes
@@ -139,14 +205,16 @@ export class Chat {
         const room = i === latest || m.who === "you" ? LATEST_LINES : OLDER_LINES, cut = all.length > room
         ;(cut ? all.slice(0, room) : all).forEach((q, k) => L.push({ who: k || same ? "" : m.who, s: q, me: m.who === "you" }))
         if (cut) bits.push(`${all.length - room} more lines`)
+        if (cut && i === latest) this.lastCut = i
         if (steps) bits.push(plural(steps, "step"))
         if (m.k === "say" && m.done === false && m.reason) bits.push(UNFINISHED[m.reason] ?? m.reason)
-        if (bits.length) L.push({ meta: bits.join("   "), open: i })
+        if (bits.length) L.push({ meta: bits.join("   "), open: i, read: cut })
       })
     }
     const strip = this.raw ? 0 : 4, bot = h - 5 - strip
     if (this.scroll && L.length > this.lastL) this.scroll += L.length - this.lastL // reading back: what you read stays put
     this.lastL = L.length
+    this.visible = bot - 3
     this.scroll = clamp(this.scroll, 0, Math.max(0, L.length - bot + 4))
     let y = bot - L.length + this.scroll
     if (this.scroll) G.str(x + 10, bot, `${this.scroll} lines newer   PgDn`, accent)
@@ -157,7 +225,8 @@ export class Chat {
         if (q.meta) {
           const s = q.meta.slice(0, body), at = q.open!
           G.str(x + 10, y, s, this.trace && this.sel === at ? accent : META)
-          o.hits.push([x + 10, y, s.length, () => (this.trace && this.sel === at ? (this.trace = false) : this.openTrace(at))])
+          // a cut reply opens to be read; a count of steps opens the work behind it
+          o.hits.push([x + 10, y, s.length, q.read ? () => this.openFull(at) : () => (this.trace && this.sel === at ? (this.trace = false) : this.openTrace(at))])
         }
       }
       y++
@@ -171,16 +240,118 @@ export class Chat {
       G.str(x + 10, r, s, DIM)
       o.hits.push([x, r, 10 + s.length, () => (this.trace ? (this.trace = false) : this.openTrace())])
     }
-    o.editor.draw(G, x, h - 3, cwid, o.inputOn, o.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, o.hint)
+    o.editor.draw(G, x, h - 3, cwid, o.inputOn, o.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, o.hint, "", o.lead)
     G.str(x + 2, h - 2, o.status.slice(0, cwid - 2), FAINT)
     this.drawDrawer(G, R, accent)
   }
+
+  private lastF = 0
+  /**
+   * The full chat, laid out the way terminal agents usually are: your messages as raised blocks with a bar,
+   * replies as prose with their steps inline and a line under each saying who, with what, and how long,
+   * and the prompt in a box at the bottom.
+   */
+  private drawFull(G: Grid, R: Layout, o: ChatFrame) {
+    const { h } = G, { x: X, w: CW } = R.chat!, accent = o.accent, TW = Math.max(16, Math.min(CW - 6, 100))
+    const rows: FRow[] = [], starts: number[] = []
+    let steps = 0
+    this.log.forEach((m, i) => {
+      starts[i] = rows.length
+      if (m.k === "say" && m.who === "you") {
+        if (rows.length) rows.push({})
+        rows.push({ block: true, at: i })
+        wrap(m.text, TW).forEach((q) => rows.push({ block: true, s: q, at: i }))
+        rows.push({ block: true, at: i })
+        steps = 0
+      } else if (m.k === "tool") {
+        if (!steps++) rows.push({})
+        rows.push({ s: m.text, tool: icon(m.raw), at: i })
+      } else if (m.k === "say") {
+        rows.push({})
+        prose(m.text, TW, accent).forEach(([q, col]) => rows.push({ s: q, col }))
+        rows.push({})
+        const foot: [string, number][] = [["▣ ", accent], [m.who === "ICARUS" ? "Icarus" : m.who, accent]]
+        if (o.model) foot.push([` · ${o.model}`, DIM])
+        if (m.secs) foot.push([` · ${took(m.secs)}`, DIM])
+        if (steps) foot.push([` · ${plural(steps, "step")}`, DIM])
+        if (m.done === false && m.reason) foot.push([` · ${UNFINISHED[m.reason] ?? m.reason}`, WARN])
+        rows.push({ foot, at: i })
+        steps = 0
+      } else {
+        rows.push({})
+        rows.push({ s: m.text, col: META, at: i })
+      }
+    })
+    if (o.busy) rows.push({}, { spin: true })
+
+    // rows 1 .. bot-1 hold the conversation; the box below holds the prompt
+    const bot = h - 8, vis = bot - 1
+    if (this.jump >= 0 && starts[this.jump] !== undefined) this.scroll = rows.length - starts[this.jump]! - vis // that message at the top
+    this.jump = -1
+    if (this.scroll && rows.length > this.lastF) this.scroll += rows.length - this.lastF // reading back: what you read stays put
+    this.lastF = rows.length
+    this.visible = vis
+    this.scroll = clamp(this.scroll, 0, Math.max(0, rows.length - vis))
+    let y = bot - rows.length + this.scroll
+    for (const q of rows) {
+      if (y >= 1 && y < bot) {
+        if (q.block) {
+          G.fill(X, X + CW, y, RAISED)
+          G.chr(X, y, "┃", accent, RAISED)
+          if (q.s) G.str(X + 3, y, q.s, WHITE, RAISED)
+          const at = q.at!
+          if (q.s) o.hits.push([X, y, CW, () => this.openTrace(at)])
+        } else if (q.tool) {
+          const at = q.at!, s = q.s!.slice(0, TW - 2)
+          G.chr(X + 3, y, q.tool, DIM)
+          G.str(X + 5, y, s, DIM)
+          o.hits.push([X + 3, y, s.length + 2, () => this.openTrace(at)])
+        } else if (q.foot) {
+          let c = X + 3
+          for (const [s, col] of q.foot) G.str(c, y, s, col), (c += [...s].length)
+          const at = q.at!
+          o.hits.push([X + 3, y, c - X - 3, () => this.openTrace(at)])
+        } else if (q.spin) {
+          // the steps are listed above it as they come: this only says he is still at it
+          G.chr(X + 3, y, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[((o.t * 12) | 0) % 10]!, accent)
+          G.str(X + 5, y, "thinking", DIM)
+        } else if (q.s) G.str(X + 3, y, q.s, q.col ?? WHITE)
+      }
+      y++
+    }
+    if (this.scroll) {
+      const s = "Jump to latest ↓"
+      G.str(X + CW - s.length, bot, s, accent)
+      o.hits.push([X + CW - s.length, bot, s.length, () => (this.scroll = 0)])
+    }
+
+    // the prompt: a box with the bar, and under the line who answers and with what
+    for (let r = h - 7; r <= h - 4; r++) G.fill(X, X + CW, r, FIELD), G.chr(X, r, "┃", accent, FIELD)
+    o.editor.draw(G, X + 2, h - 6, CW - 3, o.inputOn, o.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, o.hint, "", o.lead)
+    G.fill(X, X + CW, h - 6, FIELD)
+    G.str(X + 4, h - 4, "Icarus", accent, FIELD)
+    if (o.model) G.str(X + 12, h - 4, o.model.slice(0, CW - 30), DIM, FIELD)
+    G.str(X + CW - 12, h - 4, "reads only", FAINT, FIELD)
+    G.chr(X, h - 3, "╹", accent)
+    G.str(X + 1, h - 3, "▀".repeat(Math.max(0, CW - 1)), FIELD)
+    // under the box: the status where there is no panel to say it, and the keys
+    const keys: [string, string][] = o.busy ? [["esc", "stop"]] : [["/", "commands"], ["alt+f", "him"], ["alt+t", "every step"]]
+    let kx = X + CW
+    for (const [k, a] of keys.reverse()) {
+      kx -= a.length + k.length + 3
+      G.str(kx, h - 2, k, SOFT)
+      G.str(kx + k.length + 1, h - 2, a, DIM)
+    }
+    if (!o.side) G.str(X + 1, h - 2, o.status.slice(0, Math.max(0, kx - X - 3)), FAINT)
+    this.drawDrawer(G, R, accent)
+  }
+
 
   /** everything, unfiltered. The art gives up its room, and takes it back when you are done reading */
   private drawDrawer(G: Grid, R: Layout, accent: number) {
     if (this.drawer <= 0.5 || !this.trace) return
     const { w, h } = G
-    const X = R.behind ? Math.max(2, w < 110 ? 2 : R.chat!.x + R.chat!.w + 4) : R.x + 2, W2 = w - X - 4
+    const X = this.full ? 4 : R.behind ? Math.max(2, w < 110 ? 2 : R.chat!.x + R.chat!.w + 4) : R.x + 2, W2 = w - X - 4
     G.clearRect(X - 2, 2, w, h)
     const rows: [string, number][] = []
     let start = 0

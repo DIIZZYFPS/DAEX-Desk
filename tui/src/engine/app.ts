@@ -1,12 +1,12 @@
 // The DAEX interface, with no idea what it is drawn on or who answers. It takes a size, a clock,
 // keys, points and agent events, and fills a grid of cells (glyph, foreground, background).
 import { Art, SCHEMES, type Layout } from "./art"
-import { Chat, DIM, FAINT, HINT, WHITE, type Entry, type Hit } from "./chat"
+import { Chat, DIM, FAINT, HINT, PANEL, RAISED, SOFT, WHITE, type Entry, type Hit } from "./chat"
 import type { MapImage } from "./figure"
 import { Grid, type Cells } from "./grid"
 import { LineEditor, type Key } from "./input"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
-import { clamp, hex, ign, numw, ss, wrap } from "./util"
+import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
 
 export type { Config, Machine, Key, Entry }
 
@@ -50,7 +50,19 @@ export interface Remembered {
   started: boolean
   raw: boolean
   mono: boolean
+  him?: boolean // the conversation beside him, instead of the chat
 }
+
+/** the slash commands, as the prompt suggests and completes them */
+export const COMMANDS: { name: string; does: string; alias?: string }[] = [
+  { name: "/new", does: "forget this conversation and start fresh" },
+  { name: "/view", does: "switch between the chat and him  (Alt+F)" },
+  { name: "/settings", does: "how he looks, the model, the folder, the limits" },
+  { name: "/setup", does: "first-time setup again" },
+  { name: "/help", does: "the keys" },
+  { name: "/exit", does: "quit", alias: "/quit" },
+]
+const command = (word: string) => COMMANDS.find((c) => c.name === word || c.alias === word)
 
 const AWAY_MINUTES = 15
 const MONO = hex("#b9b5ad")
@@ -60,7 +72,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   chat.log = log
   let setup: Setup | null = null
   let started = false, mono = false, first = false
-  let busy = false, voiceUntil = -1, flash: [string, number] = ["", -99]
+  let busy = false, voiceUntil = -1, flash: [string, number] = ["", -99], askedAt = 0
+  // during a conversation the chat has the screen and he keeps the side panel; `him` puts him back beside it
+  let him = false
+  let pick = 0, picked = "" // the suggested command under the arrow, for the line it was chosen on
   let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number } = {
     state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8,
   }
@@ -70,11 +85,18 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const folder = () => (cfg?.root ? cfg.root.split("/").filter(Boolean).at(-1) ?? cfg.root : "")
 
   // ---------- layout: where the conversation is and what is left for him ----------
+  const SIDE = 42 // the full chat's side panel, where he stays small; only on windows of 120 and wider
   function layout(): Layout {
     const { w } = G
     if (!setup && (art.draw < 1 || art.fallAmt < 1 || art.hold < 0.9)) return { sp: "rest", chat: null, x: 0, w, behind: false, k: 1 }
-    const sp = !setup && !started ? "rest" : look().space
+    // crop draws him so large that a remote link gets a frame every few seconds: there, he shares
+    const sp = !setup && !started ? "rest" : env.link && look().space === "crop" ? "share" : look().space
     if (sp === "rest") return { sp, chat: null, x: 0, w, behind: false, k: 1 }
+    // the full chat: the conversation takes the width, and he keeps a side panel if there is room for one
+    if (chat.full) {
+      if (chat.side) return { sp, chat: { x: 2, w: w - SIDE - 4 }, x: w - SIDE, w: SIDE, behind: false, k: 0.9 }
+      return { sp, chat: { x: w < 44 ? 1 : 2, w: w - (w < 44 ? 2 : 4) }, x: 0, w, behind: true, k: 1 }
+    }
     if (w < 110) return { sp, chat: { x: 3, w: w - 6 }, x: 0, w, behind: true, k: 1.15 }
     if (sp === "share") {
       const c = clamp(Math.round(w * 0.42), 50, 84)
@@ -86,7 +108,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   // ---------- what he says without a model: written by code from events, so it cannot invent anything ----------
   function greeting(): string {
     if (agent.state === "down" && agent.error) return agent.error
-    if (first && cfg) return `I have you, ${cfg.you}. I can read ${folder()}, and nothing else.`
+    if ((first || !chat.log.length) && cfg) return `I have you, ${cfg.you}. I can read ${folder()}, and nothing else.`
     const asked = chat.log.filter((m) => m.k === "say" && m.who === "you").length
     if (asked && !started) return `${numw(asked)} question${asked > 1 ? "s" : ""} so far. Enter on an empty line shows them.`
     return ""
@@ -100,22 +122,46 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function drawHome() {
     const { w, h } = G, x = Math.max(4, (w >> 1) - 30), g = greeting(), accent = accentNow()
     if (g) wrap(g, 60).forEach((q, i, A) => G.str(x + 2, h - 4 - A.length - 1 + i, q, agent.state === "down" ? hex("#c9a06a") : WHITE))
-    editor.draw(G, x, h - 4, 62, true, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder()}` : "")
+    editor.draw(G, x, h - 4, 62, true, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder()}` : "", "", commandMark(accent))
     G.str(x + 2, h - 2, status().slice(0, 58), FAINT)
+    drawCommands(x, h - 6, accent)
   }
 
   const accentNow = () => (mono ? MONO : SCHEMES[look().scheme]?.ui ?? SCHEMES.ash!.ui)
 
   function drawText(R: Layout) {
-    const { h } = G, accent = accentNow()
-    G.str(4, 1, "ICARUS", accent)
-    if (art.t - flash[1] < 3.5) G.str(R.chat ? R.chat.x + 2 : Math.max(4, (G.w >> 1) - 28), h - 5, flash[0].slice(0, G.w - 8), DIM)
+    const { h } = G, accent = accentNow(), full = chat.full && !!R.chat
+    if (!full) G.str(4, 1, "ICARUS", accent)
+    if (art.t - flash[1] < 3.5) G.str(R.chat ? R.chat.x + (full ? 3 : 2) : Math.max(4, (G.w >> 1) - 28), full ? h - 8 : h - 5, flash[0].slice(0, G.w - 8), DIM)
     if (!R.chat) return drawHome()
     chat.draw(G, R, {
       accent, t: art.t, busy, hits, editor, inputOn: true,
       hint: busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder()}`,
-      status: status(),
+      status: status(), model: cfg?.model, side: full && chat.side, lead: commandMark(accent),
     })
+    if (full && chat.side && !chat.trace) drawSide(accent)
+    if (!chat.trace) drawCommands(R.chat.x, full ? h - 8 : h - 4, accent)
+  }
+
+  /** the side panel: what this conversation is, with him above it, small */
+  function drawSide(accent: number) {
+    const { w, h } = G, x0 = w - SIDE, x = x0 + 2, W = SIDE - 4
+    G.panel = [x0, PANEL]
+    const text = (y: number, s: string, col: number) => (G.fill(x0, w, y, PANEL), G.str(x, y, s.slice(0, W), col, PANEL))
+    const info: [string, number][] = []
+    if (cfg) {
+      const pct = Math.round((agent.tokens / agent.budget) * 100)
+      info.push(["Context", SOFT], [`${agent.tokens.toLocaleString("en-US")} tokens`, DIM], [`${pct}% used of ${agent.budget.toLocaleString("en-US")}`, DIM], ["", 0])
+      info.push(["Model", SOFT], [cfg.model, DIM], ["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
+      if (env.link) info.push(["", 0], ["Link", SOFT], [env.link, DIM])
+    }
+    const y0 = h - 2 - info.length
+    // he keeps to the rows between the words: his dots and the brackets that track him
+    G.clearRect(x0, 0, w, 4)
+    G.clearRect(x0, y0 - 1, w, h)
+    text(1, "ICARUS", accent)
+    text(2, cfg ? env.setup.tilde(cfg.root) : "", FAINT)
+    info.forEach(([s, col], i) => text(y0 + i, s, col))
   }
 
   function frame(T: number): Cells {
@@ -127,7 +173,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     art.want.infer = busy
     art.want.voice = art.t < voiceUntil
     art.update(dt)
-    chat.drawer += ((chat.trace ? 1 : 0) - chat.drawer) * (1 - Math.exp(-dt * 7))
+    // the chat is the conversation's view, unless he was asked back; a click on "more lines" beside him asks for it
+    if (chat.wants) (him = false), (chat.wants = false)
+    chat.full = started && !setup && !him
+    chat.side = chat.full && G.w >= 120
+    chat.drawer += ((chat.open ? 1 : 0) - chat.drawer) * (1 - Math.exp(-dt * 7))
     G.begin(dt)
     const R0 = layout(), e = RS ? 1 - Math.exp(-dt * 5) : 1
     RS = RS ? { x: RS.x + (R0.x - RS.x) * e, w: RS.w + (R0.w - RS.w) * e, k: RS.k + (R0.k - RS.k) * e } : { x: R0.x, w: R0.w, k: R0.k }
@@ -219,11 +269,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function send() {
     const s = editor.text.trim()
     if (!s) {
+      // an empty line: show the conversation again; beside him, the chat at the latest reply that did not fit
       if (!started && chat.log.length) started = true
+      else if (started && him) chat.openFull()
       return
     }
     if (s.startsWith("/")) {
-      const cmd = s.split(/\s+/)[0]!
+      const cmd = command(s.split(/\s+/)[0]!)?.name ?? s.split(/\s+/)[0]!
       if (cmd === "/new") {
         editor.take()
         if (busy) env.stop()
@@ -232,19 +284,26 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/settings") return editor.take(), openSettings()
       if (cmd === "/setup") return editor.take(), openSetup()
-      if (cmd === "/exit" || cmd === "/quit") return env.quit()
+      if (cmd === "/exit") return env.quit()
+      if (cmd === "/view") {
+        editor.take()
+        if (!started) return say("Ask something first: the view is for a conversation.")
+        return toggleView()
+      }
       if (cmd === "/help") {
         editor.take()
-        return say("/new forgets   /settings   /exit   Alt+T everything   Alt+L size   Esc stops or rests")
+        return say("Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands")
       }
-      return say(`${cmd} is not a command. /help lists them.`)
+      return say(`${cmd} is not a command. Type / to see them.`)
     }
     if (busy) return say("Still answering. Esc stops it, and your line waits here.")
     editor.take()
     first = false
     started = true
     chat.scroll = 0
+    if (!him) chat.openFull(-1)
     chat.add({ k: "say", who: "you", text: s })
+    askedAt = env.now()
     busy = true
     env.ask(s)
   }
@@ -260,6 +319,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (e.altKey && k.length === 1) {
       const c = k.toLowerCase()
       if (c === "t") chat.trace ? (chat.trace = false) : chat.openTrace()
+      else if (c === "f" && started) toggleView()
       else if (c === "l" && cfg) {
         cfg.look.space = cfg.look.space === "share" ? "crop" : "share"
         art.resetBoxes()
@@ -274,12 +334,55 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (chat.trace) chat.trace = false
       else if (busy) env.stop()
       else if (editor.text) editor.set("")
-      else started = false // an empty queue gives the art back
+      else started = false // an empty line: back to where it began, him whole and the prompt under him
       return true
+    }
+    // a line that is a command being typed: the arrows choose from the suggestions, Tab completes, Enter runs
+    const sug = suggestions()
+    if (sug.length) {
+      if (k === "ArrowUp" || k === "ArrowDown") return (pick = (pick + (k === "ArrowUp" ? -1 : 1) + sug.length) % sug.length), (picked = editor.text), true
+      if (k === "Tab") return editor.set(sug[pick]!.name), true
+      if (k === "Enter") return editor.set(sug[pick]!.name), send(), true
     }
     if (k === "Enter") return send(), true
     if (k === "Tab") return true
     return editor.press(e)
+  }
+
+  /** the chat, or him with the conversation beside him */
+  function toggleView() {
+    if (him) chat.openFull(-1)
+    else (him = true), (chat.wants = false)
+  }
+
+  /** commands matching a line that is only a command being typed */
+  function suggestions() {
+    const s = editor.text
+    if (!/^\/\S*$/.test(s)) return []
+    if (picked !== s) pick = 0
+    const q = s.toLowerCase(), all = COMMANDS.filter((c) => c.name.startsWith(q) || c.alias?.startsWith(q))
+    pick = Math.min(pick, Math.max(0, all.length - 1))
+    return all.length ? all : COMMANDS.filter((c) => c.name.includes(q.slice(1)))
+  }
+
+  /** the suggestions, as a list over the conversation that ends just above the prompt */
+  function drawCommands(x: number, bottom: number, accent: number) {
+    const sug = suggestions()
+    if (!sug.length) return
+    const W = Math.min(G.w - x - 2, 64), top = bottom - sug.length + 1
+    G.clearRect(x, top, x + W, bottom + 1)
+    sug.forEach((c, i) => {
+      const y = top + i, on = i === pick, bg = on ? shade(accent, 0.32) : RAISED
+      G.fill(x, x + W, y, bg)
+      G.str(x + 2, y, c.name, on ? WHITE : accent, bg)
+      G.str(x + 14, y, c.does.slice(0, W - 16), on ? WHITE : DIM, bg)
+      hits.push([x, y, W, () => (editor.set(c.name), send())])
+    })
+  }
+  /** a known command at the start of the line takes the accent */
+  const commandMark = (accent: number) => {
+    const word = editor.text.match(/^\/\S+/)?.[0]
+    return word && command(word) ? { n: word.length, col: accent } : undefined
   }
 
   // ---------- the agent, as the connector reports it ----------
@@ -305,7 +408,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         break
       case "reply":
         busy = false
-        chat.add({ k: "say", who: "ICARUS", text: ev.text || "(nothing)", done: ev.done, reason: ev.reason })
+        chat.add({ k: "say", who: "ICARUS", text: ev.text || "(nothing)", done: ev.done, reason: ev.reason, secs: askedAt ? (env.now() - askedAt) / 1000 : undefined })
         voiceUntil = art.t + clamp(ev.text.split(/\s+/).length * 0.12, 1.2, 6)
         break
       case "error":
@@ -318,6 +421,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         break
       case "reset":
         chat.clear()
+        first = true
         agent.tokens = 0
         art.want.burn = 0
         started = false
@@ -334,12 +438,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   // ---------- leaving and coming back. He does not stop, so nothing restarts ----------
   function remember(): Remembered {
-    return { at: Date.now(), draft: editor.text, history: editor.history.slice(-100), scroll: chat.scroll, started, raw: chat.raw, mono }
+    return { at: Date.now(), draft: editor.text, history: editor.history.slice(-100), scroll: chat.scroll, started, raw: chat.raw, mono, him }
   }
   function recall(m: Partial<Remembered> | null) {
     editor.history = m?.history ?? []
     mono = !!m?.mono
     chat.raw = !!m?.raw
+    him = !!m?.him
     const away = m?.at ? (Date.now() - m.at) / 60000 : Infinity
     if (away <= AWAY_MINUTES) {
       // a short absence puts you back exactly where you were
@@ -352,7 +457,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   /** how much is moving, so the host knows how often to bother drawing */
   const pace = (): "live" | "rest" =>
-    art.live || setup?.live || busy || art.t - flash[1] < 3.6 || Math.abs(chat.drawer - (chat.trace ? 1 : 0)) > 0.02 || (RS && Math.abs(RS.x - layout().x) > 0.5)
+    art.live || setup?.live || busy || art.t - flash[1] < 3.6 || Math.abs(chat.drawer - (chat.open ? 1 : 0)) > 0.02 || (RS && Math.abs(RS.x - layout().x) > 0.5)
       ? "live"
       : "rest"
 
@@ -404,7 +509,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       return !!setup
     },
     get state() {
-      return { started, busy, setup: !!setup, trace: chat.trace, w: G.w, h: G.h, draw: art.draw, fallAmt: art.fallAmt, hold: art.hold, greeting: greeting() }
+      return { started, busy, setup: !!setup, trace: chat.trace, full: started && !setup && (!him || chat.wants), w: G.w, h: G.h, draw: art.draw, fallAmt: art.fallAmt, hold: art.hold, greeting: greeting() }
     },
   }
 }

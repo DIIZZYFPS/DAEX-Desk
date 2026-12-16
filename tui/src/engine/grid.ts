@@ -51,6 +51,8 @@ export class Grid {
   tc = new Uint16Array(0) // text glyph, 0 = none
   tf = new Uint32Array(0)
   tb = new Int32Array(0)
+  /** columns from `panel[0]` on have this background behind the art too: a side panel. Cleared each frame */
+  panel: [x: number, bg: number] | null = null
   out: Cells = { w: 0, h: 0, ch: new Uint16Array(0), fg: new Uint32Array(0), bg: new Uint32Array(0) }
 
   resize(w: number, h: number, aspect: number) {
@@ -77,6 +79,7 @@ export class Grid {
   }
 
   begin(dt: number) {
+    this.panel = null
     this.kill.fill(0)
     this.cov.fill(0)
     this.mask.fill(0)
@@ -86,6 +89,7 @@ export class Grid {
     this.zb.fill(-9)
     this.occ.fill(-9)
     this.tc.fill(0)
+    this.tb.fill(NONE)
     this.mute.fill(0)
     const fade = 0.78 ** (dt * 60), pL = this.pL // per second, never per frame
     for (let i = 0; i < pL.length; i++)
@@ -155,6 +159,17 @@ export class Grid {
     this.chr(c, d, "┘", col)
   }
 
+  /** a background over [x0, x1) on row r, under any text there and blank where there is none; a cell with its own background keeps it */
+  fill(x0: number, x1: number, r: number, bg: number) {
+    if (r < 0 || r >= this.h) return
+    const w = this.w
+    for (let q = Math.max(0, x0); q < Math.min(w, x1); q++) {
+      const i = r * w + q
+      if (!this.tc[i]) (this.tc[i] = 32), (this.tf[i] = 0)
+      if (this.tb[i]! < 0) this.tb[i] = bg
+    }
+  }
+
   /** clear text and keep the art out of a rectangle */
   clearRect(x0: number, y0: number, x1: number, y1: number) {
     const w = this.w
@@ -172,10 +187,10 @@ export class Grid {
    */
   compose(ramp: number[][], burn: number[], chat: boolean, quant: number): Cells {
     const { out, tc, tf, tb, mask, pL, pM, sum, cnt, hot, kill, mute } = this
-    const n = this.w * this.h
+    const n = this.w * this.h, w = this.w, [px, pb] = this.panel ?? [w, VOID]
     for (let i = 0; i < n; i++) {
       const k = tc[i]!
-      out.bg[i] = k && tb[i]! >= 0 ? tb[i]! : VOID
+      out.bg[i] = k && tb[i]! >= 0 ? tb[i]! : i % w >= px ? pb : VOID
       if (k) {
         out.ch[i] = k
         out.fg[i] = tf[i]!

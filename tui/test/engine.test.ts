@@ -49,7 +49,7 @@ describe("arrival", () => {
     expect(early).toMatch(/[⠁-⣿]/) // dots
     h.key("x")
     const after = h.text(h.step(0.2))
-    expect(after).toContain("ask about project")
+    expect(after).toContain("I have you, tester. I can read project, and nothing else.")
     expect(after).not.toContain("› x")
   })
 
@@ -67,6 +67,7 @@ describe("chat", () => {
     h.step(5)
     h.type("what does harness.py do?")
     h.key("Enter")
+    h.key("f", { altKey: true }) // beside him, not the chat
     expect(h.asked).toEqual(["what does harness.py do?"])
     h.app.onAgent({ type: "ready", restored: 0 })
     h.app.onAgent({ type: "step", name: "read_file", args: '{"path":"harness.py"}', phrase: "reading harness.py", output: "x", chars: 1 })
@@ -91,6 +92,163 @@ describe("chat", () => {
     expect(s).toContain("Row 12") // the latest, to its ceiling
     expect(s).not.toContain("Row 13")
     expect(s).toContain("3 more lines")
+  })
+
+  test("the chat: replies whole with steps inline, him small in a side panel; Alt+F puts him back", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.type("explain it")
+    h.key("Enter")
+    expect(h.app.state.full).toBe(true) // the chat is where a conversation goes
+    h.key("f", { altKey: true })
+    expect(h.app.state.full).toBe(false)
+    h.app.onAgent({ type: "step", name: "read_file", args: "{}", phrase: "reading harness.py", output: "", chars: 0 })
+    h.step(2)
+    const text = "## Overview\nThe harness runs a loop.\n\n- first point that is long enough to wrap onto a second line when the column is narrow, which it is not here but the words go on and on past a hundred columns\n- second\n```\nconst x = 1\n```\n" + Array.from({ length: 30 }, (_, i) => `Paragraph ${i + 1}.`).join("\n")
+    h.app.onAgent({ type: "reply", text, done: true, reason: "answered", turns: 2 })
+    const dots = (o: { ch: Uint16Array; w: number }, from = 0, to = o.w) => o.ch.filter((c, i) => c > 0x2800 && c < 0x2900 && i % o.w >= from && i % o.w < to).length
+    let o = h.step(0.5), s = h.text(o)
+    expect(s).toContain("more lines")
+    // clicking the count opens the full chat at that reply
+    const rows = s.split("\n"), y = rows.findIndex((r) => r.includes("more lines"))
+    h.app.click(rows[y]!.indexOf("more lines"), y)
+    o = h.step(2)
+    s = h.text(o)
+    expect(h.app.state.full).toBe(true)
+    expect(dots(o, 160 - 42)).toBeGreaterThan(30) // he is in the panel
+    expect(dots(o, 0, 160 - 42)).toBe(0) // and only there
+    expect(s).toMatch(/^ {5}Overview/m) // the reply from its top, at the left, heading without its marks
+    expect(s).not.toContain("## Overview")
+    expect(s).not.toContain("```")
+    expect(s).toMatch(/\n {7}const x = 1/) // code, indented
+    expect(s).toMatch(/- first point[^\n]*\n {7}\S/) // a list item hangs under its text
+    expect(s).not.toContain("more lines") // whole
+    expect(s).toContain("→ reading harness.py") // the step, inline
+    for (let i = 0; i < 6; i++) h.key("PageDown")
+    s = h.text(h.step(0.3))
+    expect(s).not.toContain("Jump to latest")
+    expect(s).toMatch(/▣ Icarus · test-model · 2s · 1 step/) // who answered, with what, how long
+    expect(s).toMatch(/┃ › /) // the prompt, in its box
+    expect(s).toContain("Context")
+    // it is still the chat: a question can be asked from it, and Esc stops it before it leaves
+    h.type("and the second point?")
+    h.key("Enter")
+    expect(h.asked.at(-1)).toBe("and the second point?")
+    h.key("Escape")
+    expect(h.calls.at(-1)).toBe("stop")
+    expect(h.app.state.full).toBe(true)
+    h.app.onAgent({ type: "reply", text: "It is short.", done: true, reason: "answered", turns: 1 })
+    s = h.text(h.step(0.5))
+    expect(s).toContain("It is short.")
+    h.key("f", { altKey: true })
+    o = h.step(2)
+    expect(h.app.state.full).toBe(false)
+    expect(h.text(o)).not.toContain("▣ Icarus")
+    expect(dots(o, 0, 100)).toBeGreaterThan(100) // he is back, full size
+    // Enter on an empty line opens it again
+    h.key("Enter")
+    h.step(0.8)
+    expect(h.app.state.full).toBe(true)
+  })
+
+  test("the chat is the default for a conversation; it starts and starts again under him, greeted", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    expect(h.text(h.step(0.1))).toContain("I have you, tester.")
+    h.type("hi")
+    h.key("Enter")
+    h.app.onAgent({ type: "reply", text: "Hello.", done: true, reason: "answered", turns: 1 })
+    let s = h.text(h.step(1.5))
+    expect(h.app.state.full).toBe(true)
+    expect(s).toContain("▣ Icarus")
+    expect(s).not.toContain("I have you")
+    h.type("/new")
+    h.key("Enter")
+    expect(h.calls).toContain("forget")
+    h.app.onAgent({ type: "reset" })
+    s = h.text(h.step(1.5))
+    expect(h.app.state.full).toBe(false)
+    expect(h.app.state.started).toBe(false)
+    expect(s).toContain("I have you, tester.")
+    // the choice of him over the chat is remembered for the next time
+    h.type("again")
+    h.key("Enter")
+    h.key("f", { altKey: true })
+    expect(h.app.remember().him).toBe(true)
+  })
+
+  test("Alt+T in the chat opens every step, over the chat and the panel", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.type("go")
+    h.key("Enter")
+    h.app.onAgent({ type: "step", name: "read_file", args: '{"path":"a.py"}', phrase: "reading a.py", output: "line one", chars: 8 })
+    h.app.onAgent({ type: "reply", text: "Done.", done: true, reason: "answered", turns: 2 })
+    h.step(1)
+    h.key("t", { altKey: true })
+    let s = h.text(h.step(0.8))
+    expect(s).toContain("everything, unfiltered")
+    expect(s).toContain('$ read_file({"path":"a.py"})')
+    expect(s).not.toContain("Context") // the panel gives way
+    h.key("t", { altKey: true })
+    s = h.text(h.step(0.8))
+    expect(s).not.toContain("everything, unfiltered")
+    expect(s).toContain("Context")
+  })
+
+  test("/ suggests commands: arrows choose, Tab completes, Enter runs, a known one is coloured", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.type("hi")
+    h.key("Enter")
+    h.app.onAgent({ type: "reply", text: "Hello.", done: true, reason: "answered", turns: 1 })
+    h.step(1)
+    h.type("/")
+    let o = h.step(0.2), s = h.text(o)
+    for (const c of ["/new", "/view", "/settings", "/setup", "/help", "/exit"]) expect(s).toContain(c)
+    expect(s).toContain("forget this conversation")
+    h.type("se")
+    s = h.text(h.step(0.2))
+    expect(s).toContain("/settings")
+    expect(s).toContain("/setup")
+    expect(s).not.toContain("/new ")
+    h.key("ArrowDown")
+    h.key("Tab")
+    s = h.text(h.step(0.2))
+    expect(s).toMatch(/› \/setup/)
+    // the command takes the accent; plain text does not
+    o = h.step(0.1)
+    const rows = h.text(o).split("\n"), y = rows.findIndex((r) => r.includes("› /setup")), x = rows[y]!.indexOf("/setup")
+    expect(o.fg[y * o.w + x]).toBe(o.fg[y * o.w + x - 2]) // the colour of the › mark, the accent
+    h.key("End")
+    h.type(" now")
+    o = h.step(0.1)
+    expect(o.fg[y * o.w + x + 8]).not.toBe(o.fg[y * o.w + x]) // what follows the command is plain
+    h.key("u", { ctrlKey: true }) // clear the line
+    h.type("/vi")
+    h.key("Enter") // runs the suggestion, though the line is not the whole name
+    expect(h.app.state.full).toBe(false)
+    h.type("hello there")
+    s = h.text(h.step(0.2))
+    expect(s).not.toContain("forget this conversation") // no suggestions for a sentence
+  })
+
+  test("the full chat in a narrow window: no panel, he leaves", () => {
+    const h = harness(CFG, [100, 40])
+    h.app.recall(null)
+    h.step(5)
+    h.type("hi")
+    h.key("Enter")
+    h.app.onAgent({ type: "reply", text: "Hello.", done: true, reason: "answered", turns: 1 })
+    const o = h.step(1.5), s = h.text(o)
+    expect(o.ch.filter((c) => c > 0x2800 && c < 0x2900).length).toBeLessThan(5)
+    expect(s).toContain("▣ Icarus")
+    expect(s).not.toContain("Context") // no panel
+    expect(s).toContain("/tmp/project · test-model") // the status says it instead
   })
 
   test("Alt+T opens everything, unfiltered, and Esc closes it", () => {
