@@ -1,0 +1,165 @@
+// The TUI's side of the event protocol: translation, and the real connector, Portal and
+// agent end to end against a fake model (no model server needed; python3 and websockets are).
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import type { AgentEvent, Config } from "../src/engine/app"
+import { decode, encode, toAgentEvent, type Envelope } from "../src/protocol"
+
+const env = (type: string, data: object, id = 1): Envelope => ({
+  v: 1, id, ts: "2026-12-16T00:00:00Z", stream: "session:s_1", type, data,
+  scope: { conversation: "c_1", visibility: "private" }, actor: { kind: "icarus", name: "Icarus" },
+})
+
+describe("translation", () => {
+  test("each core event becomes the engine's event", () => {
+    expect(toAgentEvent(env("hello", { restored: 4 }))).toEqual({ event: { type: "ready", restored: 4 } })
+    expect(toAgentEvent(env("status", { turn: 1, kind: "thinking", text: "thinking" }))).toEqual({ event: { type: "infer" } })
+    expect(toAgentEvent(env("status", { turn: 1, kind: "tool", text: "reading a.py", tool: { name: "read_file", args: "{}", output: "x", chars: 1 } })))
+      .toEqual({ event: { type: "step", name: "read_file", args: "{}", phrase: "reading a.py", output: "x", chars: 1 } })
+    expect(toAgentEvent(env("status", { turn: 1, kind: "context", text: "", context: { tokens: 5, budget: 10, high: 0.8, trims: 0 } })))
+      .toEqual({ event: { type: "context", tokens: 5, budget: 10, high: 0.8, trims: 0 } })
+    expect(toAgentEvent(env("message.final", { turn: 1, text: "hi", done: true, reason: "answered", turns: 1 })))
+      .toEqual({ event: { type: "reply", text: "hi", done: true, reason: "answered", turns: 1 }, ends: true })
+    expect(toAgentEvent(env("error", { turn: 1, code: "stopped", message: "" }))).toEqual({ event: { type: "stopped" }, ends: true })
+    expect(toAgentEvent(env("error", { turn: 1, code: "model", message: "down" }))).toEqual({ event: { type: "error", message: "down" }, ends: true })
+    expect(toAgentEvent(env("session.reset", { conversation: "c_2" }))).toEqual({ event: { type: "reset" } })
+  })
+  test("fatal, turnless errors and unknown types stay out of the chat", () => {
+    expect(toAgentEvent(env("error", { turn: null, code: "fatal", message: "no agent" }))).toEqual({ fatal: "no agent" })
+    expect("ignored" in toAgentEvent(env("error", { turn: null, code: "protocol", message: "bad line" }))).toBe(true)
+    expect("ignored" in toAgentEvent(env("team.message", {}))).toBe(true)
+  })
+  test("decode takes only v1 envelopes; encode writes v1 client events", () => {
+    expect(decode("not json")).toBeNull()
+    expect(decode(JSON.stringify({ ...env("hello", {}), v: 2 }))).toBeNull()
+    expect(decode(JSON.stringify(env("hello", {})))?.type).toBe("hello")
+    const line = JSON.parse(encode({ type: "message.user", data: { text: "hi", ref: 3 } }))
+    expect(line).toMatchObject({ v: 1, type: "message.user", data: { text: "hi", ref: 3 } })
+    expect(line.id).toBeUndefined()
+  })
+})
+
+describe("connector and Portal", () => {
+  // The fake model: each request takes the next scripted answer, after its delay.
+  const script: { delay: number; text: string }[] = []
+  let server: ReturnType<typeof Bun.serve>
+  let dir: string
+  let agentMod: typeof import("../src/agent")
+  beforeAll(async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        const next = script.shift() ?? { delay: 0, text: "(no script)" }
+        await Bun.sleep(next.delay)
+        return Response.json({
+          choices: [{ message: { role: "assistant", content: next.text }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 5 },
+        })
+      },
+    })
+    dir = mkdtempSync(join(tmpdir(), "daex-proto-"))
+    mkdirSync(join(dir, "project"))
+    writeFileSync(join(dir, "project/a.txt"), "hello\n")
+    // A Portal of its own: its own port, config and state, started by the connector.
+    process.env.XDG_CONFIG_HOME = join(dir, "config")
+    process.env.XDG_STATE_HOME = join(dir, "state")
+    process.env.DAEX_PORTAL_PORT = String(20_000 + Math.floor(Math.random() * 20_000))
+    agentMod = await import("../src/agent")
+  })
+  afterAll(() => {
+    if (agentMod?.startedPortal) process.kill(agentMod.startedPortal, "SIGTERM")
+    server.stop(true)
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  function connect(cursor = false) {
+    const seen: AgentEvent[] = []
+    const cfg: Config = {
+      you: "tester", endpoint: `http://127.0.0.1:${server.port}/v1`, model: "fake", root: join(dir, "project"),
+      budget: 16_000, maxTurns: 5, look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
+    }
+    const conn = new agentMod.AgentConnector(cfg, (e) => seen.push(e), { cursor })
+    const until = async (test: (e: AgentEvent) => boolean, ms = 15_000) => {
+      const end = Date.now() + ms
+      while (Date.now() < end) {
+        const hit = seen.find(test)
+        if (hit) return hit
+        await Bun.sleep(20)
+      }
+      throw new Error(`not seen; saw ${JSON.stringify(seen)}`)
+    }
+    const type = (t: string) => (e: AgentEvent) => e.type === t
+    return { conn, seen, until, type }
+  }
+
+  test("starts the Portal, then a question and its reply", async () => {
+    const { conn, until, type } = connect()
+    await conn.start()
+    expect(await until(type("ready"))).toEqual({ type: "ready", restored: 0 })
+    expect(agentMod.startedPortal).toBeGreaterThan(0)
+    script.push({ delay: 0, text: "Hello back." })
+    await conn.ask("hi")
+    expect(await until(type("reply"))).toMatchObject({ type: "reply", text: "Hello back.", done: true })
+    conn.close()
+  }, 30_000)
+
+  test("a stop reaches the agent mid-request and the question is forgotten", async () => {
+    const { conn, seen, until, type } = connect()
+    await conn.start()
+    await until(type("ready"))
+    script.push({ delay: 4_000, text: "too late" })
+    await conn.ask("slow")
+    await until(type("infer"))
+    const t0 = Date.now()
+    conn.stop()
+    await until(type("stopped"))
+    expect(Date.now() - t0).toBeLessThan(2_000)
+    script.push({ delay: 0, text: "next one" })
+    await conn.ask("again")
+    expect(await until(type("reply"))).toMatchObject({ text: "next one" })
+    expect(seen.filter((e) => e.type === "reply")).toHaveLength(1)
+    conn.close()
+  }, 30_000)
+
+  test("two windows follow one session: each sees the other's questions", async () => {
+    const a = connect(), b = connect()
+    await a.conn.start()
+    await b.conn.start()
+    await a.until(a.type("ready"))
+    await b.until(b.type("ready"))
+    script.push({ delay: 0, text: "for both" })
+    await b.conn.ask("from the other window")
+    expect(await a.until(a.type("asked"))).toEqual({ type: "asked", text: "from the other window" })
+    expect(await a.until(a.type("reply"))).toMatchObject({ text: "for both" })
+    expect(await b.until(b.type("reply"))).toMatchObject({ text: "for both" })
+    expect(b.seen.some((e) => e.type === "asked")).toBe(false) // its own question is not repeated
+    a.conn.close()
+    b.conn.close()
+  }, 30_000)
+
+  test("an answer that finishes while the window is closed is there when it comes back", async () => {
+    const first = connect(true)
+    await first.conn.start()
+    await first.until(first.type("ready"))
+    script.push({ delay: 1_500, text: "answered while you were away" })
+    await first.conn.ask("take your time")
+    await first.until(first.type("infer"))
+    first.conn.close() // the window closes mid-answer
+    await Bun.sleep(2_500)
+    const again = connect(true)
+    await again.conn.start()
+    expect(await again.until((e) => e.type === "reply")).toMatchObject({ text: "answered while you were away" })
+    again.conn.close()
+  }, 30_000)
+
+  test("forget starts a new conversation", async () => {
+    const { conn, until, type } = connect()
+    await conn.start()
+    await until(type("ready"))
+    conn.forget()
+    expect(await until(type("reset"))).toEqual({ type: "reset" })
+    conn.close()
+  }, 30_000)
+})

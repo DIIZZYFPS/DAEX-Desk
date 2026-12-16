@@ -10,9 +10,10 @@ import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
 
 export type { Config, Machine, Key, Entry }
 
-/** what the agent connector reports, as the bridge sends it */
+/** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
   | { type: "ready"; restored: number }
+  | { type: "asked"; text: string } // a question from another device following the session
   | { type: "infer" }
   | { type: "step"; name: string; args: string; phrase: string; output: string; chars: number }
   | { type: "context"; tokens: number; budget: number; high: number; trims: number }
@@ -418,6 +419,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         agent.error = ""
         // the agent remembers nothing: do not show a conversation it cannot continue
         if (!ev.restored && chat.log.length && !busy) chat.clear()
+        break
+      case "asked":
+        started = true
+        chat.add({ k: "say", who: "you", text: ev.text })
         break
       case "infer":
         break

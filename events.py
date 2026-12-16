@@ -1,0 +1,92 @@
+"""The DAEX event protocol, v1 (ADR-0003): the envelope, and the events core and clients send.
+
+The schema in schema/v1/events.json is the source of truth; this module builds events that
+match it. Every event the core sends is an envelope:
+
+    {"v": 1, "id": 7, "ts": "...", "stream": "session:s_1f3a",
+     "scope": {"conversation": "c_9a2", "visibility": "private"},
+     "actor": {"kind": "icarus", "name": "Icarus"}, "type": "status", "data": {...}}
+
+`id` grows by one per event on a stream, so a client can drop repeats. Clients send
+{"v": 1, "type": ..., "data": {...}}; the core numbers only what it sends.
+"""
+
+import json
+import secrets
+import threading
+from datetime import datetime, timezone
+
+V = 1
+
+# Client to core.
+HELLO = "hello"
+MESSAGE_USER = "message.user"
+TURN_CONTROL = "turn.control"
+APPROVAL_DECISION = "approval.decision"
+SESSION_NEW = "session.new"  # DAEX addition: forget the conversation
+# Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
+CONTROL = {TURN_CONTROL, APPROVAL_DECISION}
+CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW}
+
+# Core to client (and message.user, echoed to every connection with the session's turn).
+STATUS = "status"
+MESSAGE_FINAL = "message.final"
+ERROR = "error"
+SESSION_RESET = "session.reset"  # DAEX addition: the conversation was forgotten
+
+ICARUS = {"kind": "icarus", "name": "Icarus"}
+SYSTEM = {"kind": "system", "name": "core"}
+USER = {"kind": "user", "name": "user"}
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(4)}"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class Stream:
+    """Numbers and stamps the events of one session. Safe to use from several threads."""
+
+    def __init__(self, session: str, conversation: str):
+        self.session = session
+        self.conversation = conversation
+        self._next = 1
+        self._lock = threading.Lock()
+
+    def event(self, kind: str, data: dict, actor: dict = ICARUS) -> dict:
+        with self._lock:
+            number, self._next = self._next, self._next + 1
+        return {
+            "v": V,
+            "id": number,
+            "ts": now(),
+            "stream": f"session:{self.session}",
+            "scope": {"conversation": self.conversation, "visibility": "private"},
+            "actor": actor,
+            "type": kind,
+            "data": data,
+        }
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+def parse(line: str) -> dict:
+    """One client event from one line of JSON. Raises ProtocolError if it is not one."""
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise ProtocolError(f"not JSON: {exc.msg}") from exc
+    if not isinstance(event, dict):
+        raise ProtocolError("an event is a JSON object")
+    if event.get("v") != V:
+        raise ProtocolError(f"unsupported version {event.get('v')!r}, expected {V}")
+    if event.get("type") not in CLIENT_TYPES:
+        raise ProtocolError(f"unknown event type {event.get('type')!r}")
+    if not isinstance(event.get("data"), dict):
+        raise ProtocolError("data must be an object")
+    return event

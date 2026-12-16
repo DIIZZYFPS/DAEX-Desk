@@ -1,14 +1,22 @@
-// The agent connector: runs agent_stdio.py and turns its JSON lines into events.
-// The bridge's source is built into the TUI and written next to its state, so a compiled
-// binary carries the bridge it was built with; the agent's own modules are found on disk.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+// The agent connector: follows a session on the Portal (ADR-0003) over its WebSocket, in the
+// DAEX event protocol (protocol.ts), and turns its envelopes into the engine's events.
+// The Portal is started if it is not running: by its systemd unit when one is installed,
+// otherwise as a process of its own, so it outlives this window and answers survive it.
+import { spawn } from "node:child_process"
+import { existsSync, mkdirSync, openSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import BRIDGE from "../../agent_stdio.py" with { type: "text" }
-import { MEMORY_FILE, STATE_DIR, tilde } from "./config"
+import { CONFIG_DIR, readJson, STATE_DIR, tilde, writeJson } from "./config"
 import type { AgentEvent, Config } from "./engine/app"
+import { decode, encode, toAgentEvent, TUI_HELLO, type ClientEvent } from "./protocol"
 
-const MODULES = ["harness.py", "tools.py", "client.py", "daex.py"]
+const MODULES = ["harness.py", "tools.py", "client.py", "daex.py", "events.py", "agent_stdio.py", "portal/__main__.py"]
+const RETRIES = [500, 1_000, 2_000, 4_000] // reconnecting after a drop, in ms
+
+export const portalPort = () => Number(process.env.DAEX_PORTAL_PORT) || 8795
+const CURSOR_FILE = () => join(STATE_DIR, "portal-cursor.json")
+/** the Portal this window started, if it did (tests stop it) */
+export let startedPortal: number | null = null
 
 export interface AgentHome {
   python: string | null
@@ -29,116 +37,175 @@ export async function locateAgent(): Promise<AgentHome> {
   return { python, dir, problem: "" }
 }
 
-/** the bridge, written out once per version so python can run it */
-function bridgeScript(): string {
-  const file = join(STATE_DIR, "agent_stdio.py")
-  let current = ""
+async function healthy(port: number): Promise<boolean> {
   try {
-    current = readFileSync(file, "utf8")
-  } catch {}
-  if (current !== BRIDGE) {
-    mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
-    writeFileSync(file, BRIDGE, { mode: 0o600 })
+    const r = await fetch(`http://127.0.0.1:${port}/v1/health`, { signal: AbortSignal.timeout(1_500) })
+    return r.ok
+  } catch {
+    return false
   }
-  return file
 }
 
-type Proc = ReturnType<typeof Bun.spawn>
+/** The Portal's port and token, starting the Portal first if it is not running. */
+export async function ensurePortal(): Promise<{ port: number; token: string } | { problem: string }> {
+  const port = portalPort()
+  if (!(await healthy(port))) {
+    const home = await locateAgent()
+    if (home.problem) return { problem: home.problem }
+    const unit = Bun.spawnSync(["systemctl", "--user", "cat", "daex-portal.service"], { stdout: "ignore", stderr: "ignore" })
+    if (unit.exitCode === 0 && !process.env.DAEX_PORTAL_PORT) {
+      Bun.spawnSync(["systemctl", "--user", "start", "daex-portal.service"])
+    } else {
+      mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
+      const out = openSync(join(STATE_DIR, "portal.log"), "a", 0o600)
+      const child = spawn(home.python!, ["-m", "portal", "serve", "--port", String(port)], {
+        cwd: home.dir!, detached: true, stdio: ["ignore", out, out],
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+      })
+      child.unref()
+      startedPortal = child.pid ?? null
+    }
+    let up = false
+    for (let i = 0; i < 60 && !up; i++) {
+      await Bun.sleep(250)
+      up = await healthy(port)
+    }
+    if (!up) return { problem: `the Portal did not start on port ${port}; see ${tilde(join(STATE_DIR, "portal.log"))}` }
+  }
+  try {
+    return { port, token: readFileSync(join(CONFIG_DIR, "portal-token"), "utf8").trim() }
+  } catch {
+    return { problem: `no Portal token in ${tilde(join(CONFIG_DIR, "portal-token"))}` }
+  }
+}
+
+interface Cursor {
+  root: string
+  session: string
+  last: number
+}
 
 export class AgentConnector {
-  private proc: Proc | null = null
+  private ws: WebSocket | null = null
   private ready = false
+  private closing = false
   private busy = false
-  private id = 0
-  private queue: string[] = [] // lines sent before the bridge said it was ready
-  private stderr: string[] = []
-  private fatal = ""
+  private ref = 0
+  private asked = new Set<number>() // refs of questions sent, not yet numbered by the session
+  private mine = new Set<number>() // the session's turns for questions from this window
+  private current: number | null = null // the turn of the latest question from here
+  private queue: string[] = [] // events sent before the Portal said hello back
+  private notes: string[] = [] // protocol complaints that belong to no turn
+  private connection = ""
+  private session = ""
+  private stream = ""
+  private lastId = 0 // events are numbered per stream; a repeat is dropped
+  private retry = 0
+  private since: number | undefined // what the hello asked to catch up from
 
   constructor(
     private cfg: Config,
     private onEvent: (e: AgentEvent) => void,
-    private opts: { memory?: string | null } = {},
+    private opts: { cursor?: boolean } = {},
   ) {}
 
   get alive() {
-    return !!this.proc && this.proc.exitCode === null
+    return !!this.ws && this.ws.readyState <= WebSocket.OPEN
   }
 
   async start() {
     if (this.alive) return
-    const home = await locateAgent()
-    if (home.problem) return this.onEvent({ type: "down", message: `The agent cannot start: ${home.problem}.` })
-    this.ready = false
-    this.fatal = ""
-    this.stderr = []
-    const c = this.cfg, memory = this.opts.memory === undefined ? MEMORY_FILE : this.opts.memory
-    const args = [home.python!, "-u", bridgeScript(), "--root", c.root, "--endpoint", c.endpoint, "--budget", String(c.budget), "--max-turns", String(c.maxTurns)]
-    if (memory) args.push("--memory", memory)
-    const proc = Bun.spawn(args, {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env, DAEX_AGENT_DIR: home.dir!, PYTHONDONTWRITEBYTECODE: "1" },
-    })
-    this.proc = proc
-    this.read(proc.stdout as ReadableStream<Uint8Array>, (line) => this.line(line))
-    this.read(proc.stderr as ReadableStream<Uint8Array>, (line) => {
-      this.stderr.push(line)
-      if (this.stderr.length > 20) this.stderr.shift()
-    })
-    proc.exited.then((code) => {
-      if (this.proc !== proc) return // replaced on purpose
-      this.proc = null
-      const why = this.fatal || this.stderr.filter((l) => l.trim()).at(-1) || `it exited with ${code}`
-      const was = this.busy
-      this.busy = false
-      this.onEvent({ type: "down", message: was ? `The agent stopped while answering: ${why}` : `The agent is not running: ${why}` })
-    })
+    this.closing = false
+    const portal = await ensurePortal()
+    if ("problem" in portal) return this.onEvent({ type: "down", message: `The agent cannot start: ${portal.problem}.` })
+    this.open(portal.port, portal.token)
   }
 
-  private async read(stream: ReadableStream<Uint8Array>, each: (line: string) => void) {
-    const dec = new TextDecoder()
-    let buf = ""
-    try {
-      for await (const chunk of stream) {
-        buf += dec.decode(chunk, { stream: true })
-        let i
-        while ((i = buf.indexOf("\n")) >= 0) {
-          each(buf.slice(0, i))
-          buf = buf.slice(i + 1)
-        }
+  private open(port: number, token: string, fresh = false) {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/stream`, { headers: { Authorization: `Bearer ${token}` } } as any)
+    this.ws = ws
+    this.ready = false
+    ws.onopen = () => {
+      // Follow where this window left off: the same session, from the last event it saw.
+      const saved = this.opts.cursor === false || fresh ? null : readJson<Cursor>(CURSOR_FILE())
+      const resume = this.session ? { session: this.session, since: this.lastId }
+        : saved && saved.root === this.cfg.root ? { session: saved.session, since: saved.last } : {}
+      const c = this.cfg
+      this.since = "since" in resume ? resume.since : undefined
+      ws.send(encode({ type: "hello", data: { ...TUI_HELLO, root: c.root, ...resume,
+        agent: { endpoint: c.endpoint, budget: c.budget, max_turns: c.maxTurns } } }))
+    }
+    ws.onmessage = (m) => this.line(String(m.data))
+    ws.onclose = (ev) => {
+      if (this.ws !== ws) return // replaced on purpose
+      this.ws = null
+      this.ready = false
+      if (this.closing) return
+      if (!this.connection && /no session/.test(ev.reason) && !fresh) return this.open(port, token, true) // the saved session is gone
+      if (this.retry < RETRIES.length) {
+        // The Portal keeps answering while the window is away: come back and catch up.
+        const wait = RETRIES[this.retry++]
+        setTimeout(() => { if (!this.closing && !this.ws) this.start() }, wait)
+        return
       }
-    } catch {}
+      const why = this.notes.at(-1) || ev.reason || `the connection closed (${ev.code})`
+      this.busy = false
+      this.onEvent({ type: "down", message: `The agent is not reachable: ${why}` })
+    }
   }
 
   private line(line: string) {
-    let m: any
-    try {
-      m = JSON.parse(line)
-    } catch {
-      return
-    }
-    if (m.type === "fatal") {
-      this.fatal = String(m.message)
-      return
-    }
-    if (m.type === "ready") {
+    const e = decode(line)
+    if (!e) return
+    const d = e.data as any
+    if (e.type === "hello") {
       this.ready = true
-      for (const q of this.queue.splice(0)) this.write(q)
+      this.retry = 0
+      this.connection = d.connection
+      this.session = d.session
+      if (e.stream !== this.stream) this.lastId = 0
+      this.stream = e.stream
+      // Caught up from `since` (the replay follows), or new here: from the latest event on.
+      this.lastId = this.since ?? Number(d.last ?? 0)
+      for (const q of this.queue.splice(0)) this.ws?.send(q)
+      this.onEvent({ type: "ready", restored: Number(d.restored) || 0 })
+      this.saveCursor()
+      return
     }
-    if (m.type === "reply" || m.type === "error" || m.type === "stopped") this.busy = false
-    this.onEvent(m as AgentEvent)
+    if (e.id > 0 && e.stream === this.stream) {
+      if (e.id <= this.lastId) return // delivered twice
+      this.lastId = e.id
+    }
+    if (e.type === "message.user") {
+      if (d.connection === this.connection && this.asked.delete(d.ref)) {
+        this.mine.add(d.turn)
+        this.current = d.turn
+      } else this.onEvent({ type: "asked", text: String(d.text ?? "") })
+      return
+    }
+    const t = toAgentEvent(e)
+    if ("fatal" in t) return void this.note(t.fatal)
+    if ("ignored" in t) return void (e.type === "error" && this.note(t.ignored))
+    if (t.ends && this.mine.delete(d.turn)) this.busy = this.mine.size > 0
+    this.onEvent(t.event)
+    if (e.type === "message.final" || e.type === "session.reset" || e.type === "error") this.saveCursor()
   }
 
-  private write(s: string) {
-    const sink = this.proc?.stdin
-    if (!sink || typeof sink === "number") return
-    sink.write(s + "\n")
-    sink.flush()
+  private note(line: string) {
+    this.notes.push(line)
+    if (this.notes.length > 20) this.notes.shift()
   }
-  private send(msg: object) {
-    const s = JSON.stringify(msg)
-    if (this.ready && this.alive) this.write(s)
+
+  private saveCursor() {
+    if (this.opts.cursor === false || !this.session) return
+    try {
+      writeJson(CURSOR_FILE(), { root: this.cfg.root, session: this.session, last: this.lastId } satisfies Cursor)
+    } catch {}
+  }
+
+  private send(e: ClientEvent) {
+    const s = encode(e)
+    if (this.ready && this.ws?.readyState === WebSocket.OPEN) this.ws.send(s)
     else this.queue.push(s)
   }
 
@@ -146,37 +213,42 @@ export class AgentConnector {
     if (!this.alive) await this.start() // it went down: one try to bring it back
     if (!this.alive) return
     this.busy = true
-    this.send({ type: "ask", id: ++this.id, text })
+    const ref = ++this.ref
+    this.asked.add(ref)
+    this.send({ type: "message.user", data: { text, ref } })
   }
-  /** stop the current question; the agent forgets it, as Ctrl-C does in daex.py */
+  /** stop the current question; the agent forgets it, as Ctrl-C does in daex.py.
+   *  A control event: the session handles it at once, never behind the queue. */
   stop() {
-    if (this.busy) this.proc?.kill("SIGINT")
+    if (this.busy && this.ready && this.current !== null)
+      this.ws?.send(encode({ type: "turn.control", data: { action: "stop", turn: this.current } }))
   }
   forget() {
-    if (this.alive) this.send({ type: "new" })
+    if (this.alive) this.send({ type: "session.new", data: {} })
     else this.onEvent({ type: "reset" })
   }
   /** after the model, the folder or the limits changed */
   async restart(cfg: Config) {
+    const folder = cfg.root !== this.cfg.root
     this.cfg = cfg
     this.close()
+    if (folder) this.session = "" // another folder is another session
     await this.start()
   }
+  /** leave the session; the Portal and its agent keep running */
   close() {
-    const p = this.proc
-    this.proc = null
+    this.closing = true
     this.ready = false
     this.queue = []
-    if (p && p.exitCode === null) {
-      try {
-        if (p.stdin && typeof p.stdin !== "number") p.stdin.end()
-      } catch {}
-      p.kill("SIGTERM")
-    }
+    const ws = this.ws
+    this.ws = null
+    try {
+      ws?.close(1000, "window closed")
+    } catch {}
   }
 }
 
-/** For setup: start the agent with these choices, see that it says ready, and stop it again. */
+/** For setup: reach the Portal with these choices, see that the session says hello, and leave. */
 export async function tryAgent(cfg: Config): Promise<{ ok: boolean; detail: string }> {
   return new Promise((done) => {
     let settled = false
@@ -190,8 +262,8 @@ export async function tryAgent(cfg: Config): Promise<{ ok: boolean; detail: stri
     const conn = new AgentConnector(cfg, (e) => {
       if (e.type === "ready") finish({ ok: true, detail: "" })
       else if (e.type === "down") finish({ ok: false, detail: e.message })
-    }, { memory: null })
-    const timer = setTimeout(() => finish({ ok: false, detail: "it did not say it was ready within 15 seconds" }), 15_000)
+    }, { cursor: false })
+    const timer = setTimeout(() => finish({ ok: false, detail: "it did not say it was ready within 30 seconds" }), 30_000)
     conn.start()
   })
 }

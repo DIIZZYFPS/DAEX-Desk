@@ -8,6 +8,18 @@ A small, provider-agnostic agent harness for a local OpenAI-compatible model.
   to the project folder; and `run_command` (after approval), used only by the experiments until
   execution gating replaces it
 - `client.py`: client for the local server at `127.0.0.1:8080`
+- `tui/`: the terminal interface (Bun and OpenTUI); see `tui/README.md`
+- `portal/`: the agent as a service (ADR-0003) that the TUI and the phone connect to:
+  `python -m portal serve`. Sessions several clients follow, an event log to catch up from,
+  a local token for this machine and Tailscale device records for others. `python -m portal unit`
+  prints a systemd user unit. How a client connects: [docs/portal.md](docs/portal.md)
+- `agent_stdio.py`: one session's agent, run by the Portal; speaks the event protocol on stdin
+  and stdout
+- `events.py`, `schema/v1/events.json`: the event protocol (ADR-0003): envelope and event types
+- `tests/`: `python3 -m unittest discover tests` runs the agent and the Portal against a fake
+  model and checks every event against the schema
+
+Needs Python 3.10 or newer and `websockets` (`jsonschema` for the tests); see `pyproject.toml`.
 - `experiments/`: benchmarks for tool-output trimming, cache behaviour, reading long documents and retrieval
 
 How tool output is trimmed, and why, is in [THESIS.md](THESIS.md).

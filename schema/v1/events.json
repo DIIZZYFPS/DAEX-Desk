@@ -1,0 +1,606 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daex.local/schema/v1/events.json",
+  "title": "DAEX events, v1",
+  "description": "The envelope and event types of ADR-0003, Phase 1 slice, plus the DAEX additions session.new and session.reset. Additive changes stay within v1; clients ignore unknown types and fields. core_event is what the core sends, client_event what a client sends.",
+  "$defs": {
+    "turn": {
+      "description": "The client's number for the question a turn answers; null when no turn is running.",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "scope": {
+      "type": "object",
+      "required": [
+        "conversation",
+        "visibility"
+      ],
+      "properties": {
+        "conversation": {
+          "type": "string"
+        },
+        "visibility": {
+          "enum": [
+            "private",
+            "shared",
+            "public"
+          ]
+        }
+      }
+    },
+    "actor": {
+      "type": "object",
+      "required": [
+        "kind",
+        "name"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "project_lead",
+            "feature_lead",
+            "worker",
+            "icarus",
+            "user",
+            "system"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "core_event": {
+      "description": "Core to client. id grows by one per event on a stream and survives restarts, so a client can reconnect with since=<id> and de-duplicate by it. id 0 marks an event for this connection only (hello, a rejected line): it is not logged, replayed or de-duplicated.",
+      "type": "object",
+      "required": [
+        "v",
+        "id",
+        "ts",
+        "stream",
+        "scope",
+        "actor",
+        "type",
+        "data"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "stream": {
+          "type": "string",
+          "pattern": "^(session|project):"
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "actor": {
+          "$ref": "#/$defs/actor"
+        },
+        "type": {
+          "type": "string"
+        },
+        "data": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "hello"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/core_hello"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "status"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/status"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "message.final"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/message_final"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "error"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/error"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "session.reset"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/session_reset"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "message.user"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/message_user_echo"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "core_hello": {
+      "description": "The answer to a client's hello: the session is ready.",
+      "type": "object",
+      "required": [
+        "session",
+        "conversation",
+        "surface",
+        "root",
+        "restored"
+      ],
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "conversation": {
+          "type": "string"
+        },
+        "surface": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string",
+          "description": "the folder the agent may read"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "budget": {
+          "type": "integer"
+        },
+        "max_turns": {
+          "type": "integer"
+        },
+        "restored": {
+          "type": "integer",
+          "description": "messages restored from an earlier run"
+        },
+        "connection": {
+          "type": "string",
+          "description": "this connection's id, as message.user echoes name it"
+        },
+        "last": {
+          "type": "integer",
+          "description": "the latest event id on the stream"
+        }
+      }
+    },
+    "status": {
+      "description": "Interim progress. Never final.",
+      "type": "object",
+      "required": [
+        "turn",
+        "kind",
+        "text"
+      ],
+      "properties": {
+        "turn": {
+          "$ref": "#/$defs/turn"
+        },
+        "kind": {
+          "enum": [
+            "thinking",
+            "tool",
+            "context"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "description": "a line a person can read"
+        },
+        "tool": {
+          "type": "object",
+          "required": [
+            "name",
+            "args",
+            "output",
+            "chars"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "args": {
+              "type": "string",
+              "description": "the arguments as the model wrote them (JSON text)"
+            },
+            "output": {
+              "type": "string",
+              "description": "the result, at most 2,000 chars"
+            },
+            "chars": {
+              "type": "integer",
+              "description": "the result's full length"
+            }
+          }
+        },
+        "context": {
+          "type": "object",
+          "required": [
+            "tokens",
+            "budget",
+            "high",
+            "trims"
+          ],
+          "properties": {
+            "tokens": {
+              "type": "integer"
+            },
+            "budget": {
+              "type": "integer"
+            },
+            "high": {
+              "type": "number"
+            },
+            "trims": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    "message_final": {
+      "description": "The complete reply. Ends the turn.",
+      "type": "object",
+      "required": [
+        "turn",
+        "text",
+        "done",
+        "reason",
+        "turns"
+      ],
+      "properties": {
+        "turn": {
+          "$ref": "#/$defs/turn"
+        },
+        "text": {
+          "type": "string"
+        },
+        "done": {
+          "type": "boolean",
+          "description": "false when the agent ran out of turns or budget"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "turns": {
+          "type": "integer",
+          "description": "model calls made"
+        }
+      }
+    },
+    "error": {
+      "description": "A failed or stopped turn, or a rejected request. With a turn, it ends that turn.",
+      "type": "object",
+      "required": [
+        "turn",
+        "code",
+        "message"
+      ],
+      "properties": {
+        "turn": {
+          "$ref": "#/$defs/turn"
+        },
+        "code": {
+          "enum": [
+            "stopped",
+            "model",
+            "internal",
+            "protocol",
+            "unsupported",
+            "fatal"
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      }
+    },
+    "session_reset": {
+      "description": "The conversation was forgotten; a new one has begun.",
+      "type": "object",
+      "required": [
+        "conversation"
+      ],
+      "properties": {
+        "conversation": {
+          "type": "string"
+        }
+      }
+    },
+    "client_event": {
+      "description": "Client to core.",
+      "type": "object",
+      "required": [
+        "v",
+        "type",
+        "data"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "type": "integer"
+        },
+        "ts": {
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "hello",
+            "message.user",
+            "turn.control",
+            "approval.decision",
+            "session.new"
+          ]
+        },
+        "data": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "hello"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/client_hello"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "message.user"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/message_user"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "turn.control"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/turn_control"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "client_hello": {
+      "description": "The first event a client sends: its surface and what it can show, and which session to follow: a session id, or a folder (root) whose session of this surface kind to follow or start. With neither, the latest session of this surface kind. since replays the events after that id.",
+      "type": "object",
+      "required": [
+        "surface",
+        "caps"
+      ],
+      "properties": {
+        "surface": {
+          "enum": [
+            "text",
+            "voice",
+            "mobile"
+          ]
+        },
+        "caps": {
+          "type": "object",
+          "properties": {
+            "markdown": {
+              "type": "boolean"
+            },
+            "streaming": {
+              "enum": [
+                "delta",
+                "sentence",
+                "none"
+              ]
+            },
+            "actions": {
+              "type": "boolean"
+            },
+            "audio": {
+              "type": "boolean"
+            },
+            "approvals": {
+              "type": "boolean"
+            },
+            "max_message_chars": {
+              "type": "integer"
+            }
+          }
+        },
+        "session": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "since": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "agent": {
+          "type": "object",
+          "description": "settings for a session this hello starts",
+          "properties": {
+            "endpoint": {
+              "type": "string"
+            },
+            "budget": {
+              "type": "integer"
+            },
+            "max_turns": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    "message_user": {
+      "description": "A question. The session numbers it and echoes it back as message.user with that turn.",
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "ref": {
+          "type": [
+            "integer",
+            "string"
+          ],
+          "description": "the client's own reference, echoed back"
+        }
+      }
+    },
+    "turn_control": {
+      "description": "Handled the moment it arrives, even mid-turn.",
+      "type": "object",
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "action": {
+          "enum": [
+            "stop",
+            "pause",
+            "resume"
+          ]
+        },
+        "turn": {
+          "type": "integer",
+          "description": "the session's turn; without it, the running turn"
+        }
+      }
+    },
+    "message_user_echo": {
+      "description": "A question was taken: sent to every connection on the session. turn is the session's number for it; the sender knows it by its connection and ref.",
+      "type": "object",
+      "required": [
+        "turn",
+        "text"
+      ],
+      "properties": {
+        "turn": {
+          "type": "integer"
+        },
+        "text": {
+          "type": "string"
+        },
+        "ref": {
+          "type": [
+            "integer",
+            "string",
+            "null"
+          ]
+        },
+        "connection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}
