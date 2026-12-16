@@ -1,0 +1,17 @@
+{
+  "name": "daex-tui",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "bun src/main.ts",
+    "build": "bun build src/main.ts --compile --minify --external @opentui/core-linux-x64-musl --external @opentui/core-linux-arm64 --external @opentui/core-linux-arm64-musl --external @opentui/core-darwin-x64 --external @opentui/core-darwin-arm64 --external @opentui/core-win32-x64 --external @opentui/core-win32-arm64 --outfile dist/daex-tui",
+    "test": "bun test",
+    "typecheck": "bun check"
+  },
+  "dependencies": {
+    "@opentui/core": "0.9.9"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  }
+}

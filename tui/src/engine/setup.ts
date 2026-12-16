@@ -1,0 +1,500 @@
+// Setup: he is drawn as you answer, one part per question. Settings: the same pages, with him whole.
+// Nothing is written before the last step, and Enter all the way through is safe.
+import { BOXES, SCHEME_NAMES, type Art, type Layout } from "./art"
+import type { Hit } from "./chat"
+import { BODY, DIM, HINT, META, SOFT, WHITE } from "./chat"
+import type { Grid } from "./grid"
+import type { Key } from "./input"
+import { clamp, hex } from "./util"
+
+export interface Look {
+  scheme: string
+  space: "share" | "crop"
+  fall: number // 0 still, 1 drift, 2 plunge
+  boxes: (typeof BOXES)[number]
+}
+
+export interface Config {
+  you: string
+  endpoint: string // OpenAI-compatible base URL, ending in /v1
+  model: string // what to call it; the server decides what answers
+  root: string // the one folder the agent may read
+  budget: number
+  maxTurns: number
+  look: Look
+}
+
+export interface Mind {
+  name: string
+  where: string
+  endpoint: string
+}
+
+export interface Machine {
+  minds: Mind[]
+  dirs: { path: string; shown: string; kind: string }[]
+  found: [string, string, 0 | 1 | 2][] // label, what, 1 ready / 0 missing / 2 works but limited
+  configPath: string
+}
+
+export interface SetupHost {
+  machine(): Machine | null
+  check(i: number, cfg: Config): Promise<{ ok: boolean; text?: string; detail?: string }>
+  /** the absolute folder a typed path names, or null if it is not one */
+  folder(path: string): string | null
+  /** a path as the user would write it, with ~ */
+  tilde(path: string): string
+  done(cfg: Config): void
+  close(): void
+}
+
+export const LIMITS: [string, string, number, number][] = [
+  ["Short questions", "8k of context, 10 steps a question", 8_000, 10],
+  ["Ordinary work", "16k of context, 15 steps a question", 16_000, 15],
+  ["Long reads", "32k of context, 30 steps a question", 32_000, 30],
+]
+const HANDS: [string, string, string][] = [
+  ["read, list and search", "inside the folder you pick", "yes"],
+  ["change files", "arrives with approvals", "no"],
+  ["run commands", "arrives with approvals", "no"],
+]
+const MOTION = ["still", "drift", "plunge"]
+const LOOK: [string, string[], (c: Config) => string, (c: Config, v: string) => void][] = [
+  ["scheme", SCHEME_NAMES, (c) => c.look.scheme, (c, v) => (c.look.scheme = v)],
+  ["size", ["share", "crop"], (c) => c.look.space, (c, v) => (c.look.space = v as Look["space"])],
+  ["motion", MOTION, (c) => MOTION[c.look.fall]!, (c, v) => (c.look.fall = MOTION.indexOf(v))],
+  ["boxes", [...BOXES], (c) => c.look.boxes, (c, v) => (c.look.boxes = v as Look["boxes"])],
+]
+const LOOKNOTE: Record<string, Record<string, string>> = {
+  scheme: { ash: "Gray figure, gold machine." },
+  size: { share: "Beside the conversation.", crop: "Larger than the screen, behind it." },
+  motion: { still: "He hangs.", drift: "Feathers rise.", plunge: "He drops now and then." },
+  boxes: { focus: "One thing looked at, the rest held.", full: "Everything tracked.", core: "Body, wings and debris.", off: "No machine at all." },
+}
+const STEP = [
+  { id: "found", ask: "This is what is already here.", note: "Nothing has been changed.", part: "contour", focus: null },
+  { id: "you", ask: "What should you be called?", note: "", part: "legs", focus: ["FOOT_R", "FOOT_L"] },
+  { id: "mind", ask: "What should it think with?", note: "Any OpenAI-compatible server. You can change this any time.", part: "head", focus: ["HEAD"] },
+  { id: "hands", ask: "What may it do?", note: "Changing files and running commands wait for approvals, which are not built yet.", part: "arms", focus: ["HAND_L", "HAND_R"] },
+  { id: "limits", ask: "How much may it take on at once?", note: "Past this it forgets old tool output first. He brightens as it fills.", part: "torso", focus: ["main"] },
+  { id: "work", ask: "What may it see?", note: "It reads only the folder you pick. Nothing is opened until you pick it.", part: "wings", focus: ["WING_SHEAR_L", "WING_SHEAR_R"] },
+  { id: "look", ask: "How should it look?", note: "", part: "feathers", focus: ["main"] },
+  { id: "check", ask: "Ready to start.", note: "Nothing has been written yet.", part: null, focus: ["main"] },
+] as const
+type StepId = (typeof STEP)[number]["id"]
+const SHORT: Partial<Record<StepId, string>> = { you: "you", mind: "thinks with", hands: "may", limits: "limits", work: "can see", look: "look" }
+const PARTS = ["contour", "legs", "head", "arms", "torso", "wings", "feathers"]
+
+type Row = [left: string, right: string, state: "on" | "off" | "yes" | "not" | "no" | "turn"]
+
+export class Setup {
+  i = 0
+  sel = 0
+  at = 0
+  text: string | null = null // a line being typed
+  msg = ""
+  run: { n: number; t: number; bad: string; detail: string; pending: boolean; done: boolean; passed: string[] } | null = null
+  readonly settings: boolean
+  private seen = 0
+  private menuSel = 1
+
+  constructor(
+    public cfg: Config,
+    private host: SetupHost,
+    private art: Art,
+    settings: boolean,
+    now: number,
+  ) {
+    this.settings = settings
+    this.at = now
+    if (settings) this.i = -1
+    else {
+      art.partial = { parts: Object.fromEntries(PARTS.map((k) => [k, 0])), focus: null, name: "UNKNOWN" }
+      art.draw = 1
+      art.fallAmt = 0
+      art.hold = 9
+      art.resetBoxes()
+      this.enter(0, now)
+    }
+  }
+
+  private get step() {
+    return STEP[this.i]
+  }
+  private minds() {
+    const m = this.host.machine()
+    const L = (m?.minds ?? []).map((q) => [q.name, q.where, q.endpoint] as [string, string, string])
+    if (this.cfg.endpoint && !L.some((q) => q[2] === this.cfg.endpoint)) L.push([this.cfg.model || "configured", this.cfg.endpoint, this.cfg.endpoint])
+    return [...L, ["another address", "any OpenAI-compatible server", ""] as [string, string, string]]
+  }
+  private dirs() {
+    const m = this.host.machine(), L = (m?.dirs ?? []).map((d) => [d.shown, d.kind, d.path] as [string, string, string])
+    if (this.cfg.root && !L.some((d) => d[2] === this.cfg.root)) L.unshift([this.host.tilde(this.cfg.root), "picked", this.cfg.root])
+    return [...L, ["another folder", "type its path", ""] as [string, string, string]]
+  }
+
+  private enter(i: number, now: number) {
+    this.i = i
+    this.at = now
+    this.text = null
+    this.run = null
+    this.msg = ""
+    const id = STEP[i]?.id
+    this.sel =
+      id === "limits" ? Math.max(0, LIMITS.findIndex((l) => l[2] === this.cfg.budget))
+      : id === "mind" ? Math.max(0, this.minds().findIndex((m) => !!m[2] && m[2] === this.cfg.endpoint))
+      : id === "work" ? Math.max(0, this.dirs().findIndex((d) => !!d[2] && d[2] === this.cfg.root))
+      : 0
+    if (id === "you") this.text = this.cfg.you
+    if (!this.settings) this.seen = Math.max(this.seen, i)
+    this.art.resetBoxes()
+  }
+
+  private short(id: StepId): string {
+    const c = this.cfg
+    if (id === "you") return c.you
+    if (id === "mind") return c.endpoint ? `${c.model}, ${c.endpoint.replace(/^https?:\/\//, "")}` : "not set"
+    if (id === "hands") return "read only"
+    if (id === "limits") return (LIMITS.find((l) => l[2] === c.budget) ?? LIMITS[1]!)[0].toLowerCase()
+    if (id === "work") return c.root ? this.host.tilde(c.root) : "nothing yet"
+    if (id === "look") return `${c.look.scheme}, ${c.look.space}`
+    return ""
+  }
+
+  private rows(): Row[] {
+    const id = this.step?.id, c = this.cfg
+    if (id === "mind") return this.minds().map((m) => [m[0], m[1], m[2] && m[2] === c.endpoint ? "on" : "off"])
+    if (id === "hands") return HANDS.map((q) => [q[0], q[1], q[2] as Row[2]])
+    if (id === "limits") return LIMITS.map((l) => [l[0], l[1], l[2] === c.budget ? "on" : "off"])
+    if (id === "work") return this.dirs().map((d) => [d[0], d[1], d[2] && d[2] === c.root ? "on" : "off"])
+    if (id === "look") return LOOK.map((l) => [l[0], l[2](c), "turn"])
+    return []
+  }
+
+  private checks(): string[] {
+    const m = this.host.machine()
+    return ["the model answers", "the agent starts", `wrote ${m?.configPath ?? "the config"}`]
+  }
+
+  /** strokes arrive at the pace of a hand, never all at once */
+  step_(dt: number, t: number) {
+    if (!this.settings && this.art.partial) {
+      const P = this.art.partial.parts
+      for (const k of PARTS) {
+        const at = STEP.findIndex((q) => q.part === k)
+        const on = k === "contour" ? t - this.at > 0.4 || this.i > 0 : this.i > at || (k === "feathers" && this.i >= at)
+        P[k] = clamp(P[k]! + (on ? dt / (k === "contour" ? 2.2 : 1.6) : -dt / 0.5))
+      }
+      this.art.partial.focus = this.step ? [...(this.step.focus ?? ["main"])] : null
+      this.art.partial.name = this.run ? "BIRD?" : this.i < 6 ? "UNKNOWN" : "BIRD"
+    }
+    const r = this.run
+    if (r && !r.bad && !r.done && !r.pending) {
+      r.t += dt
+      if (r.t > 0.55) {
+        if (r.n >= this.checks().length) {
+          r.done = true
+          this.host.done(this.cfg)
+          return
+        }
+        r.pending = true
+        const n = r.n
+        this.host.check(n, this.cfg).then(
+          (res) => {
+            if (this.run !== r) return
+            r.pending = false
+            r.t = 0
+            if (res.ok) {
+              r.passed[n] = res.text ?? this.checks()[n]!
+              r.n++
+            } else {
+              r.bad = res.text ?? "That did not work."
+              r.detail = res.detail ?? ""
+            }
+          },
+          (e) => {
+            if (this.run !== r) return
+            r.pending = false
+            r.bad = "That did not work."
+            r.detail = String(e?.message ?? e)
+          },
+        )
+      }
+    }
+  }
+
+  get live() {
+    return !!this.run || !this.settings
+  }
+
+  draw(G: Grid, R: Layout, t: number, hits: Hit[]) {
+    const { w, h } = G, s = this.step, x = R.chat!.x, cw = R.chat!.w, c = hex("#ffcf6e"), age = t - this.at, SETT = this.settings
+    G.str(4, 1, SETT ? "ICARUS" : "SETUP", SETT ? c : DIM)
+    if (SETT) G.str(13, 1, "› settings", DIM)
+    if (SETT && this.i < 0) {
+      let r = Math.max(4, h - 8 - (STEP.length - 2) * 2)
+      STEP.slice(1, 7).forEach((q, i) => {
+        const on = this.menuSel === i + 1
+        if (on) G.chr(x - 2, r, "▎", c)
+        G.str(x, r, SHORT[q.id] ?? "", on ? WHITE : DIM)
+        G.str(x + 14, r, this.short(q.id).slice(0, cw - 16), on ? WHITE : SOFT)
+        hits.push([x, r, cw, () => this.enter(i + 1, t)])
+        r += 2
+      })
+      G.str(x, h - 3, "↑↓ move   Enter open   Esc done", DIM)
+      return
+    }
+    if (!s) return
+    const m = this.host.machine(), opts = this.rows()
+    const kids =
+      s.id === "found" ? (m?.found.length ?? 1)
+      : s.id === "check" ? (this.run ? this.checks().length + 4 : 6)
+      : s.id === "you" ? 1
+      : Math.max(1, opts.length) + (s.id === "look" || s.id === "limits" ? 2 : 0) + (this.text !== null ? 2 : 0)
+    const top = h - 8 - kids
+    // what has been answered stays above, one line each, and can be gone back to
+    if (!SETT && this.i) {
+      const P = STEP.slice(1, this.i), r0 = Math.max(3, top - 4 - P.length)
+      P.forEach((q, i) => {
+        const r = r0 + i
+        if (r < top - 3) {
+          G.str(x, r, SHORT[q.id] ?? "", META)
+          G.str(x + 14, r, this.short(q.id).slice(0, cw - 16), DIM)
+          hits.push([x, r, cw, () => this.enter(i + 1, t)])
+        }
+      })
+    }
+    const ask = s.id === "check" && this.run ? (this.run.done ? "" : this.run.bad ? this.run.bad : "Starting.") : s.ask
+    G.str(x, top - 2, ask.slice(0, Math.floor(age * 60)).slice(0, cw), WHITE)
+    let r = top
+    if (s.id === "found") {
+      if (!m) G.str(x, r, "Looking" + ".".repeat(((t * 3) | 0) % 4), DIM)
+      else
+        m.found.forEach((f, i) => {
+          if (age > 0.35 + i * 0.22) {
+            G.str(x, r, f[2] ? "·" : " ", f[2] === 2 ? hex("#c9a06a") : c)
+            G.str(x + 2, r, f[0], DIM)
+            G.str(x + 14, r, f[1].slice(0, cw - 14), f[2] ? BODY : DIM)
+          }
+          r++
+        })
+    } else if (s.id === "you") this.drawText(G, x, r, t, c)
+    else if (s.id === "check") {
+      const run = this.run
+      if (!run) {
+        const rows: [string, string][] = [
+          ["writes", m?.configPath ?? "one config file"],
+          ["reads", this.cfg.root ? this.host.tilde(this.cfg.root) : "nothing: pick a folder first"],
+          ["undo", "delete that file"],
+        ]
+        for (const q of rows) {
+          G.str(x, r, q[0], DIM)
+          G.str(x + 14, r, q[1].slice(0, cw - 14), BODY)
+          r++
+        }
+        r++
+        G.str(x, r, " Enter ", 0x000000, c)
+        G.str(x + 8, r, "write it and start", WHITE)
+        hits.push([x, r, 26, () => this.press({ key: "Enter" }, t)])
+      } else {
+        const L = this.checks()
+        L.forEach((q, i) => {
+          if (i < run.n) {
+            G.str(x, r, "·", c)
+            G.str(x + 2, r, (run.passed[i] ?? q).slice(0, cw - 2), SOFT)
+          } else if (i === run.n && run.bad) {
+            G.str(x, r, "×", hex("#ff6a5a"))
+            G.str(x + 2, r, q, WHITE)
+          } else if (i === run.n && run.pending) G.str(x + 2, r, q + ".".repeat(((t * 3) | 0) % 4), DIM)
+          r++
+        })
+        if (run.bad) {
+          if (run.detail) G.str(x + 2, r, run.detail.slice(0, cw - 2), DIM)
+          r += 2
+          let X = x
+          const acts: [string, string][] = [
+            ...(run.n === 0 ? ([["m", "choose another"]] as [string, string][]) : []),
+            ["r", "try again"],
+            ["l", "finish later"],
+          ]
+          for (const [k, v] of acts) {
+            G.str(X, r, k, c)
+            G.str(X + 2, r, v, DIM)
+            hits.push([X, r, v.length + 2, () => this.press({ key: k }, t)])
+            X += v.length + 5
+          }
+        }
+      }
+    } else {
+      if (!opts.length) G.str(x, r, "Nothing found.", DIM)
+      const lw = Math.max(22, ...opts.map((q) => q[0].length + 5))
+      opts.forEach(([a, b, st], i) => {
+        const on = this.sel === i && this.text === null, mk = { on: "●", off: "○", yes: "■", not: "□", no: " ", turn: "" }[st]
+        if (on) G.chr(x - 2, r, "▎", c)
+        if (mk) G.str(x, r, mk, st === "on" || st === "yes" ? c : DIM)
+        const X = x + (mk ? 2 : 0)
+        if (st === "turn") {
+          G.str(X, r, a, on ? WHITE : DIM)
+          G.str(x + 14, r, on ? `‹ ${b} ›` : `  ${b}`, on ? c : SOFT)
+        } else {
+          G.str(X, r, a.slice(0, lw - 3), st === "no" ? DIM : on ? WHITE : BODY)
+          if (b) G.str(x + lw, r, b.slice(0, Math.max(0, cw - lw)), DIM)
+        }
+        hits.push([x, r, cw, () => {
+          this.sel = i
+          this.press({ key: st === "turn" ? "ArrowRight" : " " }, t)
+        }])
+        r++
+      })
+      if (s.id === "limits") G.str(x + 2, ++r, (LIMITS[this.sel]?.[1] ?? "").slice(0, cw - 2), DIM)
+      if (s.id === "look") {
+        const [k, , g] = LOOK[this.sel]!
+        G.str(x, ++r, (LOOKNOTE[k]?.[g(this.cfg)] ?? "").slice(0, cw), DIM)
+      }
+      if (this.text !== null) this.drawText(G, x, (r += 2) - 1, t, c, s.id === "mind" ? "http://" : "~/")
+    }
+    if (this.msg) G.str(x, h - 5, this.msg.slice(0, cw), c)
+    else if (s.note && !this.run && age > 0.5) G.str(x, h - 5, s.note.slice(0, cw), HINT)
+    const pickable = s.id === "work" || s.id === "mind"
+    if (!this.run)
+      G.str(
+        x, h - 3,
+        (this.text !== null ? "type   " : s.id === "look" ? "↑↓ ←→ change   " : pickable && opts.length ? "↑↓ Space picks   " : opts.length ? "↑↓ choose   " : "") +
+          (SETT ? "Enter keeps   Esc back" : s.id === "check" ? "Esc back" : this.i ? "Enter next   Esc back" : "Enter next"),
+        DIM,
+      )
+    if (!SETT) {
+      const dots = STEP.map((_, i) => (i < this.i ? "•" : i === this.i ? "●" : "·")).join(" ")
+      G.str(x + cw - dots.length, h - 3, dots, HINT)
+    }
+  }
+
+  private drawText(G: Grid, x: number, r: number, t: number, c: number, hint = "") {
+    const v = this.text ?? ""
+    G.str(x, r, "› ", c)
+    G.str(x + 2, r, v || hint, v ? WHITE : DIM)
+    if (t % 1.1 < 0.65) G.chr(x + 2 + v.length, r, "▏", WHITE)
+  }
+
+  /** returns true when the key was used */
+  press(e: Key, t: number): boolean {
+    const k = e.key, s = this.step, S = this.settings, opts = this.rows()
+    this.msg = ""
+    if (S && this.i < 0) {
+      if (k === "Escape") this.host.close()
+      else if (k === "ArrowDown") this.menuSel = Math.min(6, this.menuSel + 1)
+      else if (k === "ArrowUp") this.menuSel = Math.max(1, this.menuSel - 1)
+      else if (k === "Enter") this.enter(this.menuSel, t)
+      return true
+    }
+    if (!s) return true
+    const back = () => {
+      if (S) {
+        this.menuSel = this.i
+        this.i = -1
+        this.text = null
+      } else if (this.i) this.enter(this.i - 1, t)
+    }
+    const next = () => {
+      if (S) {
+        this.host.done(this.cfg) // settings keep as soon as you leave a page
+        back()
+      } else if (this.i < STEP.length - 1) this.enter(this.i + 1, t)
+    }
+    const run = this.run
+    if (run) {
+      if (run.bad) {
+        if (k === "m" && run.n === 0) this.enter(STEP.findIndex((q) => q.id === "mind"), t)
+        else if (k === "r") Object.assign(run, { bad: "", detail: "", t: 0.3 })
+        else if (k === "l") {
+          // keep what was chosen; the failing part is said again where it shows
+          run.passed[run.n] = this.checks()[run.n]! + ", not yet"
+          run.n = this.checks().length - 1
+          Object.assign(run, { bad: "", detail: "", t: 0.3 })
+        } else if (k === "Escape") this.run = null
+      }
+      return true
+    }
+    if (k === "Escape") {
+      if (this.text !== null && s.id !== "you") this.text = null
+      else back()
+      return true
+    }
+    if (this.text !== null) {
+      if (k === "Enter") {
+        const v = this.text.trim()
+        if (s.id === "you") {
+          if (!v) {
+            this.msg = "Anything will do."
+            return true
+          }
+          this.cfg.you = v.slice(0, 32)
+          next()
+        } else if (s.id === "mind") {
+          if (!/^https?:\/\/\S+/.test(v)) {
+            this.msg = "It should start with http:// or https://"
+            return true
+          }
+          this.cfg.endpoint = v.replace(/\/+$/, "").replace(/(?<!\/v1)$/, "/v1")
+          this.cfg.model = new URL(v).host
+          this.text = null
+          next()
+        } else if (s.id === "work") {
+          const path = this.host.folder(v)
+          if (!path) {
+            this.msg = "That is not a folder here."
+            return true
+          }
+          this.cfg.root = path
+          this.text = null
+          next()
+        }
+      } else if (k === "Backspace") this.text = this.text.slice(0, -1)
+      else if (k.length === 1 && !e.ctrlKey) this.text = (this.text + k).slice(0, 200)
+      return true
+    }
+    if (k === "ArrowDown") this.sel = Math.min(opts.length - 1, this.sel + 1)
+    else if (k === "ArrowUp") this.sel = Math.max(0, this.sel - 1)
+    else if (s.id === "look" && (k === "ArrowLeft" || k === "ArrowRight" || k === " ")) {
+      const [, L, g, f] = LOOK[this.sel]!, i = L.indexOf(g(this.cfg))
+      f(this.cfg, L[(i + (k === "ArrowLeft" ? L.length - 1 : 1)) % L.length]!)
+      this.art.resetBoxes()
+    } else if (k === " " || k === "Enter") {
+      if (s.id === "mind") {
+        const o = this.minds()[this.sel]!
+        if (!o[2]) {
+          this.text = this.cfg.endpoint
+          return true
+        }
+        this.cfg.endpoint = o[2]
+        this.cfg.model = o[0]
+        if (k === "Enter") next()
+      } else if (s.id === "work") {
+        const o = this.dirs()[this.sel]
+        if (o && !o[2] && k === " ") {
+          this.text = ""
+          return true
+        }
+        if (o?.[2] && k === " ") this.cfg.root = o[2]
+        if (k === "Enter") {
+          if (!this.cfg.root) this.msg = "Space picks a folder. It reads only the one you pick."
+          else next()
+        }
+      } else if (s.id === "limits") {
+        const l = LIMITS[this.sel]!
+        this.cfg.budget = l[2]
+        this.cfg.maxTurns = l[3]
+        if (k === "Enter") next()
+      } else if (k === " " && s.id === "hands") {
+        if (opts[this.sel]?.[2] === "no") this.msg = "That arrives with approvals, so it can ask you first. Not built yet."
+      } else if (k === "Enter") {
+        if (s.id === "check") {
+          if (!this.cfg.root) this.msg = "Pick a folder first: Esc goes back."
+          else if (!this.cfg.endpoint) this.msg = "Pick what it thinks with first."
+          else this.run = { n: 0, t: 0, bad: "", detail: "", pending: false, done: false, passed: [] }
+        } else next()
+      }
+    }
+    return true
+  }
+}

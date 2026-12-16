@@ -1,0 +1,332 @@
+// DAEX in a terminal, on OpenTUI: a chat with the agent, with Icarus falling beside it.
+//
+//   bun src/main.ts [folder]     chat about that folder this time (default: the one set up)
+//     --setup                    run setup again          --fresh   ignore the remembered window
+//     --still                    no motion                --stats   timing and output in a corner
+//
+// Ctrl+C stops an answer, or leaves when there is none. Ctrl+Q always leaves.
+import { FrameBufferRenderable, RGBA, createCliRenderer } from "@opentui/core"
+import { appendFileSync, readFileSync, statSync } from "node:fs"
+import { userInfo } from "node:os"
+import { resolve } from "node:path"
+import MAPS from "../assets/maps.png" with { type: "file" }
+import { AgentConnector, tryAgent } from "./agent"
+import { CONFIG_FILE, TRANSCRIPT_FILE, WINDOW_FILE, loadConfig, readJson, tilde, writeJson } from "./config"
+import { detect, listModels } from "./detect"
+import { createApp, type Config, type Entry, type Machine, type Remembered } from "./engine/app"
+import { bytesFor, link } from "./link"
+import { readPng } from "./png"
+
+const argv = process.argv.slice(2), arg = (s: string) => argv.includes(s)
+if (arg("--help") || arg("-h")) {
+  console.log(readFileSync(import.meta.path, "utf8").split("\n").slice(0, 8).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
+  process.exit(0)
+}
+if (!process.stdout.isTTY || !process.stdin.isTTY) {
+  console.error("daex-tui needs a terminal. For one question without one: python daex.py \"…\"")
+  process.exit(1)
+}
+
+// ---------- what you chose, what this window remembers ----------
+const L = link()
+let cfg = arg("--setup") ? null : loadConfig()
+const folderArg = argv.find((a) => !a.startsWith("-"))
+if (folderArg && cfg) {
+  const root = resolve(folderArg)
+  try {
+    if (!statSync(root).isDirectory()) throw 0
+    cfg = { ...cfg, root } // for this time only: the config keeps its own folder
+  } catch {
+    console.error(`${folderArg} is not a folder`)
+    process.exit(1)
+  }
+}
+const savedRoot = loadConfig()?.root
+type Transcript = { root: string; log: Entry[] }
+const transcript = readJson<Transcript>(TRANSCRIPT_FILE)
+const log = cfg && transcript?.root === cfg.root ? transcript.log : []
+const remembered = arg("--fresh") ? null : readJson<Remembered>(WINDOW_FILE)
+
+// ---------- the terminal ----------
+const map = readPng(Buffer.from(readFileSync(MAPS)))
+const r = await createCliRenderer({
+  exitOnCtrlC: false,
+  backgroundColor: "#030304",
+  targetFps: L.fps.live,
+  maxFps: L.fps.live * 2,
+  useMouse: true,
+  enableMouseMovement: !L.remote, // pointer movement is input traffic on a remote link
+  exitSignals: [],
+})
+
+let machine: Machine | null = null, detecting = false
+let agent: AgentConnector | null = null
+const startAgent = (c: Config) => {
+  agent?.close()
+  agent = new AgentConnector(c, (e) => {
+    app.onAgent(e)
+    if (e.type === "reply" || e.type === "reset") saveTranscript()
+    wake()
+  })
+  agent.start()
+}
+const saveTranscript = () => {
+  const c = app.config
+  if (!c) return
+  try {
+    writeJson(TRANSCRIPT_FILE, { root: c.root, log: app.log.slice(-400) })
+  } catch {}
+}
+
+const app = createApp(
+  {
+    map,
+    size: () => [r.width, r.height],
+    aspect: () => {
+      const p = r.resolution
+      return p?.width && p?.height ? p.height / r.height / (p.width / r.width) : 2
+    },
+    now: () => performance.now(),
+    reduced: arg("--still") || !!process.env.REDUCE_MOTION,
+    user: userInfo().username,
+    quant: L.quant,
+    link: L.remote ? `over ${L.remote}` : "",
+    ask: (text) => agent?.ask(text),
+    stop: () => agent?.stop(),
+    forget: () => agent?.forget(),
+    quit: () => quit(),
+    save: (c) => {
+      // the folder given on the command line is for this time only
+      const keep = folderArg && savedRoot && c.root === cfg?.root ? { ...c, root: savedRoot } : c
+      try {
+        writeJson(CONFIG_FILE, keep)
+      } catch {}
+      const before = cfg
+      cfg = c
+      if (!before || before.endpoint !== c.endpoint || before.root !== c.root || before.budget !== c.budget || before.maxTurns !== c.maxTurns) startAgent(c)
+    },
+    setup: {
+      machine: () => machine,
+      detect: () => {
+        if (detecting) return
+        detecting = true
+        detect().then((m) => {
+          machine = m
+          detecting = false
+          wake()
+        })
+      },
+      folder: (v) => {
+        const p = resolve(v.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"))
+        try {
+          return statSync(p).isDirectory() ? p : null
+        } catch {
+          return null
+        }
+      },
+      tilde,
+      check: async (i, c) => {
+        if (i === 0) {
+          try {
+            const models = await listModels(c.endpoint, 4000)
+            return { ok: true, text: `the model answers${models[0] ? `: ${models[0]}` : ""}` }
+          } catch (e: any) {
+            return { ok: false, text: "The model did not answer.", detail: `${c.endpoint}: ${e?.message ?? e}` }
+          }
+        }
+        if (i === 1) {
+          const res = await tryAgent(c)
+          const name = c.root.split("/").filter(Boolean).at(-1)
+          return res.ok ? { ok: true, text: `the agent starts, and can read ${name}` } : { ok: false, text: "The agent did not start.", detail: res.detail }
+        }
+        try {
+          writeJson(CONFIG_FILE, c)
+          cfg = c
+          startAgent(c)
+          return { ok: true, text: `wrote ${tilde(CONFIG_FILE)}` }
+        } catch (e: any) {
+          return { ok: false, text: "Could not write the config.", detail: String(e?.message ?? e) }
+        }
+      },
+    },
+  },
+  cfg,
+  log,
+)
+if (cfg) {
+  app.recall(remembered)
+  startAgent(cfg)
+}
+
+// ---------- drawing ----------
+const fb = new FrameBufferRenderable(r, {
+  id: "daex",
+  width: r.width,
+  height: r.height,
+  onMouseDown: (e) => {
+    app.click(e.x, e.y)
+    wake()
+  },
+  onMouseMove: (e) => app.point(e.x, e.y),
+  onMouseScroll: (e) => {
+    app.wheel(e.scroll?.direction === "up" ? -1 : 1)
+    wake()
+  },
+})
+r.root.add(fb)
+const colours = new Map<number, RGBA>()
+const col = (v: number) => {
+  let c = colours.get(v)
+  if (!c) {
+    if (colours.size > 6000) colours.clear()
+    colours.set(v, (c = RGBA.fromInts(v >> 16, (v >> 8) & 255, v & 255, 255)))
+  }
+  return c
+}
+const VOID = col(0x030304), DIMC = col(0x8a857c), PANEL = col(0x101012)
+const glyphs = new Map<number, string>()
+const chr = (c: number) => glyphs.get(c) ?? (glyphs.set(c, String.fromCharCode(c)), glyphs.get(c)!)
+
+// Every cell is written every frame: OpenTUI already sends only what changed, and a second
+// memory of the screen here goes stale when a resize meets a focus change. `seen` only counts
+// changes, to estimate what the frame costs on the wire.
+let seen = { ch: new Uint16Array(0), fg: new Uint32Array(0) }
+let ms = 0, worst = 0, fps = 0, frames = 0, tFps = 0, bytesAvg = 0, focused = true, timer: Timer | null = null, stopped = false
+let stats = arg("--stats")
+
+let drawErrors = 0
+function draw() {
+  timer = null
+  if (stopped) return
+  try {
+    paint()
+  } catch (e) {
+    // one bad frame must not stop the drawing for good: note it, and keep going
+    if (drawErrors++ < 3 && process.env.DAEX_TUI_LOG) appendFileSync(process.env.DAEX_TUI_LOG, JSON.stringify({ error: String((e as Error)?.stack ?? e) }) + "\n")
+    next(performance.now(), 0)
+  }
+}
+function paint() {
+  const t0 = performance.now(), b = fb.frameBuffer
+  if (r.width < 60 || r.height < 18) {
+    b.clear(VOID)
+    b.drawText("DAEX needs at least 60 × 18", 1, 1, DIMC)
+    b.drawText(`this window is ${r.width} × ${r.height}`, 1, 2, DIMC)
+    r.requestRender()
+    return next(t0, 0)
+  }
+  if (b.width !== r.width || b.height !== r.height) {
+    fb.width = r.width
+    fb.height = r.height
+  }
+  const o = app.frame(t0), N = o.w * o.h, W = Math.min(o.w, b.width), H = Math.min(o.h, b.height)
+  if (seen.ch.length !== N) seen = { ch: new Uint16Array(N), fg: new Uint32Array(N) }
+  let changed = 0
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const i = y * o.w + x, c = o.ch[i]!, f = o.fg[i]!
+      if (c !== seen.ch[i] || (c !== 32 && f !== seen.fg[i])) changed++
+      b.setCell(x, y, chr(c), col(f), o.bg[i] === 0x030304 ? VOID : col(o.bg[i]!))
+    }
+  seen.ch.set(o.ch)
+  seen.fg.set(o.fg)
+  const bytes = bytesFor(changed, L.truecolor)
+  bytesAvg += (bytes - bytesAvg) * 0.2
+  const d = performance.now() - t0
+  ms += (d - ms) * 0.1
+  worst = Math.max(worst * 0.995, d)
+  frames++
+  if (t0 - tFps > 1000) {
+    fps = (frames * 1000) / (t0 - tFps)
+    frames = 0
+    tFps = t0
+    if (process.env.DAEX_TUI_LOG) appendFileSync(process.env.DAEX_TUI_LOG, JSON.stringify({ fps: +fps.toFixed(1), ms: +ms.toFixed(1), worst: +worst.toFixed(1), kBps: +((bytesAvg * fps) / 1000).toFixed(1), w: o.w, h: o.h }) + "\n")
+  }
+  if (stats) overlay([`${o.w}×${o.h}  ${fps.toFixed(0)} fps  ${ms.toFixed(1)} ms  worst ${worst.toFixed(0)}  ~${((bytesAvg * fps) / 1000).toFixed(0)} kB/s${L.remote ? "  " + L.remote : ""}`], o.h - 1, o.w)
+  r.requestRender()
+  next(t0, bytes)
+}
+function overlay(lines: string[], y: number, w: number) {
+  lines.forEach((s, j) => {
+    for (let i = 0; i < s.length + 2; i++) {
+      const x = w - s.length - 3 + i
+      if (x >= 0) fb.frameBuffer.setCell(x, y + j, s[i - 1] ?? " ", DIMC, PANEL)
+    }
+  })
+}
+// moving: 30 a second, resting: 15, not looked at: 2 (less over SSH). A frame that would send
+// more than the link's budget delays the next one, so a slow link gets fewer, whole frames.
+const next = (t0: number, bytes: number) => {
+  const f = !focused ? L.fps.blur : app.pace() === "live" ? L.fps.live : L.fps.rest
+  const wait = Math.max(1000 / f, (bytes / L.budget) * 1000) - (performance.now() - t0)
+  if (!timer) timer = setTimeout(draw, Math.max(1, wait))
+}
+const wake = () => {
+  if (timer) clearTimeout(timer)
+  timer = setTimeout(draw, 0)
+}
+
+// ---------- leaving: put the terminal back, and remember the window ----------
+const save = () => {
+  if (!app.config || app.inSetup) return
+  try {
+    writeJson(WINDOW_FILE, app.remember())
+  } catch {}
+}
+function quit() {
+  if (stopped) return
+  stopped = true
+  if (timer) clearTimeout(timer)
+  save()
+  agent?.close()
+  r.destroy()
+  setTimeout(() => process.exit(0), 300) // leave time for the terminal to be put back
+}
+
+// ---------- keys ----------
+const NAMES: Record<string, string> = {
+  up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", return: "Enter", kpenter: "Enter", linefeed: "Enter",
+  enter: "Enter", escape: "Escape", tab: "Tab", backspace: "Backspace", delete: "Delete", home: "Home", end: "End",
+  pageup: "PageUp", pagedown: "PageDown", space: " ",
+}
+r.keyInput.on("keypress", (k: any) => {
+  if (k.ctrl && k.name === "q") return quit()
+  if (k.ctrl && k.name === "c") {
+    if (app.busy) {
+      agent?.stop()
+      return wake()
+    }
+    return quit()
+  }
+  if (k.name === "f12") {
+    stats = !stats
+    return wake()
+  }
+  const one = k.sequence && [...k.sequence].length === 1 && k.sequence >= " " ? k.sequence : ""
+  const key = NAMES[k.name] ?? (one || ((k.ctrl || k.meta) && k.name?.length === 1 ? k.name : ""))
+  if (key) app.press({ key, ctrlKey: !!k.ctrl, altKey: !!k.meta || !!k.option, shiftKey: !!k.shift })
+  wake()
+})
+r.keyInput.on("paste", (e: any) => {
+  app.paste(e.text ?? new TextDecoder().decode(e.bytes ?? new Uint8Array()))
+  wake()
+})
+r.on("resize", (w: number, h: number) => {
+  fb.width = w
+  fb.height = h
+  app.resize()
+  wake()
+})
+r.on("focus", () => {
+  focused = true
+  wake()
+})
+r.on("blur", () => (focused = false))
+for (const s of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.on(s, quit) // SIGHUP: the SSH link dropped
+setInterval(save, 20_000).unref()
+
+draw()
+setTimeout(() => {
+  app.resize()
+  wake()
+}, 400) // the terminal answers with its pixel size a moment after start
