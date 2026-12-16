@@ -1,0 +1,119 @@
+"""Talk to the agent from the terminal, with read-only access to one project folder.
+
+    python daex.py                      # chat about the current folder
+    python daex.py --root ../Icarus     # chat about another folder
+    python daex.py "where is the config loaded?"   # one question, then exit
+
+In a chat, /new starts a fresh conversation and /exit (or Ctrl-D) quits. Ctrl-C stops
+the current answer and forgets that question.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import client
+from harness import Agent, Memory, Result, ToolCall
+from tools import read_only_tools
+
+SYSTEM_PROMPT = (
+    "You are an agent helping with the project in the folder {root}. You can read it "
+    "but not change it: list folders, find files, search their contents, read files. "
+    "Look things up instead of assuming. Old tool results get removed to save space, so "
+    "as soon as you read a fact you will need later, record it with save_note. Never "
+    "state a value you cannot see in a result, a note or one of your own earlier answers: "
+    "read it again. Your earlier answers stay reliable after the tool calls behind them "
+    "are removed. When you have the answer, reply with it and no tool call."
+)
+
+DIM, RESET = ("\033[2m", "\033[0m") if sys.stdout.isatty() else ("", "")
+
+
+def show_tool(call: ToolCall, output: str) -> None:
+    try:
+        args = ", ".join(f"{k}={v!r}" for k, v in json.loads(call.arguments or "{}").items())
+    except json.JSONDecodeError:
+        args = call.arguments
+    first = output.splitlines()[0][:80] if output else ""
+    print(f"{DIM}  · {call.name}({args}) → {first}{RESET}", flush=True)
+
+
+def make_agent(root: Path, args: argparse.Namespace) -> Agent:
+    def send(messages, tools):
+        return client.send_prompt(messages, tools=tools, temperature=args.temperature)
+
+    return Agent(
+        send,
+        tools=read_only_tools(root),
+        max_turns=args.max_turns,
+        system=SYSTEM_PROMPT.format(root=root),
+        memory=Memory(max_tokens=args.budget),
+        on_tool=show_tool,
+    )
+
+
+def ask(agent: Agent, question: str) -> Result | None:
+    """Run one question. On Ctrl-C or a server error the conversation is left as it was."""
+    saved = list(agent.memory.messages)
+    try:
+        result = agent.run(question)
+    except KeyboardInterrupt:
+        agent.memory.messages = saved
+        print("\n[stopped; that question was forgotten]")
+        return None
+    except ConnectionError as exc:
+        agent.memory.messages = saved
+        print(f"[error] {exc}")
+        return None
+    print(result.reply or "(no answer)")
+    if not result.done:
+        explain = {
+            "max_turns": f"it used all {agent.max_turns} turns; ask it to continue",
+            "length": "the reply was cut off at the token limit",
+            "over_budget": "the conversation is over its budget; /new starts a fresh one",
+            "empty": "the model replied with nothing",
+        }
+        print(f"[unfinished: {explain.get(result.reason, result.reason)}]")
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("question", nargs="*", help="ask this once and exit")
+    parser.add_argument("--root", type=Path, default=Path.cwd(), help="project folder (default: here)")
+    parser.add_argument("--endpoint", default=client.ENDPOINT, help="OpenAI-compatible base URL")
+    parser.add_argument("--budget", type=int, default=16_000, help="context budget in tokens")
+    parser.add_argument("--max-turns", type=int, default=15, help="model calls per question")
+    parser.add_argument("--temperature", type=float, default=0.7)
+    args = parser.parse_args()
+
+    root = args.root.resolve()
+    if not root.is_dir():
+        parser.error(f"{root} is not a folder")
+    client.ENDPOINT = args.endpoint.rstrip("/")
+    agent = make_agent(root, args)
+
+    if args.question:
+        result = ask(agent, " ".join(args.question))
+        return 0 if result and result.done else 1
+
+    print(f"{DIM}reading {root} · /new for a fresh conversation · /exit to quit{RESET}")
+    while True:
+        try:
+            question = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if question in ("/exit", "/quit"):
+            return 0
+        if question == "/new":
+            agent = make_agent(root, args)
+            print("[new conversation]")
+            continue
+        if question:
+            ask(agent, question)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

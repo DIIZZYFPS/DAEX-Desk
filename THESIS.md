@@ -14,6 +14,14 @@ history trim must drop tool work before the model's own earlier answers, or the 
 it found. On this hardware the KV cache does not slow down as it fills: the cost that matters is
 cache misses, not context depth.
 
+Reading a whole document is the exception to cutting early. The same cut and stubbing made the
+model re-read stubbed pages until it ran out of turns (11/18 correct). Serving files in 8,000-char
+pages, kept while the model pages through the file, answered **18/18 with 73% fewer tokens sent and
+86% fewer recomputed**. The price is about 2k more recomputed tokens per single-fact lookup.
+Retrieving only the chunks relevant to a goal works for lookups (hybrid keyword and vector search
+put the answer in the top 5 for 26 of 29 goals) but not for whole-document questions, and needs an
+index this project does not have yet.
+
 ## 1. Setup
 
 | Part | Value |
@@ -22,7 +30,8 @@ cache misses, not context depth.
 | Model | Qwen4-35B-A3B UD-Q4_K_XL (~36 GB): part of it runs from system RAM via `--fit-target 4600` |
 | Server | llama.cpp `llama-server`, 1 slot, `--ctx-size 131072`, KV cache q4_0, flash attention, MTP draft (n-max 2), RAM prompt cache 8 GB (default) |
 | Chat template | keeps earlier turns' reasoning in the prompt (`preserve_thinking` defaults to true) |
-| Harness | `harness.py` (`Agent`, `Memory`), tools from `tools.py` (`read_file`, `run_command`) |
+| Harness | `harness.py` (`Agent`, `Memory`), tools from `tools.py` (`read_file`, `run_command`; `daex.py` uses `list_dir`, `find_files`, `search` and `read_file`) |
+| Embedder (3.10 only) | Qwen3-Embedding-0.6B Q8 on a second `llama-server` (:8090), CPU only, 4 threads |
 
 **Original harness** (`.backup/harness.v3.py`): tool output cut to its first 8,000 characters; a
 16k-token memory budget, trimmed only when a request passes 80% of it (shorten old results, then
@@ -215,16 +224,117 @@ The difference is probably the server rolling back the generated tokens; it was 
 at 120k costs 76 ms. A long context that stays cached is nearly free on this machine; a harness
 should minimise recomputed tokens, not context length for its own sake.
 
+### 3.7 Reading whole documents (6 tasks × 3 runs)
+
+Asked "tell me the argument of THESIS.md", the harness from 3.4 gave no answer in one of three
+tries and a confident answer with wrong numbers in another. The 1,500-char cut shows 1,000 new
+characters per read plus the same file ending every time, and each page is stubbed two turns later,
+while the model still needs it to summarise. It re-read pages until it ran out of turns.
+
+`experiments/doc_read.py` asks six questions about five long files, frozen in
+`experiments/doc_corpus/` (this thesis and `harness.py` as they were then, and three Icarus ADRs of
+11–20k chars). Five need facts from across a whole file; one (`adr3_needle`) is a single lookup.
+An answer is correct when it contains every expected fact; the `thesis_argument` task also fails an
+answer that calls eager stubbing rejected, the error seen above. Each variant changes one thing:
+
+| Variant | Correct | Out of turns | Turns | Sent | Recomputed | Time |
+|---|---|---|---|---|---|---|
+| `before`: 1,500 start+end cut, stub after 2 | 11/18 | 7 | 12.3 | 42k | 29k | 75 s |
+| `paged`: 4,000-char pages with the next offset | 13/18 | 4 | 10.2 | 36k | 23k | 54 s |
+| `paged_keep`: as `paged`, pages never stubbed | **18/18** | 0 | 5.7 | 17k | **4.2k** | 30 s |
+| `paged_all`: as `paged_keep`, plus outline and final answer | 18/18 | 0 | 5.7 | 18k | 4.6k | 26 s |
+| `paged8k_all`: as `paged_all`, 8,000-char pages | 18/18 | 0 | **4.0** | **11k** | 5.1k | **23 s** |
+
+- **Stubbing is what breaks document reading.** Clean pages alone barely helped; keeping them made
+  every answer correct and cut recomputation by 85%, because the model stopped re-reading.
+- **8k pages** saved 1.7 turns and a third of the tokens sent over 4k pages. Peak context stayed at
+  5–6k tokens for every variant: these files fit easily.
+- **An outline of headings or functions with offsets** at the top of the first page changed nothing.
+- **The final no-tools answer** never fired: with pages kept, no run ran out of turns.
+- The single lookup (`adr3_needle`) was correct in every variant.
+
+### 3.8 The change, ported and checked on both benchmarks
+
+Ported to `harness.py` and `tools.py`: `read_file` returns 8,000-char pages marked with the range
+and the next offset; the harness does not cut them (`Tool.paged`) and does not stub them early; when
+turns run out the agent makes one call without tools for a best-effort answer.
+
+| | Before | After |
+|---|---|---|
+| Documents (3.7 tasks, 6 × 3): correct | 11/18 | **18/18** |
+| Documents: sent / recomputed / time | 42k / 29k / 75 s | **10.9k / 4.0k / 22 s** |
+| Single facts (3.4 tasks, 6 × 4): correct | 24/24 | 24/24 |
+| Single facts: sent / recomputed / time | 4.2k / 1.8k / 8.0 s | 7.3k / 3.7k / 10.0 s |
+
+The "before" single-fact run was repeated fresh for this comparison; it matches 3.4 (4.2k sent,
+1.8k recomputed). Lookups got dearer because the model opens each file with `read_file` before it
+greps, and now sees 8k of it instead of 1,500 chars. Most of it is the `incident` task: four files
+read in one turn, so four pages in every later prompt (9.3k → 27k sent). One document question now
+saves about 31k sent and 25k recomputed; one lookup costs about 3k and 1.9k more.
+
+### 3.9 Keeping pages only while the model pages
+
+Keeping every page means a page opened once for a lookup stays until a trim. The rule tried here:
+keep a file's pages only once the model has asked for a later page of it (an `offset` above 0);
+otherwise stub it like any result.
+
+| | Keep every page | Keep while paging |
+|---|---|---|
+| Single facts: sent / recomputed / time | 7.3k / 3.7k / 10.0 s | 7.4k / 3.7k / 11.2 s |
+| Documents: correct, sent / recomputed | 18/18, 10.9k / 4.0k | 18/18, 11.4k / 4.1k |
+| Long sessions (4 × 12 questions): correct | 48/48 | 48/48 |
+| Long sessions: sent / recomputed per session | 80k / 5.1k | **51k** / 5.3k |
+| Long sessions: cache hit rate / peak context | 94% / 6.6k | 90% / **4.3k** |
+
+The short benchmarks finish in about three turns, before any page is old enough to stub, so they
+cannot tell the two apart. In long sessions the rule sends about 35% less, at the same recomputation:
+stubbing an old page invalidates a little of the cache, about what sending less saves. Long sessions
+are back to their cost before 3.7 (54k sent, 5.3k recomputed in 3.5). The rule was kept.
+
+The long sessions ran at 16k and 8k budgets, 2 sessions each; no trim fired at either, so the four
+sessions per version are pooled. They vary a lot: two sessions of the same version sent 107k and 53k.
+
+### 3.10 Retrieving the relevant part of a file (no harness change)
+
+Could `read_file(path, goal)` return only the chunks of a long file that matter to the goal?
+`experiments/retrieval.py` splits six files (this thesis and the three Icarus ADRs from 3.7,
+`harness.py`, and the 58 KB log) into chunks of about 800 chars, and ranks them against 29 goals: 19 phrased in
+other words than the file uses, 9 using the file's own terms, 1 whole-document question. It reports
+where the chunk holding the answer's exact text ranks.
+
+| Method | Top 1 | Top 3 | Top 5 | MRR | Worst |
+|---|---|---|---|---|---|
+| Keyword (BM25) | 9 | 18 | 21 | 0.50 | 25 |
+| Vector (Qwen3-Embedding-0.6B) | **12** | 20 | 25 | **0.60** | 11 |
+| Hybrid: reciprocal rank fusion, k=10 | 10 | **21** | **26** | 0.57 | **7** |
+
+- **Vector search wins on paraphrase** (17 of 19 in the top 5), e.g. "which worker crashed" when the
+  log says FATAL: keyword search ranked it 25th of 75.
+- **Keyword search wins on exact terms** (9 of 9 in the top 3; vector 6), such as
+  `handoff/<feature>/` or "Deferred".
+- **The hybrid is never the best at either but avoids both failures**: worst rank 7, and the most
+  goals in the top 5. Use it when returning several chunks; vector alone when returning one.
+- **No method finds "the argument" of a document** (ranks 3–11): whole-document questions still need
+  the whole document (3.7).
+- **Embedding is slow on this setup**: about 1,000 chars/s on CPU (112 s for the six files), about
+  4× slower than letting the main model prefill the file. Retrieval only pays with an index built in
+  the background and kept by file hash. A query takes 30–80 ms; keyword scoring is negligible.
+
+Retrieval was deferred until the agent has persistent memory, which needs the same index and storage.
+
 ## 4. What changed in `harness.py`
 
 | Change | Where |
 |---|---|
-| Tool output cut to 1,500 characters, start (2/3) and end (1/3) kept | `MAX_TOOL_OUTPUT_CHARS`, `HEAD_SHARE`, `truncate()` |
+| Tool output cut to 1,500 characters, start (2/3) and end (1/3) kept (except `read_file`, below) | `MAX_TOOL_OUTPUT_CHARS`, `HEAD_SHARE`, `truncate()` |
 | The notice gives the exact offset to read next for tools with an `offset` argument, and says to narrow the command (`grep`, `head`, `tail`, `sed`) for others | `truncate()` |
 | A tool result is stubbed once 2 assistant turns have followed it | `STUB_AFTER_TURNS`, `Memory._stub_used()` |
 | The history trim deletes tool work before earlier questions and answers | `Memory.fit()`, `_is_tool_work()` |
 | The system prompt counts the model's own earlier answers as reliable | `SYSTEM_PROMPT` |
 | The hint on cut unread results no longer gives a wrong offset | `Memory._cut_unread()` |
+| `read_file` returns 8,000-char pages with the next offset, and is not cut | `tools.READ_PAGE_CHARS`, `Tool.paged`, `PAGE_MARK` |
+| Pages of a file the model reads page by page are not stubbed early | `Memory._stub_used()`, `Memory._files_being_read()` |
+| Out of turns, one more call without tools gives a best-effort answer | `FINAL_ANSWER`, `Agent._final_answer()` |
 
 ## 5. Rejected ideas
 
@@ -234,6 +344,9 @@ should minimise recomputed tokens, not context length for its own sake.
 | Caps of 3,000 or 6,000 characters | more tokens than 1,500, no accuracy gain |
 | Spilling cut command output to a file | the model almost never read it |
 | A start-only cut of any size | it hides end-of-output errors and causes re-runs |
+| Cutting and stubbing `read_file` like other tools | whole-document questions fail (3.7) |
+| An outline at the top of a file's first page | no change in turns or answers (3.7) |
+| Keeping every page until a trim | 35% more context in long sessions than keeping them only while paging (3.9) |
 
 ## 6. Limits of this work
 
@@ -246,15 +359,24 @@ should minimise recomputed tokens, not context length for its own sake.
   run, which raises hit rates for every strategy alike.
 - **The KV test** used one slot and sequential requests, and stopped at about 120k; other clients
   also use this server.
+- **Document answers are graded by keywords**, which shows that facts are present, not that the
+  summary is sound. The documents are 11–20k chars; much longer ones would need trims.
+- **Retrieval ranks** (3.10) use goals written after reading the files, and say whether the answer's
+  text is in a chunk, not whether the model then answers correctly.
 
 ## 7. Next steps
 
 1. Make recall survive deep trims: have the harness replace a dropped stretch of turns with a short
    summary of what was found, or prompt the model harder to use `save_note`.
-2. Wire the harness up: nothing in the project creates an `Agent` yet, and `test.py` (the server
-   client) cannot be passed to it directly. Wrap it:
-   `lambda messages, tools: send_prompt(messages, tools=tools)`.
+2. ~~Wire the harness up.~~ Done: `daex.py` runs the agent on the local model with read-only
+   tools (`list_dir`, `find_files`, `search`, `read_file`).
 3. Re-run the benchmark on real tasks from this project, and on a second model.
+4. Win back the cost of single-fact lookups (3.8): for example a smaller first page (4k at offset 0,
+   8k after it), checked on both benchmarks.
+5. With persistent memory: index files in the background by content hash, and let `read_file`
+   take a goal and return hybrid-ranked chunks (3.10) for long files and specific goals; keep
+   whole-file reading for small files and whole-document questions. At a trim, replace a file's
+   pages with its path, hash and the chunks relevant to the task, rather than a summary of it.
 
 ## Appendix: reproducing
 
@@ -265,10 +387,15 @@ python bench.py summary results/x.jsonl
 python long_session.py --strategies baseline,harness --repeats 3 --out results/long_x.jsonl
 python long_session.py --summary --out results/long_x.jsonl
 python kv_depth.py --out results/kv_x.jsonl
+python doc_read.py run --variants before,paged8k_all,harness --repeats 3 --out results/doc_x.jsonl
+python doc_read.py summary results/doc_x.jsonl
+python retrieval.py      # needs the embedding server on :8090 for queries
 ```
 
-`bench.py run` regenerates `experiments/fixture/` each time. The `harness` strategy runs the current
-`harness.Agent` unmodified; the others are subclasses in `bench.py`.
+`bench.py run` regenerates `experiments/fixture/` each time. The `harness` strategy (and variant, in
+`doc_read.py`) runs the current `harness.Agent` unmodified; the others are subclasses. Earlier
+versions of the harness are in `.backup/`: `harness.v4.py` before 3.8, `harness.v5.py` keeping every
+page (3.8), `harness.v6.py` keeping pages while paging (3.9, the current one).
 
 | Results file | Section |
 |---|---|
@@ -278,4 +405,8 @@ python kv_depth.py --out results/kv_x.jsonl
 | `results/validate.jsonl`, `results/validate2.jsonl` | 3.4, 3.5 |
 | `results/long.jsonl`, `long_m5.jsonl`, `long_m5_fix.jsonl`, `long_m4.jsonl` | 3.5 |
 | `results/kv_depth.jsonl` | 3.6 |
+| `results/doc_read.jsonl` (its `current` variant is `before`) | 3.7 |
+| `results/port_before.jsonl`, `port_after.jsonl`, `doc_read_port.jsonl` | 3.8 |
+| `results/port_paging.jsonl`, `doc_read_paging.jsonl`, `long_paging.jsonl`, `long_keepall.jsonl` | 3.9 |
+| `results/retrieval.jsonl` | 3.10 |
 | `results/*.transcripts.jsonl` | every message of each run, for rounds 2–3 and the checks |

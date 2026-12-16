@@ -22,6 +22,16 @@ MAX_TOOL_OUTPUT_CHARS = 1_500
 HEAD_SHARE = 2 / 3
 STUB_CHARS = 200
 STUB_AFTER_TURNS = 2  # results this many assistant turns old are shortened to a stub
+# A paged tool (read_file) marks each page with this. Once the model asks for a later page
+# of a file, that file's pages are not stubbed early: a model reading a document needs the
+# earlier pages, and without them it re-reads the file until it runs out of turns
+# (experiments/doc_read.py: 11/18 correct with stubbing, 18/18 without). A first page read
+# only to look something up is stubbed like any other result.
+PAGE_MARK = "[page: chars"
+FINAL_ANSWER = (
+    "You are out of tool calls. Answer now from what you have read. Say which parts you "
+    "could not check instead of guessing them."
+)
 NOTES_SHARE = 0.2  # of the token budget
 NOTES_HEADER = "Notes you saved earlier:"
 
@@ -49,6 +59,7 @@ class Tool:
     description: str
     parameters: dict  # JSON Schema of the arguments
     run: Callable[..., str]
+    paged: bool = False  # returns bounded pages marked with PAGE_MARK: not truncated
 
     def schema(self) -> dict:
         return {
@@ -68,7 +79,8 @@ class Memory:
     """In-process conversation history, kept under a token budget.
 
     Tool results are shortened to a stub once `stub_after` assistant turns have
-    followed them: by then the model has used them or saved a note. That only edits
+    followed them: by then the model has used them or saved a note. Pages of a file the
+    model is reading page by page are kept until a trim, since it still needs them. That only edits
     the last few turns, so the server recomputes little of the prompt. The rest of the
     history changes only when a request would pass `high` of the budget; it then
     shrinks to `low`.
@@ -124,12 +136,37 @@ class Memory:
         """Shorten results that `stub_after` assistant turns have already followed."""
         if self.stub_after is None:
             return
+        reading = self._files_being_read()
         seen = 0
         for message in reversed(self.messages):
             if message["role"] == "assistant":
                 seen += 1
             elif message["role"] == "tool" and seen >= self.stub_after:
+                if PAGE_MARK in message["content"] and message["tool_call_id"] in reading:
+                    continue
                 _stub(message)
+
+    def _files_being_read(self) -> set[str]:
+        """Ids of the page results of files the model has asked a later page of."""
+        page_ids = {
+            m["tool_call_id"] for m in self.messages
+            if m["role"] == "tool" and PAGE_MARK in m["content"]
+        }
+        pages: dict[str, list[str]] = {}  # path -> ids of its page results
+        paging: set[str] = set()
+        for message in self.messages:
+            for call in message.get("tool_calls") or []:
+                if call["id"] not in page_ids:
+                    continue
+                try:
+                    args = json.loads(call["function"]["arguments"] or "{}")
+                    path, offset = str(args["path"]), args.get("offset") or 0
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    continue
+                pages.setdefault(path, []).append(call["id"])
+                if isinstance(offset, int) and offset > 0:
+                    paging.add(path)
+        return {call_id for path in paging for call_id in pages[path]}
 
     def fit(self, task: Message, extra_chars: int) -> None:
         """Stub used results; if still too big, drop old turns, then cut new results.
@@ -257,7 +294,9 @@ class Agent:
         max_turns: int = 10,
         system: str = SYSTEM_PROMPT,
         memory: Memory | None = None,
+        on_tool: Callable[[ToolCall, str], None] | None = None,
     ):
+        """`on_tool` sees each tool call and the result the model gets, e.g. to show progress."""
         if max_turns < 1:
             raise ValueError("max_turns must be at least 1")
         self.send = send
@@ -265,6 +304,7 @@ class Agent:
         self.max_turns = max_turns
         self.system = system
         self.memory = memory or Memory()
+        self.on_tool = on_tool
         self.tools["save_note"] = Tool(
             "save_note",
             "Record a short fact you will need later. Notes are never removed.",
@@ -318,11 +358,30 @@ class Agent:
                 return Result(text, turn, done=bool(text), reason="answered" if text else "empty")
 
             for call in reply.tool_calls:
+                output = self._call(call)
+                if self.on_tool:
+                    self.on_tool(call, output)
                 self.memory.messages.append(
-                    {"role": "tool", "tool_call_id": call.id, "content": self._call(call)}
+                    {"role": "tool", "tool_call_id": call.id, "content": output}
                 )
 
-        return Result(text, self.max_turns, done=False, reason="max_turns")
+        return Result(self._final_answer(system, task_message, overhead) or text,
+                      self.max_turns, done=False, reason="max_turns")
+
+    def _final_answer(self, system: Message, task_message: Message, overhead: int) -> str:
+        """One more call without tools, so running out of turns still gives an answer."""
+        self.memory.messages.append({"role": "user", "content": FINAL_ANSWER})
+        self.memory.fit(task_message, overhead)
+        try:
+            reply = self.send([system, *self.memory.messages], [])
+        except Exception:
+            self.memory.messages.pop()
+            return ""
+        if reply.finish_reason == "length" or not reply.content.strip():
+            self.memory.messages.pop()
+            return ""
+        self.memory.messages.append({"role": "assistant", "content": reply.content})
+        return reply.content.strip()
 
     def _forget_unanswered(self, task_message: Message) -> None:
         if self.memory.messages and self.memory.messages[-1] is task_message:
@@ -338,4 +397,4 @@ class Agent:
             output = tool.run(**args)
         except Exception as exc:
             return f"Error: {type(exc).__name__}: {exc}"
-        return truncate(output, tool, args)
+        return output if tool.paged else truncate(output, tool, args)

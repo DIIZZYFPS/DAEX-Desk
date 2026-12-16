@@ -1,29 +1,84 @@
-"""The two starter tools: read a file, and run a command after approval."""
+"""Starter tools.
 
+The read-only tools run without approval, so every path they take stays inside the
+project folder. `run_command` can change things, so the user approves each call; it
+is kept for the experiments until execution gating replaces it.
+
+Each read-only tool takes `offset`, the characters of its output to skip. read_file
+returns pages and says where the next one starts; when another tool's output is cut,
+`harness.truncate` tells the model the exact offset that shows the rest.
+"""
+
+import fnmatch
+import os
+import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
-from harness import Tool
+from harness import PAGE_MARK, Tool
+
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+MAX_SEARCH_FILE_BYTES = 2_000_000
+# read_file pages its own output instead of being cut by harness.truncate. 8,000 was the
+# cheapest page size for reading whole documents (experiments/doc_read.py).
+READ_PAGE_CHARS = 8_000
+OFFSET = {"type": "integer", "description": "Characters of the output to skip"}
 
 
 def ask_user(command: str) -> bool:
     return input(f"run `{command}`? [y/N] ").strip().lower() == "y"
 
 
-def read_file_tool(root: Path) -> Tool:
+class OutsideRoot(ValueError):
+    pass
+
+
+def _resolve(root: Path, path: str) -> Path:
+    target = (root / path).resolve()
+    if not target.is_relative_to(root):
+        raise OutsideRoot(f"{path} is outside the project folder")
+    return target
+
+
+def _page(text: str, offset: int) -> str:
+    return text[max(0, offset) :]
+
+
+def _walk(root: Path, start: Path) -> Iterator[Path]:
+    """Files under `start`, sorted, skipping caches and links that leave the root."""
+    for folder, dirs, files in os.walk(start):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            path = Path(folder, name)
+            if path.resolve().is_relative_to(root):
+                yield path
+
+
+def _is_binary(path: Path) -> bool:
+    with path.open("rb") as file:
+        return b"\0" in file.read(1024)
+
+
+def read_file_tool(root: Path, page: int = READ_PAGE_CHARS) -> Tool:
     root = root.resolve()
 
     def read_file(path: str, offset: int = 0) -> str:
-        target = (root / path).resolve()
-        # Reads run without approval, so they stay inside the project folder.
-        if not target.is_relative_to(root):
-            return f"Error: {path} is outside {root}"
-        return target.read_text(errors="replace")[max(0, offset) :]
+        text = _resolve(root, path).read_text(errors="replace")
+        offset = max(0, offset)
+        end = min(len(text), offset + page)
+        if end >= len(text):
+            footer = f"{PAGE_MARK} {offset}-{end} of {len(text)}; end of file]"
+        else:
+            footer = (
+                f"{PAGE_MARK} {offset}-{end} of {len(text)}. You have NOT seen the rest: "
+                f"read_file with offset={end} for the next page.]"
+            )
+        return f"{text[offset:end]}\n{footer}"
 
     return Tool(
         "read_file",
-        "Read a text file. Paths are relative to the project folder.",
+        f"Read a text file, {page} characters per call. Paths are relative to the project folder.",
         {
             "type": "object",
             "properties": {
@@ -33,7 +88,158 @@ def read_file_tool(root: Path) -> Tool:
             "required": ["path"],
         },
         read_file,
+        paged=True,
     )
+
+
+def list_dir_tool(root: Path) -> Tool:
+    root = root.resolve()
+
+    def list_dir(path: str = ".", depth: int = 1, offset: int = 0) -> str:
+        start = _resolve(root, path)
+        if not start.is_dir():
+            return f"Error: {path} is not a folder"
+        depth = max(1, min(depth, 5))
+        lines: list[str] = []
+
+        def visit(folder: Path, level: int) -> None:
+            try:
+                entries = sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+            except PermissionError:
+                lines.append(f"{'  ' * level}[no permission]")
+                return
+            for entry in entries:
+                indent = "  " * level
+                if entry.is_symlink():
+                    # Shown, never followed: a link can loop back up or leave the project.
+                    lines.append(f"{indent}{entry.name} -> {os.readlink(entry)}")
+                    continue
+                if entry.is_dir():
+                    if entry.name in SKIP_DIRS:
+                        lines.append(f"{indent}{entry.name}/ [skipped]")
+                        continue
+                    lines.append(f"{indent}{entry.name}/")
+                    if level + 1 < depth:
+                        visit(entry, level + 1)
+                else:
+                    try:
+                        size = entry.stat().st_size
+                    except OSError:
+                        size = 0
+                    lines.append(f"{indent}{entry.name} ({size} bytes)")
+
+        visit(start, 0)
+        return _page("\n".join(lines) or "(empty folder)", offset)
+
+    return Tool(
+        "list_dir",
+        "List a folder in the project, with file sizes. depth 1 lists only its entries; "
+        "up to 5 goes into subfolders.",
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Folder, relative to the project. Default ."},
+                "depth": {"type": "integer", "description": "Levels to show, 1-5. Default 1"},
+                "offset": OFFSET,
+            },
+        },
+        list_dir,
+    )
+
+
+def find_files_tool(root: Path) -> Tool:
+    root = root.resolve()
+
+    def find_files(pattern: str, path: str = ".", offset: int = 0) -> str:
+        start = _resolve(root, path)
+        if not start.is_dir():
+            return f"Error: {path} is not a folder"
+        # A pattern with a slash matches the path from the project folder, otherwise the name.
+        found = [
+            str(file.relative_to(root))
+            for file in _walk(root, start)
+            if fnmatch.fnmatch(str(file.relative_to(root)) if "/" in pattern else file.name, pattern)
+        ]
+        if not found:
+            return f"No files match {pattern!r}"
+        return _page(f"{len(found)} files\n" + "\n".join(found), offset)
+
+    return Tool(
+        "find_files",
+        "Find files by name. Patterns use * and ?, like *.py or test_*; a pattern with "
+        "a / matches the path from the project folder, like src/*/config.*",
+        {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string", "description": "Folder to search in. Default ."},
+                "offset": OFFSET,
+            },
+            "required": ["pattern"],
+        },
+        find_files,
+    )
+
+
+def search_tool(root: Path) -> Tool:
+    root = root.resolve()
+
+    def search(
+        pattern: str,
+        path: str = ".",
+        files: str = "",
+        ignore_case: bool = False,
+        offset: int = 0,
+    ) -> str:
+        try:
+            regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+        except re.error as exc:
+            return f"Error: bad pattern: {exc}"
+        start = _resolve(root, path)
+        targets = [start] if start.is_file() else _walk(root, start)
+        lines: list[str] = []
+        for file in targets:
+            if files and not fnmatch.fnmatch(file.name, files):
+                continue
+            try:
+                if file.stat().st_size > MAX_SEARCH_FILE_BYTES or _is_binary(file):
+                    continue
+                text = file.read_text(errors="replace")
+            except OSError:
+                continue
+            name = file.relative_to(root)
+            # The character offset of each line lets read_file open the file right there.
+            position = 0
+            for number, line in enumerate(text.splitlines(keepends=True), 1):
+                if regex.search(line):
+                    lines.append(f"{name}:{number} (offset {position}): {line.rstrip()[:300]}")
+                position += len(line)
+        if not lines:
+            return f"No matches for {pattern!r}"
+        return _page(f"{len(lines)} matches\n" + "\n".join(lines), offset)
+
+    return Tool(
+        "search",
+        "Search file contents with a regular expression (Python syntax). Each match shows "
+        "file:line and the offset to pass to read_file to open the file at that line.",
+        {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string", "description": "File or folder to search. Default ."},
+                "files": {"type": "string", "description": "Only file names like this, e.g. *.py"},
+                "ignore_case": {"type": "boolean"},
+                "offset": OFFSET,
+            },
+            "required": ["pattern"],
+        },
+        search,
+    )
+
+
+def read_only_tools(root: Path) -> list[Tool]:
+    """Everything the agent may use without asking: nothing here changes the disk."""
+    return [read_file_tool(root), list_dir_tool(root), find_files_tool(root), search_tool(root)]
 
 
 def run_command_tool(root: Path, approve: Callable[[str], bool] = ask_user) -> Tool:
