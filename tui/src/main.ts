@@ -6,6 +6,7 @@
 //
 // Ctrl+C stops an answer, or leaves when there is none. Ctrl+Q always leaves.
 import { FrameBufferRenderable, RGBA, createCliRenderer } from "@opentui/core"
+import { LinkProbe } from "./probe"
 import { appendFileSync, readFileSync, statSync } from "node:fs"
 import { userInfo } from "node:os"
 import { resolve } from "node:path"
@@ -58,6 +59,20 @@ const r = await createCliRenderer({
   enableMouseMovement: !L.remote, // pointer movement is input traffic on a remote link
   exitSignals: [],
 })
+
+// over SSH the link is measured, and pacing follows what it can carry (see probe.ts). An explicit DAEX_TUI_KBPS wins
+const probe = L.remote && !process.env.DAEX_TUI_KBPS
+  ? new LinkProbe((s) => {
+      try {
+        return !!(r as any).nativeSession?.write(new TextEncoder().encode(s))
+      } catch {
+        return false
+      }
+    }, 64_000) // a slow start: a fast link proves itself within seconds, a slow one is never flooded
+  : null
+if (probe) r.prependInputHandler((seq) => probe.input(seq, performance.now()))
+// once the link has answered, frames are limited by what it carries, not by a fixed guess
+const MEASURED = { live: 30, rest: 30, blur: 2 }
 
 let machine: Machine | null = null, detecting = false
 let agent: AgentConnector | null = null
@@ -198,6 +213,12 @@ let drawErrors = 0
 function draw() {
   timer = null
   if (stopped) return
+  // the link is known to be behind: draw nothing until it has caught up, since another frame would only wait in line
+  if (probe?.behind(performance.now())) {
+    probe.tick(performance.now())
+    timer = setTimeout(draw, 15)
+    return
+  }
   try {
     paint()
   } catch (e) {
@@ -206,7 +227,7 @@ function draw() {
     next(performance.now(), 0)
   }
 }
-function paint() {
+function paint(artDue = true) {
   const t0 = performance.now(), b = fb.frameBuffer
   if (r.width < 60 || r.height < 18) {
     b.clear(VOID)
@@ -219,7 +240,7 @@ function paint() {
     fb.width = r.width
     fb.height = r.height
   }
-  const o = app.frame(t0), N = o.w * o.h, W = Math.min(o.w, b.width), H = Math.min(o.h, b.height)
+  const o = app.frame(t0, artDue), N = o.w * o.h, W = Math.min(o.w, b.width), H = Math.min(o.h, b.height)
   if (seen.ch.length !== N) seen = { ch: new Uint16Array(N), fg: new Uint32Array(N) }
   let changed = 0
   for (let y = 0; y < H; y++)
@@ -240,11 +261,13 @@ function paint() {
     fps = (frames * 1000) / (t0 - tFps)
     frames = 0
     tFps = t0
-    if (process.env.DAEX_TUI_LOG) appendFileSync(process.env.DAEX_TUI_LOG, JSON.stringify({ fps: +fps.toFixed(1), ms: +ms.toFixed(1), worst: +worst.toFixed(1), kBps: +((bytesAvg * fps) / 1000).toFixed(1), w: o.w, h: o.h }) + "\n")
+    if (probe) probe.usage = bytesAvg * fps
+    if (process.env.DAEX_TUI_LOG) appendFileSync(process.env.DAEX_TUI_LOG, JSON.stringify({ fps: +fps.toFixed(1), ms: +ms.toFixed(1), worst: +worst.toFixed(1), kBps: +((bytesAvg * fps) / 1000).toFixed(1), w: o.w, h: o.h, ...(probe && { lag: Math.round(probe.lag), base: Math.round(probe.base), budget: Math.round(probe.budget / 1000), answered: probe.answered }) }) + "\n")
   }
-  if (stats) overlay([`${o.w}×${o.h}  ${fps.toFixed(0)} fps  ${ms.toFixed(1)} ms  worst ${worst.toFixed(0)}  ~${((bytesAvg * fps) / 1000).toFixed(0)} kB/s${L.remote ? "  " + L.remote : ""}`], o.h - 1, o.w)
+  if (stats) overlay([`${o.w}×${o.h}  ${fps.toFixed(0)} fps  ${ms.toFixed(1)} ms  worst ${worst.toFixed(0)}  ~${((bytesAvg * fps) / 1000).toFixed(0)} kB/s${L.remote ? "  " + L.remote : ""}${probe?.answered ? `  lag ${probe.lag.toFixed(0)}/${probe.base.toFixed(0)} ms  budget ${(probe.budget / 1000).toFixed(0)} kB/s` : probe ? "  unmeasured" : ""}`], o.h - 1, o.w)
   r.requestRender()
-  next(t0, bytes)
+  probe?.tick(performance.now())
+  if (artDue) next(t0, bytes)
 }
 function overlay(lines: string[], y: number, w: number) {
   lines.forEach((s, j) => {
@@ -257,11 +280,25 @@ function overlay(lines: string[], y: number, w: number) {
 // moving or resting: 30 a second; not looked at: 2 (less over SSH; see link.ts). A frame that would send
 // more than the link's budget delays the next one, so a slow link gets fewer, whole frames.
 const next = (t0: number, bytes: number) => {
-  const f = !focused ? L.fps.blur : app.pace() === "live" ? L.fps.live : L.fps.rest
-  const wait = Math.max(1000 / f, (bytes / L.budget) * 1000) - (performance.now() - t0)
+  const measured = probe?.answered, F = measured ? MEASURED : L.fps, budget = probe ? probe.budget : L.budget
+  const f = !focused ? F.blur : app.pace() === "live" ? F.live : F.rest
+  const wait = Math.max(1000 / f, (bytes / budget) * 1000) - (performance.now() - t0)
   if (!timer) timer = setTimeout(draw, Math.max(1, wait))
 }
+// over a remote link a key or an answer draws only the words, at once; the art keeps its own pace (see app.frame)
+let textTimer: Timer | null = null
 const wake = () => {
+  if (L.remote) {
+    if (!textTimer && !stopped)
+      textTimer = setTimeout(() => {
+        textTimer = null
+        if (stopped) return
+        try {
+          paint(false)
+        } catch {}
+      }, 0)
+    return
+  }
   if (timer) clearTimeout(timer)
   timer = setTimeout(draw, 0)
 }

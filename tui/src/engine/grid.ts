@@ -53,6 +53,10 @@ export class Grid {
   tb = new Int32Array(0)
   /** columns from `panel[0]` on have this background behind the art too: a side panel. Cleared each frame */
   panel: [x: number, bg: number] | null = null
+  /** the art as last composed, blank under text: a text-only frame lays the words over it again */
+  artCh = new Uint16Array(0)
+  artFg = new Uint32Array(0)
+  artValid = false
   out: Cells = { w: 0, h: 0, ch: new Uint16Array(0), fg: new Uint32Array(0), bg: new Uint32Array(0) }
 
   resize(w: number, h: number, aspect: number) {
@@ -72,6 +76,9 @@ export class Grid {
     this.kill = new Uint8Array(n)
     this.cov = new Uint8Array(n)
     this.mute = new Float32Array(n)
+    this.artCh = new Uint16Array(n)
+    this.artFg = new Uint32Array(n)
+    this.artValid = false
     this.tc = new Uint16Array(n)
     this.tf = new Uint32Array(n)
     this.tb = new Int32Array(n)
@@ -170,6 +177,24 @@ export class Grid {
     }
   }
 
+  /** start a frame that only changes the words: the art stays as it was last composed */
+  beginText() {
+    this.panel = null
+    this.tc.fill(0)
+    this.tb.fill(NONE)
+  }
+  /** the words over the art as last composed; cheap, and it sends only what the words changed */
+  composeText(): Cells {
+    const { out, tc, tf, tb, artCh, artFg } = this, n = this.w * this.h, w = this.w, [px, pb] = this.panel ?? [w, VOID]
+    for (let i = 0; i < n; i++) {
+      const k = tc[i]!
+      out.bg[i] = k && tb[i]! >= 0 ? tb[i]! : i % w >= px ? pb : VOID
+      out.ch[i] = k || artCh[i]!
+      out.fg[i] = k ? tf[i]! : artFg[i]!
+    }
+    return out
+  }
+
   /** clear text and keep the art out of a rectangle */
   clearRect(x0: number, y0: number, x1: number, y1: number) {
     const w = this.w
@@ -194,6 +219,8 @@ export class Grid {
       if (k) {
         out.ch[i] = k
         out.fg[i] = tf[i]!
+        this.artCh[i] = 32
+        this.artFg[i] = 0
         continue
       }
       const live = mask[i]!, tr = pL[i]!
@@ -213,6 +240,9 @@ export class Grid {
       out.ch[i] = 0x2800 | (live || pM[i]!)
       out.fg[i] = c
     }
+    // what is not text: kept, for frames that only change the words
+    for (let i = 0; i < n; i++) if (tc[i] === 0) (this.artCh[i] = out.ch[i]!), (this.artFg[i] = out.fg[i]!)
+    this.artValid = true
     return out
   }
 }

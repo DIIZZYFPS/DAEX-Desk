@@ -77,11 +77,30 @@ and each one costs 40 to 60 bytes. Locally the art sends about 0.8 MB/s at 160×
 
 - Locally it draws 30 frames a second, and 2 when the window is not focused. `DAEX_TUI_FPS=60,60,2`
   sets moving, resting and unfocused rates.
-- Over SSH (`SSH_CONNECTION`) frames drop to 12 a second while moving and 4 at rest, colours are
-  quantised more coarsely so near-identical cells are not resent, and pointer motion is not tracked.
-- Every frame's cost is estimated from the cells that changed, and the next frame waits until the
-  link's budget allows it: 150 kB/s over SSH, no limit locally. Measured at 160×45: 127 kB/s
-  over SSH, against 833 kB/s locally. On a fast LAN, raise it: `DAEX_TUI_KBPS=1000`.
+- Over SSH (`SSH_CONNECTION`) the link is measured, not guessed. About four times a second the TUI
+  asks the terminal for its status (`ESC[5n`). The answer comes back only once everything written
+  before it has been shown, so its delay is the round trip plus whatever is queued on the way
+  (sshd, TCP, a relay). The least delay lately is the round trip alone; more than that is a queue.
+  The byte budget grows while there is none and is cut when one forms, and while the link is known
+  to be behind, no frames are drawn. The screen stays current instead of running seconds late.
+  It starts at 64 kB/s and finds the link's rate within a few seconds; F12 shows the delay and
+  budget. On an emulated 50 kB/s link this took the screen from 6.8 s behind to 0.13 s, and on a
+  200 kB/s link from 6 frames a second to 24.
+- A terminal that never answers keeps the old pacing: 12 frames a second moving, 4 at rest,
+  within 150 kB/s. `DAEX_TUI_KBPS` sets a fixed budget and turns the measuring off.
+- Over SSH the words come first. A key or an answer draws only the text, at once, over the art as
+  it was last drawn; the art moves on its own schedule with what the link has left. Typing shows
+  within a round trip even while he waits for bandwidth.
+- Over SSH he only moves where he is small. Drawn large (at startup, beside the conversation, in
+  setup) he holds his pose: his motion clock stops and nothing about him is sent. As the figure in
+  the chat's side panel he is calm: no plunges or the limb wave after them, gentler wing flutter and
+  bob, embers only while he works or the context is nearly full, 4 loose feathers, no air streaks.
+- Over SSH transitions jump to where they end: no intro, no slide into the panel, no dissolve.
+- Measured at 209×57 (cells changed): startup 1,773 a frame locally, 0 over SSH; beside him 2,109
+  and 0; the chat with the panel figure 201 and 85. Switching into the chat costs 15,208 cells
+  locally and 6,830 over SSH, Alt+F 26,318 and 5,661. On an emulated 50 kB/s link with a 20 ms
+  round trip: 23 frames a second, the screen at most 51 ms behind, keys on screen in 27 ms.
+- Over SSH colours are quantised more coarsely, and pointer motion is not tracked.
 - Crop is drawn as share over SSH: a crop frame is about 270 kB, a frame every two seconds on that budget.
 - `--still`, or motion "still" in `/settings`, sends almost nothing.
 - The agent runs as a child of the TUI. If the link drops, the question being answered is lost;

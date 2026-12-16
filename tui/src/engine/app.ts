@@ -84,6 +84,20 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const say = (s: string) => (flash = [s, art.t])
   const folder = () => (cfg?.root ? cfg.root.split("/").filter(Boolean).at(-1) ?? cfg.root : "")
 
+  function textFrame(): Cells {
+    if (chat.wants) (him = false), (chat.wants = false)
+    chat.full = started && !setup && !him
+    chat.side = chat.full && G.w >= 120
+    G.beginText()
+    const R: Layout = { ...layout(), ...RS!, x: Math.round(RS!.x) }
+    if (!(!setup && art.bare)) {
+      hits = []
+      if (setup) setup.draw(G, R, art.t, hits)
+      else drawText(R)
+    }
+    return G.composeText()
+  }
+
   // ---------- layout: where the conversation is and what is left for him ----------
   const SIDE = 42 // the full chat's side panel, where he stays small; only on windows of 120 and wider
   function layout(): Layout {
@@ -164,22 +178,33 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     info.forEach(([s, col], i) => text(y0 + i, s, col))
   }
 
-  function frame(T: number): Cells {
+  /**
+   * One frame. With `artDue` false only the words are redrawn, over the art as it was last drawn: over a slow link
+   * a keypress or a reply shows at once, and the art moves with what bandwidth is left.
+   */
+  function frame(T: number, artDue = true): Cells {
+    if (!artDue && G.artValid && RS) return textFrame()
     const dt = Math.min(0.12, (T - last) / 1000)
     last = T
     const L = look()
     art.fall = L.fall
+    art.calm = !!env.link
     art.cvMode = L.boxes
     art.want.infer = busy
     art.want.voice = art.t < voiceUntil
-    art.update(dt)
     // the chat is the conversation's view, unless he was asked back; a click on "more lines" beside him asks for it
     if (chat.wants) (him = false), (chat.wants = false)
     chat.full = started && !setup && !him
     chat.side = chat.full && G.w >= 120
-    chat.drawer += ((chat.open ? 1 : 0) - chat.drawer) * (1 - Math.exp(-dt * 7))
+    // over a remote link a large body in motion is most of what is sent: he holds still there, and only the small
+    // figure in the chat's side panel moves. Transitions jump to where they end rather than easing frame by frame
+    const remote = !!env.link
+    art.still = remote && !(chat.full && chat.side)
+    if (remote && art.introducing && !setup) art.skip()
+    art.update(dt)
+    chat.drawer = remote ? (chat.open ? 1 : 0) : chat.drawer + ((chat.open ? 1 : 0) - chat.drawer) * (1 - Math.exp(-dt * 7))
     G.begin(dt)
-    const R0 = layout(), e = RS ? 1 - Math.exp(-dt * 5) : 1
+    const R0 = layout(), e = RS && !remote ? 1 - Math.exp(-dt * 5) : 1
     RS = RS ? { x: RS.x + (R0.x - RS.x) * e, w: RS.w + (R0.w - RS.w) * e, k: RS.k + (R0.k - RS.k) * e } : { x: R0.x, w: R0.w, k: R0.k }
     const R: Layout = { ...R0, ...RS, x: Math.round(RS.x) }
     const { w, h } = G, accent = accentNow()

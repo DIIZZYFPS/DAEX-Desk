@@ -11,11 +11,11 @@ const CFG: Config = {
   budget: 16_000, maxTurns: 15, look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
 }
 
-function harness(cfg: Config | null, size: [number, number] = [160, 48]) {
+function harness(cfg: Config | null, size: [number, number] = [160, 48], link = "") {
   let clock = 0
   const asked: string[] = [], calls: string[] = []
   const env: Env = {
-    map, size: () => size, aspect: () => 2, now: () => clock, reduced: false, user: "someone", quant: 0xfc, link: "",
+    map, size: () => size, aspect: () => 2, now: () => clock, reduced: false, user: "someone", quant: 0xfc, link,
     ask: (t) => asked.push(t), stop: () => calls.push("stop"), forget: () => calls.push("forget"), quit: () => calls.push("quit"),
     save: () => calls.push("save"),
     setup: {
@@ -235,6 +235,39 @@ describe("chat", () => {
     h.type("hello there")
     s = h.text(h.step(0.2))
     expect(s).not.toContain("forget this conversation") // no suggestions for a sentence
+  })
+
+  test("a text-only frame shows the words at once and leaves the art exactly as it was", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    const o = h.step(0.5)
+    const art = Array.from(o.ch, (c, i) => (c > 0x2800 && c < 0x2900 ? i : -1)).filter((i) => i >= 0)
+    const before = art.map((i) => [o.ch[i], o.fg[i]])
+    h.type("abc")
+    const t = h.app.frame(1e9, false) // far in the future: the art would have moved, had it been drawn
+    expect(h.text(t)).toContain("› abc")
+    expect(art.map((i) => [t.ch[i], t.fg[i]])).toEqual(before)
+  })
+
+  test("over SSH a large figure holds still and sends nothing; the small one in the panel still moves", () => {
+    const h = harness(CFG, [160, 48], "over ssh")
+    h.app.recall(null)
+    h.step(0.05)
+    expect(h.app.state.draw).toBe(1) // no intro to draw over the link
+    const same = (a: { ch: Uint16Array; fg: Uint32Array }, b: { ch: Uint16Array; fg: Uint32Array }) => a.ch.every((c, i) => c === b.ch[i] && a.fg[i] === b.fg[i])
+    const copy = (o: { ch: Uint16Array; fg: Uint32Array; w: number; h: number; bg: Uint32Array }) => ({ ...o, ch: o.ch.slice(), fg: o.fg.slice() })
+    h.step(3)
+    const a = copy(h.step(0.05)), b = h.step(2.1) // two seconds on, cursor blink in step
+    expect(same(a, b) || a.ch.filter((c, i) => c !== b.ch[i]).length <= 3).toBe(true) // the cursor, and a dot settling
+    h.type("hi")
+    h.key("Enter")
+    h.app.onAgent({ type: "reply", text: "Hello.", done: true, reason: "answered", turns: 1 })
+    const c = copy(h.step(0.1)) // the chat at once: no slide
+    expect(h.text(c)).toContain("▣ Icarus")
+    const d = h.step(1)
+    const moved = c.ch.filter((x, i) => x !== d.ch[i] && i % 160 >= 118).length
+    expect(moved).toBeGreaterThan(0) // the panel figure drifts
   })
 
   test("the full chat in a narrow window: no panel, he leaves", () => {

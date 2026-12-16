@@ -51,6 +51,11 @@ export class Art {
   volume = 0
   want = { infer: false, voice: false, burn: 0 }
   fall = 2 // 0 still, 1 drift, 2 plunge
+  /** a remote link: the same figure, moving less, so fewer cells change. No plunges, gentler flutter, no air */
+  calm = false
+  /** he holds his pose: his motion clock stops, so nothing about him changes and nothing is sent */
+  still = false
+  mt = 0 // motion time: what his movement follows; `t` keeps running for everything else
   fallK = 1
   cvMode: BoxMode = "focus"
   // introduction: the pen draws him, he joins the fall, then text may begin
@@ -123,14 +128,17 @@ export class Art {
     this.burn += (this.want.burn - this.burn) * e(3)
     this.infer += ((this.want.infer ? 1 : 0) - this.infer) * e(4)
     this.volume += ((this.want.voice ? 1 : 0) - this.volume) * e(4)
-    this.fallK += ((this.fall === 2 ? 1 : 0) - this.fallK) * e(3)
+    const plunges = this.fall === 2 && !this.calm
+    this.fallK += ((plunges ? 1 : 0) - this.fallK) * e(3)
     this.t += dt
-    this.drift += dt * this.fallAmt * (this.fall ? 1 + this.infer * 1.1 : 0)
+    const m = this.still ? 0 : dt
+    this.mt += m
+    this.drift += m * this.fallAmt * (this.fall ? 1 + this.infer * 1.1 : 0)
     // a plunge about every six seconds
-    const beat = (this.t * 0.16) % 1
-    const g = this.fall === 2 && this.fallAmt === 1 ? ss(0.56, 0.64, beat) * (1 - ss(0.68, 0.94, beat)) : 0
+    const beat = (this.mt * 0.16) % 1
+    const g = plunges && this.fallAmt === 1 ? ss(0.56, 0.64, beat) * (1 - ss(0.68, 0.94, beat)) : 0
     this.gust += (g - this.gust) * e(9)
-    this.air += dt * this.fallAmt * (1 + this.infer * 1.2 + this.gust * 1.6 + rush * 7)
+    this.air += m * this.fallAmt * (1 + this.infer * 1.2 + this.gust * 1.6 + rush * 7)
   }
 
   /** what is moving enough to be worth drawing often */
@@ -140,6 +148,7 @@ export class Art {
 
   /** the air rushing up past him: the camera falls with him */
   drawAir(G: Grid, R: Layout) {
+    if (this.calm) return
     if (this.fall !== 2 || this.fallAmt <= 0.15) return
     const { w, h } = G
     for (const [x, y, z, s] of this.AIR as [number, number, number, number][]) {
@@ -210,9 +219,9 @@ export class Art {
   draw_(G: Grid, R: Layout, dt: number, accent: number) {
     const p = this.pose(G, R), { w, h, ys: YS } = G
     if (p.a < 0.02) return
-    const t = this.t, drift = this.drift, fallAmt = this.fallAmt, gust = this.gust, infer = this.infer, burn = this.burn, draw = this.draw
+    const t = this.mt, drift = this.drift, fallAmt = this.fallAmt, gust = this.gust, infer = this.infer, burn = this.burn, draw = this.draw
     const D = this.figure(1 / p.s), small = p.s * 775 < h * 4 * 0.4
-    const F = fallAmt * this.fallK, sway = Math.sin(drift * 0.53) * 12 * F, bob = Math.sin(t * 0.72) * 13 * fallAmt + gust * 34
+    const F = fallAmt * this.fallK, sway = Math.sin(drift * 0.53) * 12 * F, bob = Math.sin(t * 0.72) * (this.calm ? 5 : 13) * fallAmt + gust * 34
     const roll = Math.sin(drift * 0.44) * 0.04 * fallAmt + Math.sin(drift * 0.37) * 0.06 * F, yaw = Math.sin(drift * 0.11) * 0.24 * fallAmt
     const cr = Math.cos(roll), sr = Math.sin(roll), cy = Math.cos(yaw), sy = Math.sin(yaw)
     // limbs lag behind the back; a plunge throws the wings up
@@ -253,11 +262,12 @@ export class Art {
       let [X, Y, z] = go(q.x, q.y, q.z, q.wing)
       if (q.wing) {
         const k = q.l === 8 ? Math.hypot(q.x - 365, q.y - 540) / 520 : Math.hypot(q.x - 480, q.y - 580) / 330
-        X += Math.sin(t * (3.6 + infer * 2) + k * 6) * 7 * k * p.s * fallAmt
+        X += Math.sin(t * (3.6 + infer * 2) + k * 6) * (this.calm ? 2 : 7) * k * p.s * fallAmt
         // the wing tips burn and come apart as embers; more so when he is working, or overexposed
         const n = Math.sin(q.x * 0.05 + Math.cos(q.y * 0.06 + t * 0.5)) * 0.5 + Math.cos(q.y * 0.07 - t * 0.4) * 0.35
         const e = (k + n * 0.18 - 0.93 + burn * 0.22 + infer * 0.08 - (1 - fallAmt)) * 1.7
-        if (e > 0 && !small) {
+        // calm, the tips only burn while he is working or overexposed: embers change cells every frame
+        if (e > 0 && !small && !(this.calm && infer < 0.3 && burn < 0.3)) {
           X += Math.sin(q.seed + t) * 50 * e * p.s
           Y -= (70 + 60 * Math.sin(q.seed * 3 + t * 0.7)) * e * p.s
           l = 0.44 + 0.4 * Math.sin(t * 6 + q.seed)
@@ -284,7 +294,7 @@ export class Art {
     }
     // loose feathers, decoupled from the body, tumble upward
     this.SHED.forEach((f, i) => {
-      if (draw < 1 && i >= 8) return
+      if ((draw < 1 && i >= 8) || (this.calm && i >= 4)) return
       const u = (f.y0 + drift * f.v) % 1, src = D.F[f.src]!, fade = ss(0, 0.1, u) * (1 - ss(0.86, 1, u)) * ss(0.2, 1, fallAmt)
       if ((small && i > 8) || fade < 0.02 || !src.length) return
       let mx = 0, my = 0
@@ -318,7 +328,7 @@ export class Art {
 
   // ---------- the tracking layer ----------
   private track(G: Grid, R: Layout, dt: number, accent: number, B: Record<string, number[]>, small: boolean) {
-    const { w } = G, t = this.t, lim = R.chat && R.behind ? R.chat.x + R.chat.w : 0
+    const { w } = G, t = this.mt, lim = R.chat && R.behind ? R.chat.x + R.chat.w : 0
     if (small) {
       const m = B.main!, b = this.spring("main", [m[0]! - 2, m[1]! - 1, m[2]! + 2, m[3]! + 1], dt)
       G.bracket(...b, 0, shade(accent, 0.42))
