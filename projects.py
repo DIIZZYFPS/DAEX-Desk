@@ -48,14 +48,14 @@ def load(path: Path | None = None) -> list[Project]:
     out: list[Project] = []
     for p in saved:
         if isinstance(p, dict) and p.get("root"):
-            root = str(Path(str(p["root"])).expanduser())
+            root = str(Path(str(p["root"])).expanduser().resolve())
             out.append(Project(str(p.get("name") or name_for(root)), root))
     try:
         setup_root = json.loads((path.parent / "config.json").read_text()).get("root")
     except (OSError, ValueError, AttributeError):
         setup_root = None
     if setup_root and not any(_same(p.root, setup_root) for p in out):
-        root = str(Path(setup_root).expanduser())
+        root = str(Path(setup_root).expanduser().resolve())
         out.insert(0, Project(_unique(name_for(root), out), root))
     return [p for p in out if Path(p.root).is_dir()]
 

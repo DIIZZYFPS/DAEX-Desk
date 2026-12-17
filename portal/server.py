@@ -321,7 +321,7 @@ class Portal:
             row = self.log.find(surface)
             if row is None:  # the first conversation: with the named folder open, or none
                 row = new_row(self.log, surface, open_root or "")
-        if open_root and Path(row.root or "/nonexistent").resolve() == Path(open_root):
+        if open_root and Path(row.root or "/nonexistent").resolve() == Path(open_root).resolve():
             open_root = None  # already open
 
         session = self.sessions.get(row.id)
