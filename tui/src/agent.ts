@@ -54,8 +54,10 @@ export async function ensurePortal(): Promise<{ port: number; token: string } | 
   if (!(await healthy(port))) {
     const home = await locateAgent()
     if (home.problem) return { problem: home.problem }
-    const unit = Bun.spawnSync(["systemctl", "--user", "cat", "daex-portal.service"], { stdout: "ignore", stderr: "ignore" })
-    if (unit.exitCode === 0 && !process.env.DAEX_PORTAL_PORT) {
+    const unit = !process.env.DAEX_PORTAL_PORT && Bun.which("systemctl")
+      ? Bun.spawnSync(["systemctl", "--user", "cat", "daex-portal.service"], { stdout: "ignore", stderr: "ignore" })
+      : null
+    if (unit?.exitCode === 0) {
       Bun.spawnSync(["systemctl", "--user", "start", "daex-portal.service"])
     } else {
       mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
