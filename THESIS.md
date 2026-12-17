@@ -322,6 +322,75 @@ where the chunk holding the answer's exact text ranks.
 
 Retrieval was deferred until the agent has persistent memory, which needs the same index and storage.
 
+### 3.11 Memory that outlives the window (16 December)
+
+The window cannot hold a long conversation, and 3.5 left two gaps: a trim deep enough to drop
+earlier answers loses what they found, and nothing survives a new session. The change: a
+conversation store (`memory_store.py`, SQLite) behind the window. Every turn is logged to it by
+the harness, not by the model (which rarely calls `save_note`, section 6). Before each question
+the most relevant earlier turns are recalled into the prompt (FTS5 BM25, plus vectors when the
+embedding server answers, RRF k=10 as in 3.10), and a `recall` tool searches the rest. At a trim,
+the dropped turns are summarised into one block at the start of the window with the notes, where
+the trim has already changed the prompt.
+
+`experiments/memory_bench.py`: phase 1 asks the 12 long-session questions at a budget small
+enough that trims drop earlier answers; phase 2 asks six questions about what phase 1 found,
+**with no file tools**, so only memory can answer. With the store, phase 2 runs in a *new
+session* of the conversation (an empty window); without it, in the same window, as a restarted
+worker does today. "Of found" counts phase 2 answers whose facts phase 1 actually found.
+
+**Qwen4-35B-A3B, 4k budget, 2 sessions each:**
+
+| | Phase 1 | Phase 2 (of found) | Sent | Recomputed | Trims | Time per session |
+|---|---|---|---|---|---|---|
+| window (before) | 23/24 | 9/12 | 90k | 20k | 4.0 | 148 s |
+| store, model summary | 24/24 | 12/12 | 84k | 22k | 3.0 | 130 s |
+| store, extractive | 24/24 | 12/12 | 66k | 17k | 1.5 | 78 s |
+| store, extractive, recall floor | 24/24 | 12/12 | 60k | 20k | 1.0 | 74 s |
+| as above, with vectors | 24/24 | 12/12 | 66k | 23k | 1.5 | 91 s |
+
+- **Without the store, trimmed answers are gone**: "I can't give you a number I can't see".
+- **A summary written by the model gives nothing over an extractive one** (the dropped questions
+  and the start of their answers) and costs about 11 s a time, mostly reasoning. Its request
+  does reuse the cached prompt, so the cost is generation, not prefill. Extractive is the default.
+- The first store runs recalled less than they could on small budgets: 5% of a 4k budget (about
+  800 chars) holds no whole earlier exchange, and the recall stopped at the first hit that did not
+  fit. It now has a 1,200-char floor and shortens the best hit instead (the "recall floor" row).
+- This benchmark cannot show what vectors add: its questions use the words of the answers. 3.10
+  is the evidence for them (paraphrase). Embedding on the CPU added time per session.
+
+**LFM2.5-8B-A1B on the CPU (16k context), same benchmark, 2 sessions each:**
+
+| | Budget | Phase 1 | Phase 2 (of found) | Recomputed | Time per session |
+|---|---|---|---|---|---|
+| window | 4k | 13/24 | 5/9 | 38k | 372 s |
+| store, extractive | 4k | 10/24 | 5/5 | 81k | 396 s |
+| store, model summary | 4k | 17/24 | 8/9 | 99k | 593 s |
+| window | 12k | 12/24 | 5/7 | 57k | 368 s |
+| store, extractive | 12k | 14/24 | 5/8 | 146k | 422 s |
+
+- **The small model is the limit, not memory**: it gets about half of phase 1 wrong at either
+  budget (wrong file, a guessed number, or tool calls written as JSON text instead of made, which
+  happened with and without the store).
+- At 4k the store recalled what the model had found (5/5 and 8/9, against 5/9 without it); at
+  12k, where the window rarely trims, it made no difference (5/8 against 5/7) and cost 2.5× the
+  recomputation: recalled text and its stubbing, a bigger block, and more tool calls. Two
+  sessions are too few to say more.
+- **Model summaries are too slow on a CPU model**: about 27 s each, 10 per session, for 593 s a
+  session. Its phase 1 was the best of the four 4k runs (17/24), which may be chance at this
+  sample size; it is not worth that time on this hardware.
+- Answers are normalised before grading (the model writes "Worker‑5" with a non-breaking hyphen);
+  the saved results were re-graded, which changed one answer.
+- 12k is what `size_budget` gives this model: it prefills about 1,600 tok/s on the CPU (1B active
+  parameters), so the stall cap (40k) is not the limit; its 16k context less the reply reserve is.
+
+**Budget from the model** (`harness.size_budget`): the per-slot context from llama.cpp's
+`/props`, less a reply reserve (4,096 tokens or a quarter of the context), capped so that a trim,
+which recomputes about `low` of the budget, takes at most 20 s at the measured prefill speed (the
+fastest sample, since fixed per-request costs only make one look slower). Qwen4 on this machine:
+about 32-40k; LFM2.5 at 16k context: 12k. Below 16k the tool output cap and page size scale down
+to 1,000 and 4,000 chars, values measured to work in 3.1-3.7.
+
 ## 4. What changed in `harness.py`
 
 | Change | Where |
@@ -366,8 +435,8 @@ Retrieval was deferred until the agent has persistent memory, which needs the sa
 
 ## 7. Next steps
 
-1. Make recall survive deep trims: have the harness replace a dropped stretch of turns with a short
-   summary of what was found, or prompt the model harder to use `save_note`.
+1. ~~Make recall survive deep trims.~~ Done (3.11): the conversation store, recall before each
+   question, an extractive summary at each trim.
 2. ~~Wire the harness up.~~ Done: `daex.py` runs the agent on the local model with read-only
    tools (`list_dir`, `find_files`, `search`, `read_file`).
 3. Re-run the benchmark on real tasks from this project, and on a second model.
@@ -390,6 +459,9 @@ python kv_depth.py --out results/kv_x.jsonl
 python doc_read.py run --variants before,paged8k_all,harness --repeats 3 --out results/doc_x.jsonl
 python doc_read.py summary results/doc_x.jsonl
 python retrieval.py      # needs the embedding server on :8090 for queries
+python memory_bench.py run --strategies window,store_extractive --budget 4000 --repeats 2 \
+    --out results/memory_x.jsonl          # --endpoint for another model; *_vec needs :8090
+python memory_bench.py summary results/memory_x.jsonl
 ```
 
 `bench.py run` regenerates `experiments/fixture/` each time. The `harness` strategy (and variant, in
@@ -409,4 +481,5 @@ page (3.8), `harness.v6.py` keeping pages while paging (3.9, the current one).
 | `results/port_before.jsonl`, `port_after.jsonl`, `doc_read_port.jsonl` | 3.8 |
 | `results/port_paging.jsonl`, `doc_read_paging.jsonl`, `long_paging.jsonl`, `long_keepall.jsonl` | 3.9 |
 | `results/retrieval.jsonl` | 3.10 |
+| `results/memory_qwen4_4k.jsonl`, `memory_qwen4_4k_fix.jsonl`, `memory_lfm25_4k.jsonl`, `memory_lfm25_12k.jsonl` | 3.11 |
 | `results/*.transcripts.jsonl` | every message of each run, for rounds 2–3 and the checks |

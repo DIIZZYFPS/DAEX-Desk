@@ -168,7 +168,7 @@ export class AgentConnector {
       // Caught up from `since` (the replay follows), or new here: from the latest event on.
       this.lastId = this.since ?? Number(d.last ?? 0)
       for (const q of this.queue.splice(0)) this.ws?.send(q)
-      this.onEvent({ type: "ready", restored: Number(d.restored) || 0 })
+      this.onEvent({ type: "ready", restored: Number(d.restored) || 0, budget: Number(d.budget) || undefined })
       this.saveCursor()
       return
     }

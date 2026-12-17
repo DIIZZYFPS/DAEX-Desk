@@ -24,8 +24,9 @@ class Settings:
 
     root: str = str(Path.home())
     endpoint: str = "http://127.0.0.1:8080/v1"
-    budget: int = 16_000
+    budget: int = 0  # 0: sized from the model (harness.size_budget)
     max_turns: int = 15
+    embedder: str = "http://127.0.0.1:8090/v1"  # for the conversation store's search
 
     @classmethod
     def load(cls) -> "Settings":
@@ -36,8 +37,9 @@ class Settings:
         return cls(
             root=str(saved.get("root") or cls.root),
             endpoint=str(saved.get("endpoint") or cls.endpoint),
-            budget=int(saved.get("budget") or cls.budget),
+            budget=int(saved.get("budget") or 0),
             max_turns=int(saved.get("maxTurns") or cls.max_turns),
+            embedder=str(saved.get("embedder") or cls.embedder),
         )
 
 

@@ -60,13 +60,16 @@ def _is_binary(path: Path) -> bool:
         return b"\0" in file.read(1024)
 
 
-def read_file_tool(root: Path, page: int = READ_PAGE_CHARS) -> Tool:
+def read_file_tool(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS) -> Tool:
+    """`page` may be a function, for a page that follows the budget (harness.page_chars)."""
     root = root.resolve()
+    page_size = page if callable(page) else (lambda: page)
 
     def read_file(path: str, offset: int = 0) -> str:
+        size = page_size()
         text = _resolve(root, path).read_text(errors="replace")
         offset = max(0, offset)
-        end = min(len(text), offset + page)
+        end = min(len(text), offset + size)
         if end >= len(text):
             footer = f"{PAGE_MARK} {offset}-{end} of {len(text)}; end of file]"
         else:
@@ -78,7 +81,7 @@ def read_file_tool(root: Path, page: int = READ_PAGE_CHARS) -> Tool:
 
     return Tool(
         "read_file",
-        f"Read a text file, {page} characters per call. Paths are relative to the project folder.",
+        "Read a text file, one page per call. Paths are relative to the project folder.",
         {
             "type": "object",
             "properties": {
@@ -237,9 +240,9 @@ def search_tool(root: Path) -> Tool:
     )
 
 
-def read_only_tools(root: Path) -> list[Tool]:
+def read_only_tools(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS) -> list[Tool]:
     """Everything the agent may use without asking: nothing here changes the disk."""
-    return [read_file_tool(root), list_dir_tool(root), find_files_tool(root), search_tool(root)]
+    return [read_file_tool(root, page), list_dir_tool(root), find_files_tool(root), search_tool(root)]
 
 
 def run_command_tool(root: Path, approve: Callable[[str], bool] = ask_user) -> Tool:

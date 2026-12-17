@@ -38,7 +38,7 @@ export function loadConfig(): Config | null {
     endpoint: c.endpoint,
     model: c.model || "model",
     root: c.root,
-    budget: c.budget || 16_000,
+    budget: c.budget ?? 0, // 0: sized from the model
     maxTurns: c.maxTurns || 15,
     look: { scheme: "ash", space: "share", fall: 2, boxes: "focus", ...c.look },
   }

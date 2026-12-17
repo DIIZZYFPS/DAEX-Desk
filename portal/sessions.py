@@ -65,6 +65,7 @@ class Session:
                 "--root", self.row.root, "--endpoint", s.endpoint, "--budget", str(s.budget),
                 "--max-turns", str(s.max_turns), "--memory", self.row.memory,
                 "--session", self.row.id, "--conversation", self.row.conversation,
+                "--store", str(state_dir() / "memory.db"), "--embedder", s.embedder,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
             )

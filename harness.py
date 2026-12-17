@@ -1,8 +1,17 @@
-"""Barebones, provider-agnostic agent harness: LLM loop, tools, turn budget, memory."""
+"""Barebones, provider-agnostic agent harness: LLM loop, tools, turn budget, memory.
+
+Memory has two layers. `Memory` is the working window: the messages sent to the model, kept
+under a token budget and edited only where the KV cache makes that cheap (THESIS.md). An
+`Archive`, when one is given, is the durable store behind it (memory_store.py): every turn
+is logged to it, notes and the summary of compacted turns are kept in it, and what falls out
+of the window can be found again through it. The harness stores nothing itself, and without
+an archive it behaves as it did before one existed.
+"""
 
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
 
 # OpenAI chat format: role, content, and for tool use tool_calls / tool_call_id.
 Message = dict
@@ -15,10 +24,24 @@ SYSTEM_PROMPT = (
     "earlier answers stay reliable after the tool calls behind them are removed. When the "
     "task is complete, reply with the answer and no tool call."
 )
+# Added to the system prompt when the agent has an archive.
+MEMORY_PROMPT = (
+    " As the conversation grows, older turns are summarised or removed, but nothing is "
+    "lost: the recall tool searches everything said and found earlier in this conversation. "
+    "Summaries, notes and recalled text are your own earlier findings: rely on them, and "
+    "use recall before saying you do not know something you may have found before."
+)
 # Tool output kept when a result arrives: the start and the end, where errors and
 # summaries usually are. Measured on the local model (experiments/bench.py): 1_500
 # sent ~60% fewer prompt tokens than an 8_000 head-only cut, with no lost answers.
 MAX_TOOL_OUTPUT_CHARS = 1_500
+PAGE_CHARS = 8_000  # read_file's page (tools.READ_PAGE_CHARS), measured in doc_read.py
+# The caps above were measured at a 16k budget. A smaller budget (a small model's context)
+# scales them down, to floors that were also measured to work: 4k pages read whole documents
+# correctly once kept (THESIS.md 3.7).
+FULL_SIZE_BUDGET = 16_000
+MIN_TOOL_OUTPUT_CHARS = 1_000
+MIN_PAGE_CHARS = 4_000
 HEAD_SHARE = 2 / 3
 STUB_CHARS = 200
 STUB_AFTER_TURNS = 2  # results this many assistant turns old are shortened to a stub
@@ -32,8 +55,70 @@ FINAL_ANSWER = (
     "You are out of tool calls. Answer now from what you have read. Say which parts you "
     "could not check instead of guessing them."
 )
-NOTES_SHARE = 0.2  # of the token budget
+# Shares of the token budget.
+NOTES_SHARE = 0.2
+SUMMARY_SHARE = 0.1
+RECALL_SHARE = 0.05
+MIN_RECALL_CHARS = 1_200  # about one earlier exchange, whatever the budget
+MEMORY_HEADER = "From earlier in this conversation (kept for you; reliable):"
 NOTES_HEADER = "Notes you saved earlier:"
+SUMMARY_HEADER = "Summary of earlier turns:"
+RECALL_HEADER = "Recalled from earlier in this conversation, in case it helps with the next message:"
+SUMMARIZE = (
+    "The older turns of this conversation are about to be removed to save space. Write the "
+    "summary that will replace them: each thing the user asked and what you answered or "
+    "found, with exact values, names, file paths and line numbers, and anything the user "
+    "decided or asked you to remember. Keep what the summary of earlier turns above says, if "
+    "there is one. Plain lines, at most {words} words. Do not call any tool."
+)
+
+# Sizing the budget from the model.
+DEFAULT_BUDGET = 16_000  # when the model's context is not known
+MAX_REPLY_TOKENS = 4_096
+TRIM_STALL_SECONDS = 20.0  # what a trim may cost: it recomputes about `low` of the budget
+MIN_BUDGET = 2_000
+
+
+def reply_reserve(n_ctx: int) -> int:
+    """Tokens of the context kept free for the reply."""
+    return min(MAX_REPLY_TOKENS, n_ctx // 4)
+
+
+def size_budget(
+    n_ctx: int | None,
+    prefill_tps: float | None = None,
+    wanted: int | None = None,
+    low: float = 0.5,
+    stall: float = TRIM_STALL_SECONDS,
+) -> int:
+    """The token budget for a model with an `n_ctx` context and a `prefill_tps` prefill speed.
+
+    A budget the user `wanted` is kept, but never past what fits beside the reply. Otherwise
+    it is the largest that fits and whose trims stay under `stall` seconds: a trim rewrites
+    the start of the prompt, so the server recomputes about `low` of the budget (THESIS.md
+    3.5-3.6: a cache miss is what costs, about 1 s per 1k tokens on the GPU here, far more
+    on a CPU). Without a measured speed, DEFAULT_BUDGET.
+    """
+    fits = n_ctx - reply_reserve(n_ctx) - 256 if n_ctx else None
+    if wanted:
+        budget = wanted
+    elif prefill_tps:
+        budget = max(MIN_BUDGET, int(stall * prefill_tps / low))
+    else:
+        budget = DEFAULT_BUDGET
+    return max(1, min(budget, fits)) if fits else budget
+
+
+def _scaled(full: int, floor: int, budget: int) -> int:
+    return max(floor, min(full, full * budget // FULL_SIZE_BUDGET))
+
+
+def tool_output_chars(budget: int) -> int:
+    return _scaled(MAX_TOOL_OUTPUT_CHARS, MIN_TOOL_OUTPUT_CHARS, budget)
+
+
+def page_chars(budget: int) -> int:
+    return _scaled(PAGE_CHARS, MIN_PAGE_CHARS, budget)
 
 
 @dataclass
@@ -51,6 +136,8 @@ class Reply:
     finish_reason: str  # "stop", "length" or "tool_calls"
     prompt_tokens: int
     completion_tokens: int
+    recomputed: int = 0  # prompt tokens the server processed (cache misses), if it says
+    prefill_ms: float = 0.0  # the time it took
 
 
 @dataclass
@@ -72,6 +159,27 @@ class Tool:
         }
 
 
+@dataclass
+class Hit:
+    """Something an archive found: `text` as the model sees it, `key` a piece of the
+    original, so a hit still in the window is not shown twice."""
+
+    text: str
+    key: str = ""
+
+
+class Archive(Protocol):
+    """The durable store behind a conversation's window (memory_store.Conversation)."""
+
+    def notes(self) -> list[str]: ...
+    def add_note(self, note: str, everywhere: bool = False) -> None: ...
+    def summary(self) -> str: ...
+    def set_summary(self, text: str) -> None: ...
+    def log_turn(self, question: str, work: list[tuple[str, str, str]], answer: str) -> None: ...
+    def search(self, query: str, limit: int) -> list[Hit]: ...
+    def news(self) -> list[Hit]: ...  # turns other sessions added since this one last spoke
+
+
 SendFn = Callable[[list[Message], list[dict]], Reply]  # messages, tool schemas in
 
 
@@ -84,6 +192,11 @@ class Memory:
     the last few turns, so the server recomputes little of the prompt. The rest of the
     history changes only when a request would pass `high` of the budget; it then
     shrinks to `low`.
+
+    At a trim, notes and the summary of earlier turns are pinned in one message at the
+    start. `compaction` says how the summary is made of the turns a trim drops: "summary"
+    (the model writes it, Agent passes `summarize`), "extractive" (their questions and the
+    start of their answers), or None (no summary: the turns are only dropped).
     """
 
     def __init__(
@@ -92,37 +205,95 @@ class Memory:
         high: float = 0.8,
         low: float = 0.5,
         stub_after: int | None = STUB_AFTER_TURNS,
+        archive: Archive | None = None,
+        compaction: str | None = None,
     ):
         if max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
+        if compaction not in (None, "summary", "extractive"):
+            raise ValueError(f"unknown compaction {compaction!r}")
         self.max_tokens = max_tokens
         self.high = high
         self.low = low
         self.stub_after = stub_after
+        self.archive = archive
+        self.compaction = compaction
         self.messages: list[Message] = []
         self.tokens_per_char = 0.25  # guess until the server reports real usage
         self.trims = 0
-        self.notes: list[str] = []
-        self._notes_message: Message | None = None
+        self.notes: list[str] = archive.notes() if archive else []
+        self.summary: str = archive.summary() if archive else ""
+        self._memory_message: Message | None = None
+        self.last_compaction = ""  # what the latest trim did, in words a person can read
 
-    def save_note(self, note: str) -> str:
+    def save_note(self, note: str, everywhere: bool = False) -> str:
+        if self.archive is not None:  # kept in the archive; the pinned block shows the newest
+            self.archive.add_note(note, everywhere)
+            self.notes.append(note)
+            return "Saved."
         size = sum(len(n) for n in [*self.notes, note]) * self.tokens_per_char
         if size > self.max_tokens * NOTES_SHARE:
             return "Error: notes are full, this one was not saved"
         self.notes.append(note)
         return "Saved."
 
-    def _pin_notes(self, task: Message) -> None:
-        """Put all notes in one message after the task, where trimming cannot remove them."""
-        if not self.notes:
-            return
-        self.messages = [m for m in self.messages if m is not self._notes_message]
-        self._notes_message = {
-            "role": "user",
-            "content": "\n".join([NOTES_HEADER, *(f"- {n}" for n in self.notes)]),
-        }
-        after_task = next(i for i, m in enumerate(self.messages) if m is task) + 1
-        self.messages.insert(after_task, self._notes_message)
+    # ---- the pinned block: notes and the summary of earlier turns ----
+    def _chars_for(self, share: float) -> int:
+        return int(self.max_tokens * share / self.tokens_per_char)
+
+    def memory_text(self) -> str:
+        lines: list[str] = []
+        room = self._chars_for(NOTES_SHARE)
+        shown: list[str] = []
+        for note in reversed(self.notes):  # the newest that fit; the rest stay searchable
+            room -= len(note) + 3
+            if room < 0:
+                break
+            shown.append(note)
+        if shown:
+            lines += [NOTES_HEADER, *(f"- {n}" for n in reversed(shown))]
+        if self.summary:
+            lines += [SUMMARY_HEADER, self.summary]
+        return "\n".join([MEMORY_HEADER, *lines]) if lines else ""
+
+    def pin(self) -> None:
+        """Put notes and the summary in one message at the start, replacing the old one."""
+        self.messages = [m for m in self.messages if m is not self._memory_message]
+        text = self.memory_text()
+        self._memory_message = {"role": "user", "content": text} if text else None
+        if self._memory_message:
+            self.messages.insert(0, self._memory_message)
+
+    def pin_if_missing(self) -> None:
+        """A window that starts on a conversation with notes or a summary shows them at once."""
+        if not any(m is self._memory_message for m in self.messages):
+            self.pin()
+
+    def find_pinned(self) -> None:
+        """After messages are loaded from a file: find the pinned block again."""
+        self._memory_message = next(
+            (m for m in self.messages if m.get("role") == "user"
+             and str(m.get("content", "")).startswith((MEMORY_HEADER, NOTES_HEADER))),
+            None,
+        )
+
+    def set_summary(self, text: str, keep: str = "start") -> None:
+        """Keep the summary within its share: its start, or its newest lines (`keep="end"`)."""
+        room = self._chars_for(SUMMARY_SHARE)
+        lines = [line for line in text.strip().splitlines() if line.strip()]
+        if keep == "end":
+            lines.reverse()
+        kept: list[str] = []
+        for line in lines:
+            room -= len(line) + 1
+            if room < 0:
+                break
+            kept.append(line)
+        if keep == "end":
+            kept.reverse()
+        self.summary = "\n".join(kept)
+        if self.archive is not None:
+            self.archive.set_summary(self.summary)
 
     def estimate(self, extra_chars: int) -> int:
         """Estimated prompt tokens; `extra_chars` covers the system prompt and tool schemas."""
@@ -133,7 +304,7 @@ class Memory:
             self.tokens_per_char = prompt_tokens / request_chars
 
     def _stub_used(self) -> None:
-        """Shorten results that `stub_after` assistant turns have already followed."""
+        """Shorten results (and recalled text) that `stub_after` assistant turns have followed."""
         if self.stub_after is None:
             return
         reading = self._files_being_read()
@@ -141,9 +312,13 @@ class Memory:
         for message in reversed(self.messages):
             if message["role"] == "assistant":
                 seen += 1
-            elif message["role"] == "tool" and seen >= self.stub_after:
+            elif seen < self.stub_after:
+                continue
+            elif message["role"] == "tool":
                 if PAGE_MARK in message["content"] and message["tool_call_id"] in reading:
                     continue
+                _stub(message)
+            elif _is_recall(message):
                 _stub(message)
 
     def _files_being_read(self) -> set[str]:
@@ -168,17 +343,30 @@ class Memory:
                     paging.add(path)
         return {call_id for path in paging for call_id in pages[path]}
 
-    def fit(self, task: Message, extra_chars: int) -> None:
-        """Stub used results; if still too big, drop old turns, then cut new results.
+    def fit(
+        self,
+        task: Message,
+        extra_chars: int,
+        summarize: Callable[[], str | None] | None = None,
+    ) -> None:
+        """Stub used results; if still too big, compact: drop old turns, then cut new results.
 
-        `task` is never touched.
+        `task` is never touched. With `summarize` (compaction "summary"), the model summarises
+        the window before anything is dropped; the request reuses the cached prompt, so it
+        costs only the summary's own tokens. If it fails, the summary is extracted instead.
         """
         self._stub_used()
         if self.estimate(extra_chars) <= self.max_tokens * self.high:
             return
         self.trims += 1
-        # Notes are pinned only here: the prompt start changes now anyway.
-        self._pin_notes(task)
+        summarized = False
+        if self.compaction == "summary" and summarize is not None:
+            text = summarize()
+            if text:
+                self.set_summary(text)
+                summarized = True
+        # The pinned block changes only here: the prompt start changes now anyway.
+        self.pin()
         target = self.max_tokens * self.low
 
         # Results after the last assistant message have not been read by the model yet.
@@ -192,6 +380,20 @@ class Memory:
             if message["role"] == "tool":
                 _stub(message)
 
+        dropped = self._drop(task, target, extra_chars)
+        if self.compaction and not summarized:
+            facts = _extract(dropped)
+            if facts:
+                self.set_summary("\n".join(filter(None, [self.summary, facts])), keep="end")
+                self.pin()
+                dropped += self._drop(task, target, extra_chars)  # the block grew
+
+        self._cut_unread(extra_chars)
+        self.last_compaction = _describe(dropped, self.compaction and (
+            "a summary" if summarized else "notes"), self.archive is not None)
+
+    def _drop(self, task: Message, target: float, extra_chars: int) -> list[list[Message]]:
+        """Drop the oldest groups until the estimate is under `target`; return them."""
         # A group is one message, or an assistant message with its tool results.
         groups: list[list[Message]] = []
         for message in self.messages:
@@ -199,19 +401,19 @@ class Memory:
                 groups[-1].append(message)
             else:
                 groups.append([message])
-        # Tool work goes first: earlier questions and final answers are the compact record
-        # of what was found, so they are dropped only when nothing else is left.
-        for droppable in (_is_tool_work, lambda group: True):
+        dropped: list[list[Message]] = []
+        # Tool work and recalled text go first: earlier questions and final answers are the
+        # compact record of what was found, so they are dropped only when nothing else is left.
+        for droppable in (lambda g: _is_tool_work(g) or _is_recall(g[0]), lambda g: True):
             index = 0
             while index < len(groups) - 1 and self.estimate(extra_chars) > target:
                 first = groups[index][0]
-                if first is task or first is self._notes_message or not droppable(groups[index]):
+                if first is task or first is self._memory_message or not droppable(groups[index]):
                     index += 1
                     continue
-                del groups[index]
+                dropped.append(groups.pop(index))
                 self.messages = [m for group in groups for m in group]
-
-        self._cut_unread(extra_chars)
+        return dropped
 
     def _cut_unread(self, extra_chars: int) -> None:
         """Share the remaining room between the results the model has not read yet."""
@@ -240,6 +442,47 @@ class Memory:
 
 def _is_tool_work(group: list[Message]) -> bool:
     return group[0]["role"] == "assistant" and bool(group[0].get("tool_calls"))
+
+
+def _is_recall(message: Message) -> bool:
+    return message["role"] == "user" and str(message.get("content") or "").startswith(RECALL_HEADER)
+
+
+def _is_question(message: Message) -> bool:
+    content = str(message.get("content") or "")
+    return message["role"] == "user" and not content.startswith(
+        (RECALL_HEADER, MEMORY_HEADER, NOTES_HEADER, FINAL_ANSWER))
+
+
+def _describe(dropped: list[list[Message]], into: str | None, archived: bool) -> str:
+    """What a trim did, for the surfaces: `into` is where the dropped questions went."""
+    questions = sum(1 for group in dropped if _is_question(group[0]))
+    work = sum(1 for group in dropped if _is_tool_work(group))
+    if questions:
+        turns = f"{questions} earlier question" + ("s" if questions > 1 else "")
+        if into:
+            return f"compacted {turns} into {into}" + (", full text kept" if archived else "")
+        return f"dropped {turns} to make room"
+    if work:
+        return f"cleared {work} earlier tool step" + ("s" if work > 1 else "") + " to make room"
+    return "shortened earlier tool results to make room"
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _extract(groups: list[list[Message]]) -> str:
+    """The questions and the start of the answers among dropped groups, one line each."""
+    lines = []
+    for group in groups:
+        first = group[0]
+        if _is_question(first):
+            lines.append("Q: " + _one_line(first["content"], 300))
+        elif first["role"] == "assistant" and not first.get("tool_calls") and first["content"].strip():
+            lines.append("A: " + _one_line(first["content"], 500))
+    return "\n".join(lines)
 
 
 STUB_MARK = "[rest removed:"
@@ -286,6 +529,9 @@ class Result:
     reason: str  # "answered", "empty", "length", "over_budget" or "max_turns"
 
 
+ARCHIVED_OUTPUT_CHARS = 20_000  # of each tool result, in the archive
+
+
 class Agent:
     def __init__(
         self,
@@ -295,49 +541,84 @@ class Agent:
         system: str = SYSTEM_PROMPT,
         memory: Memory | None = None,
         on_tool: Callable[[ToolCall, str], None] | None = None,
+        on_memory: Callable[[str], None] | None = None,
     ):
-        """`on_tool` sees each tool call and the result the model gets, e.g. to show progress."""
+        """`on_tool` sees each tool call and the result the model gets, e.g. to show progress;
+        `on_memory` a line saying what memory is doing (compacting, recalling)."""
         if max_turns < 1:
             raise ValueError("max_turns must be at least 1")
         self.send = send
         self.tools = {tool.name: tool for tool in tools or []}
         self.max_turns = max_turns
-        self.system = system
         self.memory = memory or Memory()
+        self.system = system + (MEMORY_PROMPT if self.memory.archive else "")
         self.on_tool = on_tool
+        self.on_memory = on_memory
+        self._work: list[tuple[str, str, str]] = []  # this question's tool calls, for the archive
+        note = {"note": {"type": "string"}}
+        if self.memory.archive:
+            note["everywhere"] = {
+                "type": "boolean",
+                "description": "true for a fact about the user or how they work, wanted in "
+                               "every conversation; false (the default) for this one only",
+            }
         self.tools["save_note"] = Tool(
             "save_note",
             "Record a short fact you will need later. Notes are never removed.",
-            {"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]},
+            {"type": "object", "properties": note, "required": ["note"]},
             self.memory.save_note,
         )
+        if self.memory.archive:
+            self.tools["recall"] = Tool(
+                "recall",
+                "Search everything said and found earlier in this conversation, including "
+                "turns no longer shown and the full output of earlier tool calls.",
+                {"type": "object", "properties": {"query": {"type": "string"}},
+                 "required": ["query"]},
+                self._recall_tool,
+                paged=True,  # bounds its own output
+            )
 
     def run(self, task: str) -> Result:
         """Call the LLM, running its tool calls, until it answers or the budget is spent."""
+        self._work = []
+        result = self._run(task)
+        if self.memory.archive is not None and result.reply:
+            self.memory.archive.log_turn(task, self._work, result.reply)
+        return result
+
+    def _run(self, task: str) -> Result:
+        memory = self.memory
+        if memory.archive is not None:
+            memory.pin_if_missing()
+        recalled = self._recalled(task)
+        if recalled:
+            memory.messages.append(recalled)
         task_message = {"role": "user", "content": task}
-        self.memory.messages.append(task_message)
+        memory.messages.append(task_message)
         system = {"role": "system", "content": self.system}
         schemas = [tool.schema() for tool in self.tools.values()]
         overhead = len(json.dumps(system)) + len(json.dumps(schemas))
+        summarize = lambda: self._summarize(system, schemas)  # noqa: E731
         text = ""
 
         for turn in range(1, self.max_turns + 1):
-            self.memory.fit(task_message, overhead)
-            if self.memory.estimate(overhead) > self.memory.max_tokens:
+            self._fit(task_message, overhead, summarize)
+            if memory.estimate(overhead) > memory.max_tokens:
                 return Result(text, turn - 1, done=False, reason="over_budget")
-            request = [system, *self.memory.messages]
-            request_chars = overhead + _chars(self.memory.messages)
+            request = [system, *memory.messages]
+            request_chars = overhead + _chars(memory.messages)
             try:
                 reply = self.send(request, schemas)
-            except Exception:
-                self._forget_unanswered(task_message)
+            except BaseException:  # a stop (KeyboardInterrupt) too
+                self._forget_unanswered(task_message, recalled)
                 raise
-            self.memory.calibrate(reply.prompt_tokens, request_chars)
+            memory.calibrate(reply.prompt_tokens, request_chars)
             text = reply.content.strip()
 
             # A cut-off reply may hold a half-written tool call, so none of it is kept or run.
             if reply.finish_reason == "length":
-                self._forget_unanswered(task_message)
+                self._forget_unanswered(task_message, recalled)
                 return Result(text, turn, done=False, reason="length")
 
             message: Message = {"role": "assistant", "content": reply.content}
@@ -352,7 +633,7 @@ class Agent:
                     }
                     for call in reply.tool_calls
                 ]
-            self.memory.messages.append(message)
+            memory.messages.append(message)
 
             if not reply.tool_calls:
                 return Result(text, turn, done=bool(text), reason="answered" if text else "empty")
@@ -361,17 +642,75 @@ class Agent:
                 output = self._call(call)
                 if self.on_tool:
                     self.on_tool(call, output)
-                self.memory.messages.append(
+                memory.messages.append(
                     {"role": "tool", "tool_call_id": call.id, "content": output}
                 )
 
-        return Result(self._final_answer(system, task_message, overhead) or text,
+        return Result(self._final_answer(system, task_message, overhead, summarize) or text,
                       self.max_turns, done=False, reason="max_turns")
 
-    def _final_answer(self, system: Message, task_message: Message, overhead: int) -> str:
+    # ---- memory ----
+    def _fit(self, task_message: Message, overhead: int, summarize) -> None:
+        """Memory.fit, saying so when it had to compact the window."""
+        trims = self.memory.trims
+        self.memory.fit(task_message, overhead, summarize)
+        if self.memory.trims > trims and self.on_memory:
+            self.on_memory(self.memory.last_compaction)
+
+    def _recalled(self, task: str) -> Message | None:
+        """What the archive holds about this question and is not in the window, in its share."""
+        archive = self.memory.archive
+        if archive is None:
+            return None
+        window = "\n".join(str(m.get("content") or "") for m in self.memory.messages)
+        # A small budget's share would not hold even one earlier exchange: give it a floor.
+        room = max(MIN_RECALL_CHARS, self.memory._chars_for(RECALL_SHARE))
+        shown: list[str] = []
+        for hit in [*archive.news(), *archive.search(task, limit=8)]:
+            if hit.key and hit.key in window or hit.text in shown:
+                continue
+            text = hit.text
+            if len(text) > room:
+                if shown or room < STUB_CHARS:
+                    continue  # a smaller hit further down may still fit
+                text = text[: room - 1] + "…"  # the best hit, shortened, rather than none
+            room -= len(text) + 2
+            shown.append(text)
+        if not shown:
+            return None
+        if self.on_memory:
+            self.on_memory(f"recalled {len(shown)} earlier " + ("finding" if len(shown) == 1 else "findings"))
+        return {"role": "user", "content": "\n\n".join([RECALL_HEADER, *shown])}
+
+    def _recall_tool(self, query: str) -> str:
+        room = tool_output_chars(self.memory.max_tokens) * 2
+        shown: list[str] = []
+        for hit in self.memory.archive.search(query, limit=6):
+            if len(hit.text) > room:
+                break
+            room -= len(hit.text) + 2
+            shown.append(hit.text)
+        return "\n\n".join(shown) or "Nothing found for that. Try other words."
+
+    def _summarize(self, system: Message, schemas: list[dict]) -> str | None:
+        """The model's summary of the window, asked of the cached prompt; None if it fails."""
+        if self.on_memory:
+            self.on_memory("summarising earlier turns")
+        words = int(self.memory.max_tokens * SUMMARY_SHARE * 0.6)
+        ask = {"role": "user", "content": SUMMARIZE.format(words=words)}
+        try:
+            reply = self.send([system, *self.memory.messages, ask], schemas)
+        except Exception:
+            return None
+        if reply.tool_calls or reply.finish_reason == "length":
+            return None
+        return reply.content.strip() or None
+
+    def _final_answer(self, system: Message, task_message: Message, overhead: int,
+                      summarize: Callable[[], str | None]) -> str:
         """One more call without tools, so running out of turns still gives an answer."""
         self.memory.messages.append({"role": "user", "content": FINAL_ANSWER})
-        self.memory.fit(task_message, overhead)
+        self._fit(task_message, overhead, summarize)
         try:
             reply = self.send([system, *self.memory.messages], [])
         except Exception:
@@ -383,9 +722,12 @@ class Agent:
         self.memory.messages.append({"role": "assistant", "content": reply.content})
         return reply.content.strip()
 
-    def _forget_unanswered(self, task_message: Message) -> None:
-        if self.memory.messages and self.memory.messages[-1] is task_message:
-            self.memory.messages.pop()
+    def _forget_unanswered(self, task_message: Message, recalled: Message | None) -> None:
+        messages = self.memory.messages
+        if messages and messages[-1] is task_message:
+            messages.pop()
+            if recalled is not None and messages and messages[-1] is recalled:
+                messages.pop()
 
     def _call(self, call: ToolCall) -> str:
         """Run one tool call. Failures are returned as text so the model can correct itself."""
@@ -397,4 +739,8 @@ class Agent:
             output = tool.run(**args)
         except Exception as exc:
             return f"Error: {type(exc).__name__}: {exc}"
-        return output if tool.paged else truncate(output, tool, args)
+        if call.name not in ("save_note", "recall"):
+            self._work.append((call.name, call.arguments, output[:ARCHIVED_OUTPUT_CHARS]))
+        if tool.paged:
+            return output
+        return truncate(output, tool, args, tool_output_chars(self.memory.max_tokens))

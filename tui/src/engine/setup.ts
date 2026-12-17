@@ -49,6 +49,7 @@ export interface SetupHost {
 }
 
 export const LIMITS: [string, string, number, number][] = [
+  ["Fit the model", "context sized from the model, 15 steps a question", 0, 15], // 0: the agent sizes it
   ["Short questions", "8k of context, 10 steps a question", 8_000, 10],
   ["Ordinary work", "16k of context, 15 steps a question", 16_000, 15],
   ["Long reads", "32k of context, 30 steps a question", 32_000, 30],
@@ -155,7 +156,7 @@ export class Setup {
     if (id === "you") return c.you
     if (id === "mind") return c.endpoint ? `${c.model}, ${c.endpoint.replace(/^https?:\/\//, "")}` : "not set"
     if (id === "hands") return "read only"
-    if (id === "limits") return (LIMITS.find((l) => l[2] === c.budget) ?? LIMITS[1]!)[0].toLowerCase()
+    if (id === "limits") return (LIMITS.find((l) => l[2] === c.budget) ?? LIMITS[0]!)[0].toLowerCase()
     if (id === "work") return c.root ? this.host.tilde(c.root) : "nothing yet"
     if (id === "look") return `${c.look.scheme}, ${c.look.space}`
     return ""

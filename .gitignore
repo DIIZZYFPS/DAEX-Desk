@@ -3,3 +3,4 @@ __pycache__/
 experiments/fixture/
 experiments/results/*.transcripts.jsonl
 experiments/results/retrieval_embeddings.json
+experiments/results/*.log

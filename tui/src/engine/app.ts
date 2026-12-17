@@ -7,12 +7,13 @@ import { Grid, type Cells } from "./grid"
 import { LineEditor, type Key } from "./input"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
 import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
+import TOKENS from "../../../design/tokens.json"
 
 export type { Config, Machine, Key, Entry }
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
-  | { type: "ready"; restored: number }
+  | { type: "ready"; restored: number; budget?: number }
   | { type: "asked"; text: string } // a question from another device following the session
   | { type: "infer" }
   | { type: "step"; name: string; args: string; phrase: string; output: string; chars: number }
@@ -165,7 +166,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const text = (y: number, s: string, col: number) => (G.fill(x0, w, y, PANEL), G.str(x, y, s.slice(0, W), col, PANEL))
     const info: [string, number][] = []
     if (cfg) {
-      const pct = Math.round((agent.tokens / agent.budget) * 100)
+      const pct = agent.budget ? Math.round((agent.tokens / agent.budget) * 100) : 0
       info.push(["Context", SOFT], [`${agent.tokens.toLocaleString("en-US")} tokens`, DIM], [`${pct}% used of ${agent.budget.toLocaleString("en-US")}`, DIM], ["", 0])
       info.push(["Model", SOFT], [cfg.model, DIM], ["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
       if (env.link) info.push(["", 0], ["Link", SOFT], [env.link, DIM])
@@ -281,7 +282,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     env.setup.detect()
     const base: Config = cfg
       ? structuredClone(cfg)
-      : { you: env.user, endpoint: "", model: "", root: "", budget: 16_000, maxTurns: 15, look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" } }
+      : { you: env.user, endpoint: "", model: "", root: "", budget: 0, maxTurns: 15, look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" } }
     setup = new Setup(base, setupHost(false), art, false, art.t)
   }
   function openSettings() {
@@ -417,6 +418,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "ready":
         agent.state = "ready"
         agent.error = ""
+        if (ev.budget) agent.budget = ev.budget // sized by the agent when the setup leaves it to the model
         // the agent remembers nothing: do not show a conversation it cannot continue
         if (!ev.restored && chat.log.length && !busy) chat.clear()
         break
@@ -443,11 +445,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         break
       case "error":
         busy = false
-        chat.add({ k: "sys", who: "ICARUS", text: ev.message.includes("unreachable") ? `could not reach the model: ${ev.message}` : ev.message })
+        chat.add({ k: "sys", who: "ICARUS", text: ev.message.includes("unreachable") ? TOKENS.words.model_unreachable.replace("{message}", ev.message) : ev.message })
         break
       case "stopped":
         busy = false
-        chat.add({ k: "sys", who: "ICARUS", text: "stopped, and that question was forgotten" })
+        chat.add({ k: "sys", who: "ICARUS", text: TOKENS.words.stopped })
         break
       case "reset":
         chat.clear()

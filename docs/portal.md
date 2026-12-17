@@ -78,7 +78,7 @@ Every message is one JSON object per WebSocket text frame.
 | Event | Data | Meaning |
 |---|---|---|
 | `message.user` | `turn, text, ref, connection` | A question was taken. If `connection` is yours and `ref` matches, `turn` is your question's number. Otherwise someone else (the TUI) asked it: show it too. |
-| `status` | `turn, kind, text`, and `tool` or `context` | Progress. `kind` `thinking`; `tool` with a readable `text` such as "reading harness.py" and `tool.name/args/output`; `context` with token use. Never final. |
+| `status` | `turn, kind, text`, and `tool` or `context` | Progress. `kind` `thinking`; `tool` with a readable `text` such as "reading harness.py" and `tool.name/args/output`; `context` with token use; `memory` with a `text` such as "summarising earlier turns" or "recalled 2 earlier findings" (show it like a tool line). Never final. |
 | `message.final` | `turn, text, done, reason, turns` | The answer; ends the turn. `done` false: it ran out of turns or budget. |
 | `error` | `turn, code, message` | With a `turn`, ends that turn: `stopped`, `model` (the model is unreachable), `internal`. Without one, a line you sent was refused (`protocol`, `unsupported`). |
 | `session.reset` | `conversation` | Someone started a new conversation. Clear the chat. |

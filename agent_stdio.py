@@ -2,6 +2,7 @@
 
     python agent_stdio.py --root <folder> [--endpoint URL] [--budget N] [--max-turns N]
                           [--memory FILE] [--session ID] [--conversation ID]
+                          [--store DB] [--embedder URL] [--compaction extractive|summary]
 
 One JSON event per line each way; schema/v1/events.json defines them, events.py builds them.
 
@@ -12,15 +13,20 @@ In:   hello          first: the client's surface and caps (they choose the promp
                      and forgets it as Ctrl-C does in daex.py; a queued turn is dropped.
                      Control events skip the queue. SIGINT stops the running turn too.
       session.new    forget the conversation
-Out:  hello (the session is ready), status (thinking, tool, context), message.final, error,
-      session.reset. A turn ends with message.final or an error that names it.
+Out:  hello (the session is ready), status (thinking, tool, context, memory), message.final,
+      error, session.reset. A turn ends with message.final or an error that names it.
 
 The Portal (portal/) runs one of these per session and relays its events; it can also be run
 directly, as the tests do. Event ids here count per process; the Portal renumbers them from its
 log so they survive restarts.
-With --memory the conversation is saved there after each answer and loaded at start, so
-closing the TUI does not end it. DAEX_AGENT_DIR, if set, is searched first for the agent's
-modules, so a checkout of the TUI can run against another checkout's agent.
+With --memory the session's window (the messages the model sees) is saved there after each
+answer and loaded at start, so closing the TUI does not end it. With --store the conversation
+itself is kept in that database (memory_store.py): every turn, the notes and the summary of
+compacted turns, shared by every session of the conversation and kept after session.new
+starts another. --budget 0 (the default) sizes the budget from the model: its context, from
+the server's /props, and its measured prefill speed (harness.size_budget).
+DAEX_AGENT_DIR, if set, is searched first for the agent's modules, so a checkout of the TUI
+can run against another checkout's agent.
 """
 
 import argparse
@@ -28,6 +34,7 @@ import json
 import os
 import queue
 import signal
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -50,7 +57,8 @@ try:
     import client
     import events
     from daex import SYSTEM_PROMPT
-    from harness import NOTES_HEADER, Agent, Memory, ToolCall
+    from harness import Agent, Memory, ToolCall, page_chars, reply_reserve, size_budget
+    from memory_store import Store
     from tools import read_only_tools
 except Exception as exc:  # a missing or broken agent checkout: say so instead of a traceback
     # events.py may be what is missing, so this one envelope is written by hand.
@@ -91,11 +99,17 @@ def phrase(call: ToolCall, args: dict) -> str:
         return f"searching for “{args.get('pattern', '')}”" + (f" in {path}" if path else "")
     if call.name == "save_note":
         return "noting that down"
+    if call.name == "recall":
+        return f"recalling “{args.get('query', '')}”"
     return call.name.replace("_", " ")
 
 
+PREFILL_SAMPLE_TOKENS = 512  # a request recomputing fewer tokens says little about speed
+
+
 class Session:
-    def __init__(self, args: argparse.Namespace, surface: str, caps: dict):
+    def __init__(self, args: argparse.Namespace, surface: str, caps: dict,
+                 store: "Store | None" = None, n_ctx: int | None = None):
         self.args = args
         self.root = args.root.resolve()
         self.memory_file: Path | None = args.memory
@@ -103,8 +117,25 @@ class Session:
         self.system = SYSTEM_PROMPT.format(root=self.root) + fragment(surface, caps)
         self.stream = events.Stream(args.session or events.new_id("s"),
                                     args.conversation or events.new_id("c"))
+        self.store = store
+        self.n_ctx = n_ctx  # the model's context, if the server says
+        self.prefill_tps: float | None = None  # measured; sizes an automatic budget
         self.agent = self._make_agent()
         self.turn: int | None = None  # the client's number for the question being answered
+
+    @property
+    def budget(self) -> int:
+        return size_budget(self.n_ctx, self.prefill_tps, wanted=self.args.budget or None)
+
+    def _measure(self, reply) -> None:
+        """Follow the prefill speed, so an automatic budget keeps trims short."""
+        if reply.recomputed < PREFILL_SAMPLE_TOKENS or reply.prefill_ms <= 0:
+            return
+        # A request's fixed costs only ever make a sample slower than the model, so the
+        # fastest sample is the closest to its speed, and the budget stops wandering.
+        tps = reply.recomputed / (reply.prefill_ms / 1000)
+        self.prefill_tps = max(tps, self.prefill_tps or 0.0)
+        self.agent.memory.max_tokens = self.budget
 
     def emit(self, event_type: str, actor: dict = events.ICARUS, **data) -> None:
         write(self.stream.event(event_type, data, actor))
@@ -115,7 +146,9 @@ class Session:
     def _make_agent(self) -> Agent:
         def send(messages, tools):
             self.emit(events.STATUS, turn=self.turn, kind="thinking", text="thinking")
-            reply = client.send_prompt(messages, tools=tools, temperature=self.args.temperature)
+            reply = client.send_prompt(messages, tools=tools, temperature=self.args.temperature,
+                                       max_tokens=reply_reserve(self.n_ctx) if self.n_ctx else 4096)
+            self._measure(reply)
             memory = self.agent.memory
             tokens = reply.prompt_tokens + reply.completion_tokens
             self.emit(events.STATUS, turn=self.turn, kind="context",
@@ -134,13 +167,23 @@ class Session:
                       tool={"name": call.name, "args": call.arguments or "",
                             "output": output[:2000], "chars": len(output)})
 
+        def on_memory(text: str) -> None:
+            self.emit(events.STATUS, turn=self.turn, kind="memory", text=text)
+
+        archive = None
+        if self.store is not None:
+            archive = self.store.conversation(self.stream.conversation, self.stream.session,
+                                              self.surface, str(self.root))
+        memory = Memory(max_tokens=self.budget, archive=archive,
+                        compaction=self.args.compaction if archive else None)
         return Agent(
             send,
-            tools=read_only_tools(self.root),
+            tools=read_only_tools(self.root, page=lambda: page_chars(memory.max_tokens)),
             max_turns=self.args.max_turns,
             system=self.system,
-            memory=Memory(max_tokens=self.args.budget),
+            memory=memory,
             on_tool=on_tool,
+            on_memory=on_memory,
         )
 
     # ---- the conversation outlives the window ----
@@ -151,18 +194,19 @@ class Session:
             saved = json.loads(self.memory_file.read_text())
             if saved.get("root") != str(self.root):
                 return 0  # another project's conversation
+            speed = saved.get("prefill") or {}  # measured on this model only
+            if speed.get("endpoint") == client.ENDPOINT and speed.get("n_ctx") == self.n_ctx:
+                self.prefill_tps = float(speed.get("tps") or 0) or None
+            if saved.get("conversation") and saved["conversation"] != self.stream.conversation:
+                self.stream.conversation = str(saved["conversation"])
+            self.agent = self._make_agent()  # on the saved conversation, at the saved speed
             memory = self.agent.memory
             memory.messages = list(saved["messages"])
-            memory.notes = list(saved.get("notes", []))
+            if memory.archive is None:  # with a store, the notes come from it
+                memory.notes = list(saved.get("notes", []))
             memory.tokens_per_char = float(saved.get("tokens_per_char", memory.tokens_per_char))
             # Notes are pinned in one message; find it again so it is replaced, not repeated.
-            memory._notes_message = next(
-                (m for m in memory.messages
-                 if m.get("role") == "user" and str(m.get("content", "")).startswith(NOTES_HEADER)),
-                None,
-            )
-            if saved.get("conversation"):
-                self.stream.conversation = str(saved["conversation"])
+            memory.find_pinned()
             return len(memory.messages)
         except (OSError, ValueError, KeyError, TypeError):
             return 0
@@ -173,7 +217,7 @@ class Session:
         memory = self.agent.memory
         data = {"root": str(self.root), "conversation": self.stream.conversation,
                 "messages": memory.messages, "notes": memory.notes,
-                "tokens_per_char": memory.tokens_per_char}
+                "tokens_per_char": memory.tokens_per_char, "prefill": {"endpoint": client.ENDPOINT, "n_ctx": self.n_ctx, "tps": self.prefill_tps}}
         try:
             self.memory_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             tmp = self.memory_file.with_suffix(".tmp")
@@ -184,8 +228,9 @@ class Session:
             print(f"could not save the conversation: {exc}", file=sys.stderr)
 
     def forget(self) -> None:
-        self.agent = self._make_agent()
+        """Start another conversation. The store keeps the old one."""
         self.stream.conversation = events.new_id("c")
+        self.agent = self._make_agent()
         if self.memory_file:
             self.memory_file.unlink(missing_ok=True)
         self.emit(events.SESSION_RESET, events.SYSTEM, conversation=self.stream.conversation)
@@ -193,19 +238,25 @@ class Session:
     def ask(self, turn: int, text: str) -> None:
         """Answer one question. On a stop or a server error the conversation is left as it was."""
         self.turn = turn
-        saved = list(self.agent.memory.messages)
+        memory = self.agent.memory
+        saved = list(memory.messages)
+
+        def restore() -> None:
+            memory.messages = saved
+            memory.find_pinned()  # a compaction during the turn pinned a block that is gone now
+
         try:
             result = self.agent.run(text)
         except KeyboardInterrupt:
-            self.agent.memory.messages = saved
+            restore()
             self.error("stopped", "stopped; that question was forgotten", turn)
             return
         except ConnectionError as exc:
-            self.agent.memory.messages = saved
+            restore()
             self.error("model", str(exc), turn)
             return
         except Exception as exc:  # a bug must not take the conversation down with it
-            self.agent.memory.messages = saved
+            restore()
             self.error("internal", f"{type(exc).__name__}: {exc}", turn)
             return
         finally:
@@ -294,12 +345,17 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--endpoint", default=client.ENDPOINT)
-    parser.add_argument("--budget", type=int, default=16_000)
+    parser.add_argument("--budget", type=int, default=0,
+                        help="context budget in tokens; 0 sizes it from the model")
     parser.add_argument("--max-turns", type=int, default=15)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--memory", type=Path)
     parser.add_argument("--session", help="session id (the Portal chooses it)")
     parser.add_argument("--conversation", help="conversation id for a new conversation")
+    parser.add_argument("--store", type=Path, help="the conversation store (SQLite)")
+    parser.add_argument("--embedder", help="an /embeddings endpoint for the store's search")
+    parser.add_argument("--compaction", choices=("summary", "extractive"), default="extractive",
+                        help="how the turns a trim drops are summarised")
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -319,12 +375,20 @@ def main() -> int:
             inbox._reject("protocol", f"send hello first, not {event['type']}")
             continue
         data = event["data"]
-        session = Session(args, str(data.get("surface", "text")), dict(data.get("caps") or {}))
+        store = None
+        if args.store:
+            try:
+                store = Store(args.store, args.embedder)
+            except (OSError, sqlite3.Error) as exc:  # answer without it rather than not at all
+                print(f"cannot open the conversation store: {exc}", file=sys.stderr)
+        session = Session(args, str(data.get("surface", "text")), dict(data.get("caps") or {}),
+                          store, client.context_size(args.endpoint))
     inbox.session = session
     restored = session.load()
     session.emit(events.HELLO, events.SYSTEM, session=session.stream.session,
                  conversation=session.stream.conversation, surface=session.surface,
-                 root=str(session.root), endpoint=client.ENDPOINT, budget=args.budget,
+                 root=str(session.root), endpoint=client.ENDPOINT,
+                 budget=session.agent.memory.max_tokens,
                  max_turns=args.max_turns, restored=restored)
 
     while True:

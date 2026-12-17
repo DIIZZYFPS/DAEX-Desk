@@ -107,7 +107,8 @@ class Portal:
             "session": session.row.id, "conversation": session.row.conversation,
             "surface": session.row.surface, "root": session.row.root,
             "restored": int(info.get("restored", 0)), "endpoint": session.settings.endpoint,
-            "budget": session.settings.budget, "max_turns": session.settings.max_turns,
+            "budget": int(info.get("budget") or session.settings.budget),
+            "max_turns": session.settings.max_turns,
             "connection": connection.id, "last": last}, session.stream))
         session.attach(connection, since if isinstance(since, int) else None)
         log.info("%s follows %s (%s)", caller.who, session.row.id, connection.id)

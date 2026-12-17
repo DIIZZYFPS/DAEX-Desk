@@ -3,15 +3,13 @@
 import { figures, TIPS, type MapImage, type Particle } from "./figure"
 import type { Grid } from "./grid"
 import { clamp, hex, ign, mix, rand, reseed, shade, ss } from "./util"
+import TOKENS from "../../../design/tokens.json"
 
 // ui is Icarus's own colour; below home everything fades to ash
-export const SCHEMES: Record<string, { ramp: number[][]; burn: number[]; ui: number }> = {
-  ash: { ramp: [[26, 26, 28], [85, 85, 87], [150, 150, 152], [226, 226, 228]], burn: [255, 207, 110], ui: hex("#ffcf6e") },
-  gold: { ramp: [[70, 32, 8], [236, 134, 26], [255, 207, 110], [255, 249, 232]], burn: [255, 238, 178], ui: hex("#ffcf6e") },
-  charcoal: { ramp: [[48, 46, 44], [126, 122, 116], [208, 202, 192], [250, 247, 240]], burn: [255, 255, 250], ui: hex("#e8e4dc") },
-  blackwall: { ramp: [[86, 8, 20], [194, 14, 44], [255, 36, 66], [255, 224, 232]], burn: [255, 224, 232], ui: hex("#ffc9cf") },
-  oni: { ramp: [[8, 42, 78], [0, 176, 230], [36, 244, 148], [232, 255, 246]], burn: [57, 255, 20], ui: hex("#00f0ff") },
-}
+const rgb = (h: string) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16))
+export const SCHEMES: Record<string, { ramp: number[][]; burn: number[]; ui: number }> = Object.fromEntries(
+  Object.entries(TOKENS.schemes).map(([k, v]) => [k, { ramp: v.ramp.map(rgb), burn: rgb(v.burn), ui: hex(v.icarus) }]),
+) // from design/tokens.json, shared with the Android app
 export const SCHEME_NAMES = Object.keys(SCHEMES)
 export const BOXES = ["focus", "full", "core", "off"] as const
 export type BoxMode = (typeof BOXES)[number]

@@ -256,8 +256,10 @@
           "enum": [
             "thinking",
             "tool",
-            "context"
-          ]
+            "context",
+            "memory"
+          ],
+          "description": "memory: what the conversation's memory is doing (summarising earlier turns, recalling)"
         },
         "text": {
           "type": "string",

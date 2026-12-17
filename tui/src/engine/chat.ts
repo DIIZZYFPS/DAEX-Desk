@@ -3,11 +3,14 @@ import type { Layout } from "./art"
 import type { Grid } from "./grid"
 import type { LineEditor } from "./input"
 import { clamp, hex, plural, shade, wrap } from "./util"
+import TOKENS from "../../../design/tokens.json"
 
-export const WHITE = hex("#d9d6cf"), DIM = hex("#6c6862"), FAINT = hex("#3f3c38"), HINT = hex("#57534d")
-export const SOFT = hex("#a8a49c"), META = hex("#4b4843"), TOOL = hex("#9a958c"), BODY = hex("#c4c0b8")
+// colours and words come from design/tokens.json, shared with the Android app
+const { text: T, surface: S, words: W } = TOKENS
+export const WHITE = hex(T.white), DIM = hex(T.dim), FAINT = hex(T.faint), HINT = hex(T.hint)
+export const SOFT = hex(T.soft), META = hex(T.meta), TOOL = hex(T.tool), BODY = hex(T.body)
 /** the full chat's surfaces, a step above the void: your messages, the composer, the side panel */
-export const RAISED = hex("#141416"), FIELD = hex("#0f0f11"), PANEL = hex("#0b0b0d"), WARN = hex("#c9a06a")
+export const RAISED = hex(S.raised), FIELD = hex(S.field), PANEL = hex(S.panel), WARN = hex(S.warn)
 
 export type Entry =
   | { k: "say"; who: string; text: string; done?: boolean; reason?: string; secs?: number }
@@ -19,12 +22,7 @@ export const LATEST_LINES = 12, OLDER_LINES = 3
 
 export type Hit = [x: number, y: number, n: number, act: () => void]
 
-const UNFINISHED: Record<string, string> = {
-  max_turns: "ran out of steps, ask it to go on",
-  length: "cut off at the token limit",
-  over_budget: "the conversation is full, /new starts another",
-  empty: "it said nothing",
-}
+const UNFINISHED: Record<string, string> = W.unfinished
 
 /** the reply as a sentence, not as markdown: the trace keeps the original */
 const plain = (s: string) =>

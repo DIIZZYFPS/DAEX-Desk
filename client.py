@@ -57,6 +57,7 @@ def send_prompt(
         raise ConnectionError(f"{ENDPOINT} unreachable: {exc}") from exc
 
     choice = body["choices"][0]
+    timings = body.get("timings") or {}  # llama.cpp: what was recomputed, and how fast
     message = choice["message"]
     return Reply(
         content=message.get("content") or "",
@@ -68,7 +69,22 @@ def send_prompt(
         finish_reason=choice["finish_reason"],
         prompt_tokens=body["usage"]["prompt_tokens"],
         completion_tokens=body["usage"]["completion_tokens"],
+        recomputed=int(timings.get("prompt_n") or 0),
+        prefill_ms=float(timings.get("prompt_ms") or 0.0),
     )
+
+
+def context_size(endpoint: str | None = None, timeout: float = 5.0) -> int | None:
+    """The context one request may use on a llama.cpp server (its per-slot n_ctx, from
+    /props), or None when the server does not say."""
+    base = (endpoint or ENDPOINT).rstrip("/").removesuffix("/v1")
+    try:
+        with urllib.request.urlopen(f"{base}/props", timeout=timeout) as response:
+            props = json.load(response)
+        n_ctx = int(props["default_generation_settings"]["n_ctx"])
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, TypeError):
+        return None
+    return n_ctx if n_ctx > 0 else None
 
 
 def chat_loop(first_message: str, turns: int = 3) -> list[dict]:

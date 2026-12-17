@@ -24,7 +24,7 @@ export interface CoreHello { session: string; conversation: string; surface: str
 export interface MessageUserEcho { turn: number; text: string; ref?: number | string | null; connection?: string | null }
 export interface Status {
   turn: Turn
-  kind: "thinking" | "tool" | "context"
+  kind: "thinking" | "tool" | "context" | "memory"
   text: string
   tool?: { name: string; args: string; output: string; chars: number }
   context?: { tokens: number; budget: number; high: number; trims: number }
@@ -83,13 +83,15 @@ export function toAgentEvent(e: Envelope): Translated {
   const d = e.data as any
   switch (e.type) {
     case "hello":
-      return { event: { type: "ready", restored: Number((d as CoreHello).restored) || 0 } }
+      return { event: { type: "ready", restored: Number((d as CoreHello).restored) || 0, budget: Number((d as CoreHello).budget) || undefined } }
     case "status": {
       const s = d as Status
       if (s.kind === "thinking") return { event: { type: "infer" } }
       if (s.kind === "tool" && s.tool)
         return { event: { type: "step", name: s.tool.name, args: s.tool.args, phrase: s.text, output: s.tool.output, chars: s.tool.chars } }
       if (s.kind === "context" && s.context) return { event: { type: "context", ...s.context } }
+      // memory at work (summarising, recalling) shows as a step of the turn
+      if (s.kind === "memory") return { event: { type: "step", name: "memory", args: "", phrase: s.text, output: "", chars: 0 } }
       return { ignored: `status ${s.kind}` }
     }
     case "message.final": {

@@ -97,7 +97,7 @@ describe("connector and Portal", () => {
   test("starts the Portal, then a question and its reply", async () => {
     const { conn, until, type } = connect()
     await conn.start()
-    expect(await until(type("ready"))).toEqual({ type: "ready", restored: 0 })
+    expect(await until(type("ready"))).toEqual({ type: "ready", restored: 0, budget: 16_000 })
     expect(agentMod.startedPortal).toBeGreaterThan(0)
     script.push({ delay: 0, text: "Hello back." })
     await conn.ask("hi")

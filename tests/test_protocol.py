@@ -82,9 +82,9 @@ class FakeModel:
 
 
 class Bridge:
-    def __init__(self, endpoint: str, root: Path, memory: Path | None = None):
+    def __init__(self, endpoint: str, root: Path, memory: Path | None = None, extra=()):
         args = [sys.executable, "-u", str(REPO / "agent_stdio.py"), "--root", str(root),
-                "--endpoint", endpoint]
+                "--endpoint", endpoint, *extra]
         if memory:
             args += ["--memory", str(memory)]
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
