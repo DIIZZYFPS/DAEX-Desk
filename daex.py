@@ -18,14 +18,33 @@ from harness import Agent, Memory, Result, ToolCall
 from tools import read_only_tools
 
 SYSTEM_PROMPT = (
-    "You are an agent helping with the project in the folder {root}. You can read it "
-    "but not change it: list folders, find files, search their contents, read files. "
+    "You are an agent helping with the project in the folder {root}. {can} "
     "Look things up instead of assuming. Old tool results get removed to save space, so "
     "as soon as you read a fact you will need later, record it with save_note. Never "
     "state a value you cannot see in a result, a note or one of your own earlier answers: "
     "read it again. Your earlier answers stay reliable after the tool calls behind them "
     "are removed. When you have the answer, reply with it and no tool call."
 )
+
+READ_ONLY = ("You can read it but not change it: list folders, find files, search their "
+             "contents, read files.")
+
+
+def system_prompt(root, hands=("read",)) -> str:
+    """The prompt for an agent with these hands (tools.HANDS): what it can do is said plainly,
+    so a model given write or run tools does not believe it is read-only, and the reverse."""
+    if not {"write", "run"} & set(hands):
+        return SYSTEM_PROMPT.format(root=root, can=READ_ONLY)
+    can = ["You can list folders, find files, search their contents and read files"]
+    if "write" in hands:
+        can.append("change files with write_file and edit_file (edit_file for part of a file)")
+    if "run" in hands:
+        can.append("run shell commands in the folder with run_command")
+    listed = can[0] + "".join(f", {c}" for c in can[1:-1]) + f", and {can[-1]}"
+    return SYSTEM_PROMPT.format(root=root, can=listed + ". " + (
+        "Each change or command waits for the user's approval. If they say no, do not try "
+        "another way to do the same thing; say what you wanted to do and why."))
+
 
 DIM, RESET = ("\033[2m", "\033[0m") if sys.stdout.isatty() else ("", "")
 
@@ -47,7 +66,7 @@ def make_agent(root: Path, args: argparse.Namespace) -> Agent:
         send,
         tools=read_only_tools(root),
         max_turns=args.max_turns,
-        system=SYSTEM_PROMPT.format(root=root),
+        system=system_prompt(root),
         memory=Memory(max_tokens=args.budget),
         on_tool=show_tool,
     )

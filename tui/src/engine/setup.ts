@@ -21,6 +21,7 @@ export interface Config {
   root: string // the one folder the agent may read
   budget: number
   maxTurns: number
+  hands: string[] // read, and write and run if given: those ask before each change (gate.py)
   look: Look
 }
 
@@ -55,9 +56,9 @@ export const LIMITS: [string, string, number, number][] = [
   ["Long reads", "32k of context, 30 steps a question", 32_000, 30],
 ]
 const HANDS: [string, string, string][] = [
-  ["read, list and search", "inside the folder you pick", "yes"],
-  ["change files", "arrives with approvals", "no"],
-  ["run commands", "arrives with approvals", "no"],
+  ["read, list and search", "inside the folder you pick", "read"],
+  ["change files", "asks you before each change", "write"],
+  ["run commands", "asks you before each command", "run"],
 ]
 const MOTION = ["still", "drift", "plunge"]
 const LOOK: [string, string[], (c: Config) => string, (c: Config, v: string) => void][] = [
@@ -76,7 +77,7 @@ const STEP = [
   { id: "found", ask: "This is what is already here.", note: "Nothing has been changed.", part: "contour", focus: null },
   { id: "you", ask: "What should you be called?", note: "", part: "legs", focus: ["FOOT_R", "FOOT_L"] },
   { id: "mind", ask: "What should it think with?", note: "Any OpenAI-compatible server. You can change this any time.", part: "head", focus: ["HEAD"] },
-  { id: "hands", ask: "What may it do?", note: "Changing files and running commands wait for approvals, which are not built yet.", part: "arms", focus: ["HAND_L", "HAND_R"] },
+  { id: "hands", ask: "What may it do?", note: "Space gives or takes a hand. Changing files and running commands ask you first, each time, here or on the phone.", part: "arms", focus: ["HAND_L", "HAND_R"] },
   { id: "limits", ask: "How much may it take on at once?", note: "Past this it forgets old tool output first. He brightens as it fills.", part: "torso", focus: ["main"] },
   { id: "work", ask: "What may it see?", note: "It reads only the folder you pick. Nothing is opened until you pick it.", part: "wings", focus: ["WING_SHEAR_L", "WING_SHEAR_R"] },
   { id: "look", ask: "How should it look?", note: "", part: "feathers", focus: ["main"] },
@@ -155,7 +156,7 @@ export class Setup {
     const c = this.cfg
     if (id === "you") return c.you
     if (id === "mind") return c.endpoint ? `${c.model}, ${c.endpoint.replace(/^https?:\/\//, "")}` : "not set"
-    if (id === "hands") return "read only"
+    if (id === "hands") return c.hands.length > 1 ? ["reads", c.hands.includes("write") && "changes files", c.hands.includes("run") && "runs commands"].filter(Boolean).join(", ") : "read only"
     if (id === "limits") return (LIMITS.find((l) => l[2] === c.budget) ?? LIMITS[0]!)[0].toLowerCase()
     if (id === "work") return c.root ? this.host.tilde(c.root) : "nothing yet"
     if (id === "look") return `${c.look.scheme}, ${c.look.space}`
@@ -165,7 +166,7 @@ export class Setup {
   private rows(): Row[] {
     const id = this.step?.id, c = this.cfg
     if (id === "mind") return this.minds().map((m) => [m[0], m[1], m[2] && m[2] === c.endpoint ? "on" : "off"])
-    if (id === "hands") return HANDS.map((q) => [q[0], q[1], q[2] as Row[2]])
+    if (id === "hands") return HANDS.map((q) => [q[0], q[1], q[2] === "read" ? "yes" : c.hands.includes(q[2]) ? "on" : "off"])
     if (id === "limits") return LIMITS.map((l) => [l[0], l[1], l[2] === c.budget ? "on" : "off"])
     if (id === "work") return this.dirs().map((d) => [d[0], d[1], d[2] && d[2] === c.root ? "on" : "off"])
     if (id === "look") return LOOK.map((l) => [l[0], l[2](c), "turn"])
@@ -487,7 +488,9 @@ export class Setup {
         this.cfg.maxTurns = l[3]
         if (k === "Enter") next()
       } else if (k === " " && s.id === "hands") {
-        if (opts[this.sel]?.[2] === "no") this.msg = "That arrives with approvals, so it can ask you first. Not built yet."
+        const hand = HANDS[this.sel]?.[2]
+        if (hand === "read") this.msg = "Reading is how it works at all: it stays."
+        else if (hand) this.cfg.hands = this.cfg.hands.includes(hand) ? this.cfg.hands.filter((h) => h !== hand) : [...this.cfg.hands, hand]
       } else if (k === "Enter") {
         if (s.id === "check") {
           if (!this.cfg.root) this.msg = "Pick a folder first: Esc goes back."

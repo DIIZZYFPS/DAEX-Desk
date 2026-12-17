@@ -22,6 +22,8 @@ export type AgentEvent =
   | { type: "error"; message: string }
   | { type: "stopped" }
   | { type: "reset" }
+  | { type: "approval"; id: string; tool: string; summary: string; detail: string; risk: string; expires: string } // it waits for you
+  | { type: "decided"; id: string; decision: string; by: string; always: boolean } // how a request ended, wherever it was answered
   | { type: "down"; message: string } // the agent process is gone, or never started
 
 export interface Env {
@@ -37,6 +39,9 @@ export interface Env {
   ask(text: string): void
   stop(): void
   forget(): void
+  decide(id: string, approve: boolean, always?: boolean): void
+  /** call for attention outside the window (the terminal bell); optional */
+  bell?(): void
   quit(): void
   /** settings were kept: write them and apply */
   save(cfg: Config): void
@@ -68,6 +73,8 @@ const command = (word: string) => COMMANDS.find((c) => c.name === word || c.alia
 
 const AWAY_MINUTES = 15
 const MONO = hex("#b9b5ad")
+// approvals: the card must not be missed, and a sensitive one must not be mistaken for a plain one
+const ADDED = hex("#8fca8f"), REMOVED = hex("#e08585"), DANGER = hex("#ff7a5c"), INK = hex("#141416")
 
 export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const G = new Grid(), art = new Art(env.map), chat = new Chat(), editor = new LineEditor()
@@ -81,6 +88,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number } = {
     state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8,
   }
+  // approval requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first
+  let asking: { id: string; tool: string; summary: string; detail: string; risk: string; expires: number }[] = []
   let hits: Hit[] = [], last = env.now(), RS: { x: number; w: number; k: number } | null = null
   const look = () => (setup ? setup.cfg.look : cfg?.look) ?? { scheme: "ash", space: "share" as const, fall: 2, boxes: "focus" as const }
   const say = (s: string) => (flash = [s, art.t])
@@ -141,6 +150,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     editor.draw(G, x, h - 4, 62, true, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder()}` : "", "", commandMark(accent))
     G.str(x + 2, h - 2, status().slice(0, 58), FAINT)
     drawCommands(x, h - 6, accent)
+    drawApproval(x, h - 6, 62, accent)
   }
 
   const accentNow = () => (mono ? MONO : SCHEMES[look().scheme]?.ui ?? SCHEMES.ash!.ui)
@@ -152,11 +162,68 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (!R.chat) return drawHome()
     chat.draw(G, R, {
       accent, t: art.t, busy, hits, editor, inputOn: true,
-      hint: busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder()}`,
+      hint: asking.length ? approvalHint() : busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder()}`,
       status: status(), model: cfg?.model, side: full && chat.side, lead: commandMark(accent),
+      hands: !cfg || cfg.hands.length < 2 ? "reads only" : cfg.hands.includes("run") ? "changes, runs · asks first" : "changes files · asks first",
     })
     if (full && chat.side && !chat.trace) drawSide(accent)
     if (!chat.trace) drawCommands(R.chat.x, full ? h - 8 : h - 4, accent)
+    if (!chat.trace) drawApproval(R.chat.x, full ? h - 8 : h - 4, Math.min(R.chat.w, 76), accent)
+  }
+
+  /**
+   * The oldest waiting request, as a card that ends just above the prompt: what it wants, the
+   * change itself, and the keys, which are also buttons. It stays until the request is settled,
+   * here or anywhere else, and its border breathes so it reads as waiting, not as history.
+   */
+  function drawApproval(x: number, bottom: number, W: number, accent: number) {
+    const q = asking[0]
+    if (!q || W < 30) return
+    const hot = q.risk === "sensitive" ? DANGER : accent
+    const pulse = env.reduced ? 1 : 0.7 + 0.3 * Math.sin(art.t * 4)
+    const edge = shade(hot, pulse), bg = RAISED, inner = W - 4
+    // the file names are in the title already: the diff's own header lines go
+    const lines = q.detail.split("\n").filter((l) => !/^(---|\+\+\+) /.test(l))
+    while (lines.length && !lines.at(-1)) lines.pop()
+    const room = clamp(G.h - 14, 2, q.risk === "sensitive" ? 4 : 8)
+    const shown = lines.slice(0, room), more = lines.length - shown.length
+    // border, summary, blank, the change, its "more" line, blank, keys, border
+    const top = bottom - (shown.length + (more > 0 ? 1 : 0) + 6) + 1, y1 = bottom
+    if (top < 2) return
+    G.clearRect(x, top, x + W, y1 + 1)
+    for (let y = top; y <= y1; y++) G.fill(x, x + W, y, bg)
+    G.str(x, top, "╭" + "─".repeat(W - 2) + "╮", edge, bg)
+    G.str(x, y1, "╰" + "─".repeat(W - 2) + "╯", edge, bg)
+    for (let y = top + 1; y < y1; y++) (G.chr(x, y, "│", edge, bg), G.chr(x + W - 1, y, "│", edge, bg))
+    G.str(x + 2, top, q.risk === "sensitive" ? " ICARUS ASKS · SENSITIVE " : " ICARUS ASKS ", hot, bg)
+    const left = Math.max(0, Math.round((q.expires - Date.now()) / 1000))
+    const tail = ` ${asking.length > 1 ? `1 of ${asking.length} · ` : ""}${q.expires ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left` : ""} `
+    if (tail.trim()) G.str(x + W - 2 - tail.length, top, tail, DIM, bg)
+    const verb = q.tool === "run_command" ? "Run" : q.tool === "edit_file" ? "Edit" : "Write"
+    const what = q.tool === "write_file" ? q.summary : q.summary.replace(/^(run|edit) /, "")
+    G.str(x + 2, top + 1, `${verb}: ${what}`.slice(0, inner), WHITE, bg)
+    let y = top + 3
+    for (const l of shown) {
+      const col = l.startsWith("+") ? ADDED : l.startsWith("-") ? REMOVED : l.startsWith("@@") ? FAINT : SOFT
+      G.str(x + 3, y++, l.slice(0, inner - 1), mono ? SOFT : col, bg)
+    }
+    if (more > 0) G.str(x + 3, y, `… ${more} more lines   Alt+T shows the whole change`, FAINT, bg)
+    // the keys, as buttons
+    const keys: [string, string, () => void][] = [
+      ["Alt+Y", "do it", () => env.decide(q.id, true)],
+      ["Alt+N", "don't", () => env.decide(q.id, false)],
+      ...(q.risk === "sensitive" ? [] : [["Alt+A", "always allow this", () => env.decide(q.id, true, true)] as [string, string, () => void]]),
+    ]
+    let kx = x + 2
+    const ky = y1 - 1
+    for (const [k, label, act] of keys) {
+      const chip = ` ${k} `, wide = chip.length + 1 + label.length
+      if (kx + wide > x + W - 2) break
+      G.str(kx, ky, chip, k === "Alt+Y" ? INK : WHITE, k === "Alt+Y" ? hot : shade(hot, 0.35))
+      G.str(kx + chip.length + 1, ky, label, k === "Alt+Y" ? WHITE : SOFT, bg)
+      hits.push([kx, ky, wide, act])
+      kx += wide + 3
+    }
   }
 
   /** the side panel: what this conversation is, with him above it, small */
@@ -169,6 +236,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       const pct = agent.budget ? Math.round((agent.tokens / agent.budget) * 100) : 0
       info.push(["Context", SOFT], [`${agent.tokens.toLocaleString("en-US")} tokens`, DIM], [`${pct}% used of ${agent.budget.toLocaleString("en-US")}`, DIM], ["", 0])
       info.push(["Model", SOFT], [cfg.model, DIM], ["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
+      if (cfg.hands.includes("write")) info.push(["changes files, asking first", DIM])
+      if (cfg.hands.includes("run")) info.push(["runs commands, asking first", DIM])
       if (env.link) info.push(["", 0], ["Link", SOFT], [env.link, DIM])
     }
     const y0 = h - 2 - info.length
@@ -282,7 +351,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     env.setup.detect()
     const base: Config = cfg
       ? structuredClone(cfg)
-      : { you: env.user, endpoint: "", model: "", root: "", budget: 0, maxTurns: 15, look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" } }
+      : { you: env.user, endpoint: "", model: "", root: "", budget: 0, maxTurns: 15, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" } }
     setup = new Setup(base, setupHost(false), art, false, art.t)
   }
   function openSettings() {
@@ -345,6 +414,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     }
     if (e.altKey && k.length === 1) {
       const c = k.toLowerCase()
+      const q = asking[0]
+      if (q && (c === "y" || c === "n" || (c === "a" && q.risk !== "sensitive"))) {
+        env.decide(q.id, c !== "n", c === "a")
+        return true
+      }
       if (c === "t") chat.trace ? (chat.trace = false) : chat.openTrace()
       else if (c === "f" && started) toggleView()
       else if (c === "l" && cfg) {
@@ -374,6 +448,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (k === "Enter") return send(), true
     if (k === "Tab") return true
     return editor.press(e)
+  }
+
+  function approvalHint() {
+    return asking[0]?.risk === "sensitive" ? "Alt+Y do it · Alt+N don't" : "Alt+Y do it · Alt+N don't · Alt+A always"
   }
 
   /** the chat, or him with the conversation beside him */
@@ -451,7 +529,29 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         busy = false
         chat.add({ k: "sys", who: "ICARUS", text: TOKENS.words.stopped })
         break
+      case "approval":
+        if (asking.some((q) => q.id === ev.id)) break // sent again on reconnecting
+        started = true
+        asking.push({ id: ev.id, tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0 })
+        // the change itself is the step's output: Alt+T shows it whole; the card above the prompt asks
+        chat.add({ k: "tool", who: "ICARUS", text: `asks to ${ev.summary}`, raw: `${ev.tool} (${ev.risk})`, out: ev.detail, chars: ev.detail.length })
+        env.bell?.()
+        break
+      case "decided": {
+        const was = asking.find((q) => q.id === ev.id)
+        asking = asking.filter((q) => q.id !== ev.id)
+        if (!was) break // settled before this window saw it
+        const where = ev.by === "local" || ev.by === "core" ? "" : ` on ${ev.by}`
+        const said =
+          ev.decision === "approved" ? `Approved${where}${ev.always ? ", and allowed from now on" : ""}: ${was.summary}`
+          : ev.decision === "denied" ? `Not approved${where}: ${was.summary}`
+          : ev.decision === "expired" ? `Nobody answered in time, so it was not done: ${was.summary}`
+          : `No longer asking: ${was.summary}`
+        chat.add({ k: "sys", who: "ICARUS", text: said })
+        break
+      }
       case "reset":
+        asking = []
         chat.clear()
         first = true
         agent.tokens = 0

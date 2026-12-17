@@ -1,8 +1,9 @@
 """Starter tools.
 
 The read-only tools run without approval, so every path they take stays inside the
-project folder. `run_command` can change things, so the user approves each call; it
-is kept for the experiments until execution gating replaces it.
+project folder. The others change things: `write_file` and `edit_file` (risk "write", inside
+the folder) and `run_command` (risk "execute"). The agent's Agent.approve gates them
+(gate.py); the experiments' run_command asks on its own through `approve`.
 
 Each read-only tool takes `offset`, the characters of its output to skip. read_file
 returns pages and says where the next one starts; when another tool's output is cut,
@@ -245,13 +246,19 @@ def read_only_tools(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS)
     return [read_file_tool(root, page), list_dir_tool(root), find_files_tool(root), search_tool(root)]
 
 
-def run_command_tool(root: Path, approve: Callable[[str], bool] = ask_user) -> Tool:
+def run_command_tool(root: Path, approve: Callable[[str], bool] | None = ask_user,
+                     timeout: int = 30) -> Tool:
+    """`approve` asks on the terminal (the experiments); None leaves it to Agent.approve."""
     def run_command(command: str) -> str:
-        if not approve(command):
+        if approve is not None and not approve(command):
             return "Error: the user did not approve this command"
-        done = subprocess.run(
-            command, shell=True, cwd=root, capture_output=True, text=True, timeout=30
-        )
+        try:
+            done = subprocess.run(command, shell=True, cwd=root, capture_output=True, text=True,
+                                  timeout=timeout, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or "") + (exc.stderr or "")
+            out = out.decode(errors="replace") if isinstance(out, bytes) else out
+            return f"timed out after {timeout}s\n{out}"
         return f"exit {done.returncode}\n{done.stdout}{done.stderr}"
 
     return Tool(
@@ -259,4 +266,65 @@ def run_command_tool(root: Path, approve: Callable[[str], bool] = ask_user) -> T
         "Run a shell command in the project folder. The user must approve it.",
         {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
         run_command,
+        risk="execute",
     )
+
+
+def write_file_tool(root: Path) -> Tool:
+    root = root.resolve()
+
+    def write_file(path: str, content: str) -> str:
+        target = _resolve(root, path)
+        existed = target.exists()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+        return f"{'Replaced' if existed else 'Created'} {path} ({len(content):,} chars)."
+
+    return Tool(
+        "write_file",
+        "Create a file, or replace a whole file, inside the project folder. The user must "
+        "approve it. To change part of a file use edit_file.",
+        {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+         "required": ["path", "content"]},
+        write_file,
+        risk="write",
+    )
+
+
+def edit_file_tool(root: Path) -> Tool:
+    root = root.resolve()
+
+    def edit_file(path: str, old: str, new: str) -> str:
+        target = _resolve(root, path)
+        text = target.read_text()
+        count = text.count(old) if old else 0
+        if count != 1:
+            return (f"Error: the text to replace appears {count} times in {path}; it must appear "
+                    "exactly once. Read the file and include more of the surrounding text.")
+        target.write_text(text.replace(old, new, 1))
+        return f"Edited {path}."
+
+    return Tool(
+        "edit_file",
+        "Replace one exact piece of text in a file inside the project folder. `old` must appear "
+        "exactly once. The user must approve it.",
+        {"type": "object", "properties": {"path": {"type": "string"}, "old": {"type": "string"},
+                                          "new": {"type": "string"}},
+         "required": ["path", "old", "new"]},
+        edit_file,
+        risk="write",
+    )
+
+
+HANDS = ("read", "write", "run")  # what the agent may be given: see agent_tools
+
+
+def agent_tools(root: Path, hands: set[str], page: int | Callable[[], int] = READ_PAGE_CHARS) -> list[Tool]:
+    """The agent's tools for the hands the user gave it: reading always, then writing files
+    and running commands, both gated."""
+    tools = read_only_tools(root, page)
+    if "write" in hands:
+        tools += [write_file_tool(root), edit_file_tool(root)]
+    if "run" in hands:
+        tools.append(run_command_tool(root, approve=None))
+    return tools

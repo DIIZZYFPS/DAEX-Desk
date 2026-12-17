@@ -6,6 +6,7 @@
     python -m portal devices add NODE [--name NAME] [--login USER] [--may chat,read,approve]
     python -m portal devices remove NAME
     python -m portal token                        # where the local token is kept
+    python -m portal approvals [--limit N]        # who approved what, and the policy file
     python -m portal unit                         # a systemd user unit for this checkout
 """
 
@@ -62,6 +63,8 @@ def main() -> int:
     remove = dsub.add_parser("remove")
     remove.add_argument("name")
     sub.add_parser("token")
+    approvals = sub.add_parser("approvals")
+    approvals.add_argument("--limit", type=int, default=30)
     sub.add_parser("unit")
     args = parser.parse_args()
 
@@ -78,10 +81,27 @@ def main() -> int:
         local_token()
         print(token_file())
         return 0
+    if args.cmd == "approvals":
+        return approvals_(args.limit)
     if args.cmd == "unit":
         print(UNIT.format(repo=REPO, python=sys.executable), end="")
         return 0
     return devices_(args)
+
+
+def approvals_(limit: int) -> int:
+    from .config import approvals_file, state_dir
+    from .log import Log
+    rows = Log(state_dir() / "portal.db").approvals(limit)
+    print(f"policy: {approvals_file()}" + ("" if approvals_file().exists() else " (none yet: ask for everything)"))
+    if not rows:
+        print("no approval requests yet")
+    for r in rows:
+        decided = r["decision"] or "waiting"
+        by = f" by {r['by']}" if r["by"] else ""
+        always = " (always)" if r["always"] else ""
+        print(f"  {r['requested']}  {decided:9}{by}{always}  [{r['risk']}] {r['summary']}")
+    return 0
 
 
 def status_(port: int) -> int:

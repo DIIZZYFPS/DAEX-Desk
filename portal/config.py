@@ -27,6 +27,7 @@ class Settings:
     budget: int = 0  # 0: sized from the model (harness.size_budget)
     max_turns: int = 15
     embedder: str = "http://127.0.0.1:8090/v1"  # for the conversation store's search
+    hands: tuple[str, ...] = ("read",)  # what the agent may do; write and run are gated
 
     @classmethod
     def load(cls) -> "Settings":
@@ -40,6 +41,7 @@ class Settings:
             budget=int(saved.get("budget") or 0),
             max_turns=int(saved.get("maxTurns") or cls.max_turns),
             embedder=str(saved.get("embedder") or cls.embedder),
+            hands=tuple(h for h in saved.get("hands") or ["read"] if h in ("read", "write", "run")),
         )
 
 
@@ -49,6 +51,11 @@ def _private(path: Path, text: str) -> None:
     tmp.write_text(text)
     tmp.chmod(0o600)
     tmp.replace(path)
+
+
+def approvals_file() -> Path:
+    """The approvals policy the agents follow (gate.py): readable, and editable by hand."""
+    return config_dir() / "approvals.json"
 
 
 def token_file() -> Path:

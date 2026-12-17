@@ -15,6 +15,10 @@ const env = (type: string, data: object, id = 1): Envelope => ({
 describe("translation", () => {
   test("each core event becomes the engine's event", () => {
     expect(toAgentEvent(env("hello", { restored: 4 }))).toEqual({ event: { type: "ready", restored: 4 } })
+    expect(toAgentEvent(env("approval.request", { id: "a_1", turn: 2, tool: "edit_file", summary: "edit x.py", detail: "-a\n+b", risk: "write", project: "/p", expires: "2026-12-17T00:00:00Z" })))
+      .toEqual({ event: { type: "approval", id: "a_1", tool: "edit_file", summary: "edit x.py", detail: "-a\n+b", risk: "write", expires: "2026-12-17T00:00:00Z" } })
+    expect(toAgentEvent(env("approval.decision", { id: "a_1", turn: 2, decision: "denied", by: "pixel-8" })))
+      .toEqual({ event: { type: "decided", id: "a_1", decision: "denied", by: "pixel-8", always: false } })
     expect(toAgentEvent(env("status", { turn: 1, kind: "thinking", text: "thinking" }))).toEqual({ event: { type: "infer" } })
     expect(toAgentEvent(env("status", { turn: 1, kind: "tool", text: "reading a.py", tool: { name: "read_file", args: "{}", output: "x", chars: 1 } })))
       .toEqual({ event: { type: "step", name: "read_file", args: "{}", phrase: "reading a.py", output: "x", chars: 1 } })
@@ -78,7 +82,7 @@ describe("connector and Portal", () => {
     const seen: AgentEvent[] = []
     const cfg: Config = {
       you: "tester", endpoint: `http://127.0.0.1:${server.port}/v1`, model: "fake", root: join(dir, "project"),
-      budget: 16_000, maxTurns: 5, look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
+      budget: 16_000, maxTurns: 5, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
     }
     const conn = new agentMod.AgentConnector(cfg, (e) => seen.push(e), { cursor })
     const until = async (test: (e: AgentEvent) => boolean, ms = 15_000) => {

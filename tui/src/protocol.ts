@@ -19,24 +19,28 @@ export interface Envelope<D = Record<string, any>> {
 
 export type Turn = number | null
 
-export interface CoreHello { session: string; conversation: string; surface: string; root: string; restored: number; connection?: string; last?: number; endpoint?: string; budget?: number; max_turns?: number }
+export interface CoreHello { session: string; conversation: string; surface: string; root: string; restored: number; connection?: string; last?: number; endpoint?: string; budget?: number; max_turns?: number; hands?: string[] }
 /** a question taken by the session, sent to everyone following it */
 export interface MessageUserEcho { turn: number; text: string; ref?: number | string | null; connection?: string | null }
 export interface Status {
   turn: Turn
-  kind: "thinking" | "tool" | "context" | "memory"
+  kind: "thinking" | "tool" | "context" | "memory" | "approval"
   text: string
   tool?: { name: string; args: string; output: string; chars: number }
   context?: { tokens: number; budget: number; high: number; trims: number }
 }
 export interface MessageFinal { turn: Turn; text: string; done: boolean; reason: string; turns: number }
-export type ErrorCode = "stopped" | "model" | "internal" | "protocol" | "unsupported" | "fatal"
+export type ErrorCode = "stopped" | "model" | "internal" | "protocol" | "unsupported" | "fatal" | "conflict"
+/** an action waiting for a person; the first approval.decision from any client wins */
+export interface ApprovalRequest { id: string; turn: Turn; tool: string; summary: string; detail: string; risk: "write" | "execute" | "sensitive"; project: string; expires: string }
+/** how a request ended, sent to every follower */
+export interface ApprovalDecided { id: string; turn: Turn; decision: "approved" | "denied" | "expired" | "cancelled"; by: string; connection?: string | null; always?: boolean; reason?: string }
 export interface ErrorData { turn: Turn; code: ErrorCode; message: string }
 
-/** what this surface tells the core in its hello: plain text, no streaming, no approvals yet */
+/** what this surface tells the core in its hello: plain text, no streaming, answers approvals */
 export const TUI_HELLO: ClientHello = {
   surface: "text",
-  caps: { markdown: false, streaming: "none", actions: false, audio: false, approvals: false },
+  caps: { markdown: false, streaming: "none", actions: false, audio: false, approvals: true },
 }
 
 /** a client's hello: its surface, and which session to follow (see the schema's client_hello) */
@@ -46,7 +50,7 @@ export interface ClientHello {
   session?: string
   root?: string
   since?: number
-  agent?: { endpoint?: string; budget?: number; max_turns?: number }
+  agent?: { endpoint?: string; budget?: number; max_turns?: number; hands?: string[] }
 }
 
 export type ClientEvent =
@@ -54,6 +58,7 @@ export type ClientEvent =
   | { type: "message.user"; data: { text: string; ref?: number | string } }
   | { type: "turn.control"; data: { action: "stop" | "pause" | "resume"; turn?: number } }
   | { type: "session.new"; data: Record<string, never> }
+  | { type: "approval.decision"; data: { id: string; decision: "approve" | "deny"; always?: boolean; reason?: string } }
 
 /** one line to send: the client's events carry no id, the core numbers only its own */
 export function encode(e: ClientEvent): string {
@@ -91,7 +96,7 @@ export function toAgentEvent(e: Envelope): Translated {
         return { event: { type: "step", name: s.tool.name, args: s.tool.args, phrase: s.text, output: s.tool.output, chars: s.tool.chars } }
       if (s.kind === "context" && s.context) return { event: { type: "context", ...s.context } }
       // memory at work (summarising, recalling) shows as a step of the turn
-      if (s.kind === "memory") return { event: { type: "step", name: "memory", args: "", phrase: s.text, output: "", chars: 0 } }
+      if (s.kind === "memory" || s.kind === "approval") return { event: { type: "step", name: s.kind, args: "", phrase: s.text, output: "", chars: 0 } }
       return { ignored: `status ${s.kind}` }
     }
     case "message.final": {
@@ -107,6 +112,14 @@ export function toAgentEvent(e: Envelope): Translated {
     }
     case "session.reset":
       return { event: { type: "reset" } }
+    case "approval.request": {
+      const r = d as ApprovalRequest
+      return { event: { type: "approval", id: r.id, tool: r.tool, summary: r.summary, detail: r.detail, risk: r.risk, expires: r.expires } }
+    }
+    case "approval.decision": {
+      const x = d as ApprovalDecided
+      return { event: { type: "decided", id: x.id, decision: x.decision, by: x.by, always: !!x.always } }
+    }
     default:
       return { ignored: e.type }
   }

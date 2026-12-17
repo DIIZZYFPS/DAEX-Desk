@@ -133,7 +133,7 @@ export class AgentConnector {
       const c = this.cfg
       this.since = "since" in resume ? resume.since : undefined
       ws.send(encode({ type: "hello", data: { ...TUI_HELLO, root: c.root, ...resume,
-        agent: { endpoint: c.endpoint, budget: c.budget, max_turns: c.maxTurns } } }))
+        agent: { endpoint: c.endpoint, budget: c.budget, max_turns: c.maxTurns, hands: c.hands } } }))
     }
     ws.onmessage = (m) => this.line(String(m.data))
     ws.onclose = (ev) => {
@@ -222,6 +222,11 @@ export class AgentConnector {
   stop() {
     if (this.busy && this.ready && this.current !== null)
       this.ws?.send(encode({ type: "turn.control", data: { action: "stop", turn: this.current } }))
+  }
+  /** answer an approval request. A control event: it reaches the waiting turn at once */
+  decide(id: string, approve: boolean, always = false) {
+    if (this.ready && this.ws?.readyState === WebSocket.OPEN)
+      this.ws.send(encode({ type: "approval.decision", data: { id, decision: approve ? "approve" : "deny", ...(always && { always }) } }))
   }
   forget() {
     if (this.alive) this.send({ type: "session.new", data: {} })

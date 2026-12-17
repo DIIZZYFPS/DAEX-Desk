@@ -82,6 +82,7 @@ export interface ChatFrame {
   model?: string
   side?: boolean // the side panel is there, and says what the status line would
   lead?: { n: number; col: number } // a command at the start of the prompt
+  hands?: string // what it may do, in a word or two ("reads only", "asks first")
 }
 
 const ICON: [RegExp, string][] = [[/^(read|open)/, "→"], [/^(list|find|glob|search|grep)/, "✱"], [/note/, "◆"]]
@@ -329,7 +330,8 @@ export class Chat {
     G.fill(X, X + CW, h - 6, FIELD)
     G.str(X + 4, h - 4, "Icarus", accent, FIELD)
     if (o.model) G.str(X + 12, h - 4, o.model.slice(0, CW - 30), DIM, FIELD)
-    G.str(X + CW - 12, h - 4, "reads only", FAINT, FIELD)
+    const hands = o.hands ?? "reads only"
+    G.str(X + CW - 2 - hands.length, h - 4, hands, FAINT, FIELD)
     G.chr(X, h - 3, "╹", accent)
     G.str(X + 1, h - 3, "▀".repeat(Math.max(0, CW - 1)), FIELD)
     // under the box: the status where there is no panel to say it, and the keys

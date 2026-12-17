@@ -78,9 +78,11 @@ Every message is one JSON object per WebSocket text frame.
 | Event | Data | Meaning |
 |---|---|---|
 | `message.user` | `turn, text, ref, connection` | A question was taken. If `connection` is yours and `ref` matches, `turn` is your question's number. Otherwise someone else (the TUI) asked it: show it too. |
-| `status` | `turn, kind, text`, and `tool` or `context` | Progress. `kind` `thinking`; `tool` with a readable `text` such as "reading harness.py" and `tool.name/args/output`; `context` with token use; `memory` with a `text` such as "summarising earlier turns" or "recalled 2 earlier findings" (show it like a tool line). Never final. |
+| `status` | `turn, kind, text`, and `tool` or `context` | Progress. `kind` `thinking`; `tool` with a readable `text` such as "reading harness.py" and `tool.name/args/output`; `context` with token use; `memory` with a `text` such as "summarising earlier turns" or "recalled 2 earlier findings", and `approval` with a `text` such as "allowed by your rule: run `git status`" (show both like a tool line). Never final. |
 | `message.final` | `turn, text, done, reason, turns` | The answer; ends the turn. `done` false: it ran out of turns or budget. |
-| `error` | `turn, code, message` | With a `turn`, ends that turn: `stopped`, `model` (the model is unreachable), `internal`. Without one, a line you sent was refused (`protocol`, `unsupported`). |
+| `error` | `turn, code, message` | With a `turn`, ends that turn: `stopped`, `model` (the model is unreachable), `internal`. Without one, a line you sent was refused (`protocol`, `unsupported`, or `conflict`: an approval already answered or no longer waiting). |
+| `approval.request` | `id, turn, tool, summary, detail, risk, project, expires` | The agent waits for a person. See below. |
+| `approval.decision` | `id, turn, decision, by, connection, always, reason?` | How a request ended: `approved`, `denied`, `expired`, `cancelled`. Close the prompt, whoever answered. |
 | `session.reset` | `conversation` | Someone started a new conversation. Clear the chat. |
 
 Questions queue: a second question waits for the turn before it. To stop a turn (it is
@@ -93,6 +95,44 @@ forgotten, as if never asked):
 `{"v": 1, "type": "session.new", "data": {}}` forgets the conversation for everyone following.
 Unknown event types and fields must be ignored: the schema grows within v1.
 
+## Approvals
+
+When the desktop's setup gives the agent more than reading (the core `hello` lists them in
+`hands`: `write` for `write_file` and `edit_file`, `run` for `run_command`), each such call
+waits for a person, unless the user's policy (`~/.config/daex/approvals.json`) already allows or
+forbids it.
+
+```json
+{"v": 1, "id": 41, "type": "approval.request", "data": {
+  "id": "a_3f9c", "turn": 7, "tool": "edit_file", "summary": "edit portal/config.py",
+  "detail": "--- a/portal/config.py\n+++ b/portal/config.py\n@@ ...", "risk": "write",
+  "project": "/home/me/proj", "expires": "2026-12-17T10:30:00Z"}}
+```
+
+- Show `summary` as the question and `detail` (a unified diff, the new file, or `$ command`;
+  at most about 4,000 characters) behind it. `risk` is `write`, `execute` or `sensitive`
+  (secret-looking paths, `.git`, deleting, `sudo`, `git push`, piping a download into a shell):
+  mark sensitive ones, and do not offer "always" for them.
+- Answer with a control event; it reaches the waiting turn at once, even mid-turn:
+
+```json
+{"v": 1, "type": "approval.decision", "data": {"id": "a_3f9c", "decision": "approve"}}
+{"v": 1, "type": "approval.decision", "data": {"id": "a_3f9c", "decision": "deny", "reason": "not that file"}}
+{"v": 1, "type": "approval.decision", "data": {"id": "a_3f9c", "decision": "approve", "always": true}}
+```
+
+  `always` allows exactly this command or this file in this folder from now on. `reason` is
+  told to the agent. The device needs the `approve` permission (`--may chat,read,approve`).
+- The first answer from any client wins. Every follower then gets `approval.decision` with `by`
+  (the device's name, `local` for this machine, `core` for an expiry or a stop): close the
+  prompt on that, not on your own send. A late answer gets an `error` with code `conflict`.
+- A request is stored. A client that connects while it waits gets it right after the `hello`,
+  whatever its `since`, so a phone that was asleep finds it waiting. At `expires` (30 minutes by
+  default) it ends as `expired`, which counts as no; stopping the turn ends it as `cancelled`.
+- Every request and answer is kept on the desktop: `python -m portal approvals` lists them.
+
+Declare `"approvals": true` in your `hello` caps when the app can answer them.
+
 ## Dropped connections
 
 The agent keeps working while the phone is away, and every event is logged on the desktop.
@@ -104,5 +144,5 @@ events per session.
 
 - Notifications while the app is closed (ADR-0003, section 12): the phone has to stay connected.
 - `message.delta` (streamed text): answers arrive whole.
-- Approvals (`approval.request`, `approval.decision`): the agent is read-only until gating lands.
+- Notifications for approval requests while the app is closed: the same as above.
 - The Portal reads its Tailscale addresses at start; if Tailscale comes up later, restart it.

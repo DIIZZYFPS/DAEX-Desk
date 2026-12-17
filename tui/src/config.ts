@@ -40,6 +40,7 @@ export function loadConfig(): Config | null {
     root: c.root,
     budget: c.budget ?? 0, // 0: sized from the model
     maxTurns: c.maxTurns || 15,
+    hands: Array.isArray(c.hands) ? c.hands.filter((h) => ["read", "write", "run"].includes(h)) : ["read"],
     look: { scheme: "ash", space: "share", fall: 2, boxes: "focus", ...c.look },
   }
 }

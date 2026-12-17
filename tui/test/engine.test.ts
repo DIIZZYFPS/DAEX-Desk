@@ -8,7 +8,7 @@ import { readPng } from "../src/png"
 const map = readPng(readFileSync(join(import.meta.dir, "../assets/maps.png")))
 const CFG: Config = {
   you: "tester", endpoint: "http://127.0.0.1:9/v1", model: "test-model", root: "/tmp/project",
-  budget: 16_000, maxTurns: 15, look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
+  budget: 16_000, maxTurns: 15, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
 }
 
 function harness(cfg: Config | null, size: [number, number] = [160, 48], link = "") {
@@ -17,6 +17,7 @@ function harness(cfg: Config | null, size: [number, number] = [160, 48], link = 
   const env: Env = {
     map, size: () => size, aspect: () => 2, now: () => clock, reduced: false, user: "someone", quant: 0xfc, link,
     ask: (t) => asked.push(t), stop: () => calls.push("stop"), forget: () => calls.push("forget"), quit: () => calls.push("quit"),
+    decide: (id, approve, always) => calls.push(`decide ${id} ${approve ? "yes" : "no"}${always ? " always" : ""}`),
     save: () => calls.push("save"),
     setup: {
       machine: () => ({ minds: [{ name: "m1", where: "llama.cpp on :8080", endpoint: "http://127.0.0.1:8080/v1" }], dirs: [{ path: "/tmp/project", shown: "/tmp/project", kind: "git" }], found: [["model", "m1", 1], ["agent", "ok", 1], ["terminal", "kitty", 1], ["link", "local", 1]], configPath: "~/.config/daex/config.json" }),
@@ -57,6 +58,44 @@ describe("arrival", () => {
     const h = harness(CFG)
     h.app.recall({ at: Date.now() - 60_000, draft: "half a question", history: [], scroll: 0, started: false, raw: false, mono: false })
     expect(h.text(h.step(0.3))).toContain("half a question")
+  })
+})
+
+describe("approvals", () => {
+  test("a request waits in the chat, Alt keys answer it, and the outcome is said", () => {
+    const h = harness({ ...CFG, hands: ["read", "write"] })
+    h.app.recall(null)
+    h.step(5)
+    h.type("make out.txt")
+    h.key("Enter")
+    h.app.onAgent({ type: "ready", restored: 0 })
+    h.app.onAgent({ type: "approval", id: "a_1", tool: "write_file", summary: "create out.txt (2 chars)", detail: "hi", risk: "write", expires: "2026-12-17T00:00:00Z" })
+    let s = h.text(h.step(0.5))
+    expect(s).toContain("ICARUS ASKS")
+    expect(s).toContain("Write: create out.txt (2 chars)")
+    expect(s).toContain("Alt+A  always allow this")
+    h.type("y") // typing is typing, not an answer
+    expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual([])
+    h.key("y", { altKey: true })
+    expect(h.calls).toContain("decide a_1 yes")
+    h.app.onAgent({ type: "decided", id: "a_1", decision: "approved", by: "pixel-8", always: false })
+    s = h.text(h.step(0.5))
+    expect(s).toContain("Approved on pixel-8: create out.txt (2 chars)")
+    expect(s).not.toContain("ICARUS ASKS") // settled: the card is gone
+    h.key("n", { altKey: true }) // nothing waits now
+    expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual(["decide a_1 yes"])
+  })
+
+  test("a sensitive request cannot be allowed for always", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "approval", id: "a_2", tool: "run_command", summary: "run `git push`", detail: "$ git push", risk: "sensitive", expires: "" })
+    const s = h.text(h.step(0.5))
+    expect(s).toContain("ICARUS ASKS · SENSITIVE")
+    expect(s).not.toContain("always allow")
+    h.key("a", { altKey: true })
+    expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual([])
   })
 })
 

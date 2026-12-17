@@ -109,6 +109,13 @@ const app = createApp(
     ask: (text) => agent?.ask(text),
     stop: () => agent?.stop(),
     forget: () => agent?.forget(),
+    decide: (id, approve, always) => agent?.decide(id, approve, always),
+    // a request waits for you: the bell marks the tab or window in most terminals, even when another one is in front
+    bell: () => {
+      try {
+        ;(r as any).nativeSession?.write(new TextEncoder().encode("\x07")) ?? process.stdout.write("\x07")
+      } catch {}
+    },
     quit: () => quit(),
     save: (c) => {
       // the folder given on the command line is for this time only
@@ -118,7 +125,7 @@ const app = createApp(
       } catch {}
       const before = cfg
       cfg = c
-      if (!before || before.endpoint !== c.endpoint || before.root !== c.root || before.budget !== c.budget || before.maxTurns !== c.maxTurns) startAgent(c)
+      if (!before || before.endpoint !== c.endpoint || before.root !== c.root || before.budget !== c.budget || before.maxTurns !== c.maxTurns || before.hands.join() !== c.hands.join()) startAgent(c)
     },
     setup: {
       machine: () => machine,

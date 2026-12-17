@@ -37,7 +37,13 @@ class Log:
             CREATE TABLE IF NOT EXISTS events (
                 stream TEXT NOT NULL, id INTEGER NOT NULL, type TEXT NOT NULL, body TEXT NOT NULL,
                 PRIMARY KEY (stream, id));
+            CREATE TABLE IF NOT EXISTS approvals (
+                id TEXT PRIMARY KEY, session TEXT NOT NULL, event_id INTEGER NOT NULL,
+                body TEXT NOT NULL, tool TEXT NOT NULL, summary TEXT NOT NULL, risk TEXT NOT NULL,
+                requested TEXT NOT NULL, expires TEXT NOT NULL,
+                decision TEXT, by TEXT, connection TEXT, decided TEXT, always INTEGER);
         """)
+
         path.chmod(0o600)
 
     def close(self) -> None:
@@ -71,6 +77,38 @@ class Log:
         else:
             self.db.execute("UPDATE sessions SET active = ? WHERE id = ?", (time.time(), session_id))
 
+    # ---- approvals: kept apart from the event log, which is trimmed; this is the audit trail ----
+    def add_approval(self, session_id: str, event: dict) -> None:
+        d = event["data"]
+        self.db.execute(
+            "INSERT OR IGNORE INTO approvals (id, session, event_id, body, tool, summary, risk, "
+            "requested, expires) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (d["id"], session_id, event["id"], json.dumps(event), d["tool"], d["summary"],
+             d["risk"], event["ts"], d["expires"]))
+
+    def close_open_approvals(self) -> None:
+        """At the Portal's start: requests open when it last stopped died with their workers."""
+        self.db.execute("UPDATE approvals SET decision = 'cancelled', by = 'core', decided = ? "
+                        "WHERE decision IS NULL", (_now(),))
+
+    def decide_approval(self, data: dict) -> None:
+        self.db.execute(
+            "UPDATE approvals SET decision = ?, by = ?, connection = ?, decided = ?, always = ? "
+            "WHERE id = ? AND decision IS NULL",
+            (data.get("decision"), data.get("by"), data.get("connection"), _now(),
+             int(bool(data.get("always"))), data.get("id")))
+
+    def pending_approvals(self, session_id: str) -> list[dict]:
+        rows = self.db.execute("SELECT body FROM approvals WHERE session = ? AND decision IS NULL "
+                               "ORDER BY event_id", (session_id,))
+        return [json.loads(body) for (body,) in rows]
+
+    def approvals(self, limit: int = 50) -> list[dict]:
+        cols = ("id", "session", "tool", "summary", "risk", "requested", "decision", "by", "decided", "always")
+        rows = self.db.execute(f"SELECT {', '.join(cols)} FROM approvals ORDER BY requested DESC LIMIT ?",
+                               (limit,))
+        return [dict(zip(cols, r)) for r in rows]
+
     # ---- events ----
     def last(self, stream: str) -> int:
         return self.db.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE stream = ?",
@@ -90,3 +128,7 @@ class Log:
         rows = self.db.execute("SELECT body FROM events WHERE stream = ? AND id > ? ORDER BY id",
                                (stream, after))
         return [json.loads(body) for (body,) in rows]
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

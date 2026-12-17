@@ -147,6 +147,7 @@ class Tool:
     parameters: dict  # JSON Schema of the arguments
     run: Callable[..., str]
     paged: bool = False  # returns bounded pages marked with PAGE_MARK: not truncated
+    risk: str = "read"  # "write" or "execute": the call waits for Agent.approve (gate.py)
 
     def schema(self) -> dict:
         return {
@@ -181,6 +182,9 @@ class Archive(Protocol):
 
 
 SendFn = Callable[[list[Message], list[dict]], Reply]  # messages, tool schemas in
+# Asked before a tool that is not "read" runs: None lets it run; otherwise the text the model
+# gets instead of a result (denied, expired, forbidden by policy).
+ApproveFn = Callable[[ToolCall, "Tool", dict], str | None]
 
 
 class Memory:
@@ -542,9 +546,12 @@ class Agent:
         memory: Memory | None = None,
         on_tool: Callable[[ToolCall, str], None] | None = None,
         on_memory: Callable[[str], None] | None = None,
+        approve: ApproveFn | None = None,
     ):
         """`on_tool` sees each tool call and the result the model gets, e.g. to show progress;
-        `on_memory` a line saying what memory is doing (compacting, recalling)."""
+        `on_memory` a line saying what memory is doing (compacting, recalling).
+        `approve` gates every tool whose risk is not "read". Without it they run as they are:
+        the experiments' run_command asks on its own."""
         if max_turns < 1:
             raise ValueError("max_turns must be at least 1")
         self.send = send
@@ -554,6 +561,7 @@ class Agent:
         self.system = system + (MEMORY_PROMPT if self.memory.archive else "")
         self.on_tool = on_tool
         self.on_memory = on_memory
+        self.approve = approve
         self._work: list[tuple[str, str, str]] = []  # this question's tool calls, for the archive
         note = {"note": {"type": "string"}}
         if self.memory.archive:
@@ -736,6 +744,15 @@ class Agent:
             return f"Error: unknown tool {call.name!r}"
         try:
             args = json.loads(call.arguments or "{}")
+            if not isinstance(args, dict):
+                raise TypeError("the arguments must be a JSON object")
+        except (json.JSONDecodeError, TypeError) as exc:
+            return f"Error: {type(exc).__name__}: {exc}"
+        if tool.risk != "read" and self.approve is not None:
+            refused = self.approve(call, tool, args)  # may wait for a person
+            if refused is not None:
+                return refused
+        try:
             output = tool.run(**args)
         except Exception as exc:
             return f"Error: {type(exc).__name__}: {exc}"

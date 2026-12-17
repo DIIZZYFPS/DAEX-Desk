@@ -190,6 +190,38 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "approval.request"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/approval_request"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "approval.decision"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/approval_decided"
+              }
+            }
+          }
         }
       ]
     },
@@ -237,6 +269,17 @@
         "last": {
           "type": "integer",
           "description": "the latest event id on the stream"
+        },
+        "hands": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "read",
+              "write",
+              "run"
+            ]
+          },
+          "description": "what the agent may do; write and run are gated by approvals"
         }
       }
     },
@@ -257,9 +300,10 @@
             "thinking",
             "tool",
             "context",
-            "memory"
+            "memory",
+            "approval"
           ],
-          "description": "memory: what the conversation's memory is doing (summarising earlier turns, recalling)"
+          "description": "memory: what the conversation's memory is doing; approval: a gated call the policy allowed or refused without asking"
         },
         "text": {
           "type": "string",
@@ -365,7 +409,8 @@
             "internal",
             "protocol",
             "unsupported",
-            "fatal"
+            "fatal",
+            "conflict"
           ]
         },
         "message": {
@@ -464,6 +509,22 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "approval.decision"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/approval_decision"
+              }
+            }
+          }
         }
       ]
     },
@@ -531,6 +592,16 @@
             },
             "max_turns": {
               "type": "integer"
+            },
+            "hands": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "read",
+                  "write",
+                  "run"
+                ]
+              }
             }
           }
         }
@@ -601,6 +672,126 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "approval_request": {
+      "description": "An action waiting for a person (ADR-0003 section 6). Stored by the Portal and sent again to every client that connects while it waits. The first approval.decision wins; at `expires` it counts as denied.",
+      "type": "object",
+      "required": [
+        "id",
+        "turn",
+        "tool",
+        "summary",
+        "detail",
+        "risk",
+        "project",
+        "expires"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "the request's id, which a decision names"
+        },
+        "turn": {
+          "$ref": "#/$defs/turn"
+        },
+        "tool": {
+          "type": "string",
+          "description": "write_file, edit_file or run_command"
+        },
+        "summary": {
+          "type": "string",
+          "description": "one line to approve from"
+        },
+        "detail": {
+          "type": "string",
+          "description": "the diff, the new file or the command, at most about 4,000 chars"
+        },
+        "risk": {
+          "enum": [
+            "write",
+            "execute",
+            "sensitive"
+          ],
+          "description": "sensitive: never remembered by 'always'"
+        },
+        "project": {
+          "type": "string",
+          "description": "the folder it acts in"
+        },
+        "expires": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "approval_decision": {
+      "description": "A client's answer to an approval.request. Needs the approve permission.",
+      "type": "object",
+      "required": [
+        "id",
+        "decision"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "approve",
+            "deny"
+          ]
+        },
+        "always": {
+          "type": "boolean",
+          "description": "with approve: allow exactly this from now on (not for sensitive requests)"
+        },
+        "reason": {
+          "type": "string",
+          "description": "with deny: told to the agent"
+        }
+      }
+    },
+    "approval_decided": {
+      "description": "How an approval.request ended, sent to every follower: the first answer, an expiry, or a stop.",
+      "type": "object",
+      "required": [
+        "id",
+        "turn",
+        "decision",
+        "by"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "turn": {
+          "$ref": "#/$defs/turn"
+        },
+        "decision": {
+          "enum": [
+            "approved",
+            "denied",
+            "expired",
+            "cancelled"
+          ]
+        },
+        "by": {
+          "type": "string",
+          "description": "who answered: 'local', a device name, or 'core' for an expiry or a stop"
+        },
+        "connection": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "always": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
         }
       }
     }

@@ -1,0 +1,188 @@
+"""Execution gating: what the agent may change or run, and who said it could.
+
+ADR-0001 section 4: every execution passes an approval gate; the default policy is strict, and
+auto-approval allowlists grow deliberately and stay auditable. ADR-0003 section 6: a request is
+stored and replayed, any authorised client may answer it, the first answer wins, and an expired
+request counts as a denial. This module is the policy and the wording; agent_stdio.py asks and
+waits, the Portal stores, replays and records who answered.
+
+Risk tiers
+    read       never gated (the read-only tools)
+    write      changes a file inside the project folder
+    execute    runs a command (which can reach outside the folder)
+    sensitive  a write to a secret-looking or repository-internal path, or a command that deletes,
+               escalates, publishes or pipes the network into a shell: always asked, whatever
+               the allowlist says (the idea of Icarus's capability_registry)
+
+The policy file (approvals.json, beside the Portal's config) is plain JSON, so it can be read
+and edited by hand:
+
+    {"default": "ask", "expire_after": 1800,
+     "allow": [{"tool": "run_command", "match": "git status", "root": "/home/me/proj",
+                "added_by": "local", "added": "2026-12-17T10:00:00Z"}],
+     "deny":  [{"tool": "run_command", "match": "rm -rf *"}]}
+
+`match` is a shell-style pattern (fnmatch) against the command, or the path relative to the
+project folder. Rules added by "always" from a client match exactly what was approved.
+"""
+
+import difflib
+import fnmatch
+import json
+import re
+import shlex
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+EXPIRE_AFTER = 30 * 60  # seconds; ADR-0004's example policy
+DETAIL_CHARS = 4_000  # of a diff or a file shown in a request
+
+# Paths a write never gets through without asking (patterns against the relative path).
+SENSITIVE_PATHS = [
+    ".env", ".env.*", "*/.env", "*/.env.*", "*.pem", "*.key", "*id_rsa*", "*id_ed25519*",
+    ".git/*", "*/.git/*", ".ssh/*", "*/.ssh/*", "*secret*", "*credential*", "*token*",
+    ".claude/*", "*.service",
+]
+# Commands a rule never approves without asking.
+DANGEROUS = re.compile(
+    r"(\brm\s+-[a-z]*[rf]|\bsudo\b|\bsu\b|\bdd\b|\bmkfs|\bchmod\s+-R|\bchown\b|"
+    r"\bgit\s+(push|reset\s+--hard|clean|filter-branch)|\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh|"
+    r">\s*/dev/|\bshutdown\b|\breboot\b|\bsystemctl\b|\bkill(all)?\b|:\(\)\s*\{)"
+)
+
+
+@dataclass
+class Request:
+    tool: str
+    subject: str  # what a rule matches: the command, or the relative path
+    summary: str  # one line a person can approve from
+    detail: str  # the diff, the new file, or the command in full
+    risk: str  # write, execute or sensitive
+
+
+def _diff(path: str, old: str, new: str) -> str:
+    lines = difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                 f"a/{path}", f"b/{path}", n=2)
+    text = "".join(lines)
+    return text if len(text) <= DETAIL_CHARS else text[:DETAIL_CHARS] + "\n… (diff cut here)"
+
+
+def _sensitive_path(path: str) -> bool:
+    return any(fnmatch.fnmatch(path.lower(), p) for p in SENSITIVE_PATHS)
+
+
+def describe(tool: str, args: dict, root: Path) -> Request:
+    """What a gated call would do, in words a person can approve from."""
+    if tool == "run_command":
+        command = str(args.get("command", "")).strip()
+        risk = "sensitive" if DANGEROUS.search(command) else "execute"
+        return Request(tool, command, f"run `{_one_line(command, 120)}` in {root.name}",
+                       f"$ {command}\n(in {root})", risk)
+
+    path = str(args.get("path", "")).strip()
+    target = (root / path).resolve()
+    try:
+        rel = str(target.relative_to(root.resolve()))
+    except ValueError:
+        rel = path  # the tool refuses it anyway; the request still says what was asked
+    old = target.read_text(errors="replace") if target.is_file() else None
+    if tool == "write_file":
+        new = str(args.get("content", ""))
+        if old is None:
+            summary = f"create {rel} ({len(new):,} chars)"
+            detail = new if len(new) <= DETAIL_CHARS else new[:DETAIL_CHARS] + "\n… (cut here)"
+        else:
+            summary = f"overwrite {rel} ({len(old):,} → {len(new):,} chars)"
+            detail = _diff(rel, old, new)
+    else:  # edit_file
+        before, after = str(args.get("old", "")), str(args.get("new", ""))
+        summary = f"edit {rel}"
+        detail = (_diff(rel, old, old.replace(before, after, 1))
+                  if old is not None and before and old.count(before) == 1
+                  else f"replace\n{before}\nwith\n{after}")
+    return Request(tool, rel, summary, detail, "sensitive" if _sensitive_path(rel) else "write")
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _matches(rule: dict, request: Request, root: str) -> bool:
+    if rule.get("tool") not in (request.tool, "*"):
+        return False
+    if rule.get("root") not in (None, "*", root):
+        return False
+    pattern = str(rule.get("match", "*"))
+    subject = request.subject
+    if request.tool == "run_command":
+        try:  # "git  status" and "git status" are the same command
+            subject = " ".join(shlex.split(subject))
+        except ValueError:
+            pass
+    return fnmatch.fnmatchcase(subject, pattern)
+
+
+class Policy:
+    """The user's approvals policy: strict unless they said otherwise."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path
+        self.default = "ask"
+        self.expire_after = EXPIRE_AFTER
+        self.allow: list[dict] = []
+        self.deny: list[dict] = []
+        self.load()
+
+    def load(self) -> None:
+        if not self.path or not self.path.exists():
+            return
+        try:
+            saved = json.loads(self.path.read_text())
+        except (OSError, ValueError):
+            return  # a broken file leaves the strict default
+        self.default = "deny" if saved.get("default") == "deny" else "ask"
+        self.expire_after = max(1, int(saved.get("expire_after") or EXPIRE_AFTER))
+        self.allow = [r for r in saved.get("allow", []) if isinstance(r, dict)]
+        self.deny = [r for r in saved.get("deny", []) if isinstance(r, dict)]
+
+    def decide(self, request: Request, root: str) -> tuple[str, dict | None]:
+        """("deny" | "allow" | "ask", the rule that decided, if one did)."""
+        self.load()  # edited by hand, or by another session's "always"
+        for rule in self.deny:
+            if _matches(rule, request, root):
+                return "deny", rule
+        if request.risk != "sensitive":
+            for rule in self.allow:
+                if _matches(rule, request, root):
+                    return "allow", rule
+        return ("deny" if self.default == "deny" else "ask"), None
+
+    def remember(self, request: Request, root: str, by: str) -> dict | None:
+        """Allow exactly this from now on ("always"). Sensitive requests are never remembered."""
+        if request.risk == "sensitive" or not self.path:
+            return None
+        subject = request.subject
+        if request.tool == "run_command":
+            try:
+                subject = " ".join(shlex.split(subject))
+            except ValueError:
+                pass
+        rule = {"tool": request.tool, "match": _escape(subject), "root": root, "added_by": by,
+                "added": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        self.load()
+        self.allow.append(rule)
+        data = {"default": self.default, "expire_after": self.expire_after,
+                "allow": self.allow, "deny": self.deny}
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.chmod(0o600)
+        tmp.replace(self.path)
+        return rule
+
+
+def _escape(text: str) -> str:
+    """A pattern that matches only `text` (fnmatch's special characters bracketed)."""
+    return re.sub(r"([*?\[])", r"[\1]", text)

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 import events
 
-from .config import REPO, Settings, state_dir
+from .config import REPO, Settings, approvals_file, state_dir
 from .log import Log, SessionRow
 
 log = logging.getLogger("portal")
@@ -66,6 +66,7 @@ class Session:
                 "--max-turns", str(s.max_turns), "--memory", self.row.memory,
                 "--session", self.row.id, "--conversation", self.row.conversation,
                 "--store", str(state_dir() / "memory.db"), "--embedder", s.embedder,
+                "--hands", ",".join(s.hands), "--approvals", str(approvals_file()),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
             )
@@ -125,6 +126,12 @@ class Session:
             self._ready.set_exception(RuntimeError(f"the agent exited with {code}"))
         for turn in sorted(self.pending):
             self.publish(_error(self, turn, "internal", "the agent stopped while answering"))
+        for request in self.log.pending_approvals(self.row.id):  # nobody can act on them now
+            self.publish({"v": events.V, "id": 0, "ts": events.now(), "stream": self.stream,
+                          "actor": events.SYSTEM, "type": events.APPROVAL_DECISION,
+                          "data": {"id": request["data"]["id"], "turn": request["data"]["turn"],
+                                   "decision": "cancelled", "by": "core", "connection": None,
+                                   "always": False}})
 
     # ---- events out ----
     def publish(self, event: dict) -> None:
@@ -141,7 +148,12 @@ class Session:
         if kind == events.SESSION_RESET:
             self.row.conversation = data.get("conversation", self.row.conversation)
         self.log.touch(self.row.id, self.row.conversation)
-        self.broadcast(self.log.append(self._envelope(event)))
+        logged = self.log.append(self._envelope(event))
+        if kind == events.APPROVAL_REQUEST:
+            self.log.add_approval(self.row.id, logged)
+        elif kind == events.APPROVAL_DECISION:
+            self.log.decide_approval(data)
+        self.broadcast(logged)
 
     def _envelope(self, event: dict) -> dict:
         return {**event, "stream": self.stream,
@@ -158,6 +170,12 @@ class Session:
         Nothing awaits between reading the log and joining, so no event falls in between.
         """
         last = self.log.last(self.stream)
+        # Requests still waiting reach every client that joins (ADR-0003 section 6): those
+        # the replay below would not bring, because they are older than `since` or the client
+        # starts from now.
+        for event in self.log.pending_approvals(self.row.id):
+            if since is None or event["id"] <= since:
+                connection.put(event)
         if since is not None:
             for event in self.log.since(self.stream, since):
                 connection.put(event)
@@ -173,6 +191,8 @@ class Session:
         data.pop("_turn", None)
         if event["type"] == events.MESSAGE_USER:
             data["connection"] = connection.id
+        if event["type"] == events.APPROVAL_DECISION:  # the audit trail: who answered, from where
+            data["by"], data["connection"] = connection.who, connection.id
         if not self.running:
             await self.start()
         self._write({"type": event["type"], "data": data})

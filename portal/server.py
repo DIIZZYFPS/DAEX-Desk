@@ -109,6 +109,7 @@ class Portal:
             "restored": int(info.get("restored", 0)), "endpoint": session.settings.endpoint,
             "budget": int(info.get("budget") or session.settings.budget),
             "max_turns": session.settings.max_turns,
+            "hands": list(info.get("hands") or session.settings.hands),
             "connection": connection.id, "last": last}, session.stream))
         session.attach(connection, since if isinstance(since, int) else None)
         log.info("%s follows %s (%s)", caller.who, session.row.id, connection.id)
@@ -161,6 +162,8 @@ class Portal:
             settings.endpoint = str(wanted.get("endpoint") or settings.endpoint)
             settings.budget = int(wanted.get("budget") or settings.budget)
             settings.max_turns = int(wanted.get("max_turns") or settings.max_turns)
+            if isinstance(wanted.get("hands"), list):
+                settings.hands = tuple(h for h in wanted["hands"] if h in ("read", "write", "run"))
 
         row = None
         if hello.get("session"):
@@ -197,7 +200,7 @@ class Portal:
 
 
 def _differs(a: Settings, b: Settings) -> bool:
-    return (a.endpoint, a.budget, a.max_turns) != (b.endpoint, b.budget, b.max_turns)
+    return ((a.endpoint, a.budget, a.max_turns, a.hands) != (b.endpoint, b.budget, b.max_turns, b.hands))
 
 
 def _json(connection: ServerConnection, status: HTTPStatus, body: dict):
@@ -214,7 +217,9 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
     """
     loop = asyncio.get_running_loop()
     hosts = ["127.0.0.1"] + ([] if local_only else await tailnet_addresses())
-    portal = Portal(Log(db or state_dir() / "portal.db"), Gate(local_token()))
+    log_ = Log(db or state_dir() / "portal.db")
+    log_.close_open_approvals()
+    portal = Portal(log_, Gate(local_token()))
     done = loop.create_future()
 
     def stop() -> None:

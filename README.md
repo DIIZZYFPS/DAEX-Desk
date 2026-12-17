@@ -8,9 +8,12 @@ A small, provider-agnostic agent harness for a local OpenAI-compatible model.
   summaries, kept per conversation and shared by its sessions; recalled into each turn by
   keyword and, with the embedding server on `:8090`, vector search
 - `daex.py`: chat with the agent from the terminal: `python daex.py --root <folder>`
-- `tools.py`: the read-only tools (`list_dir`, `find_files`, `search`, `read_file`), all confined
-  to the project folder; and `run_command` (after approval), used only by the experiments until
-  execution gating replaces it
+- `tools.py`: the agent's tools, all confined to the project folder: reading (`list_dir`,
+  `find_files`, `search`, `read_file`), and if setup gives them, changing files (`write_file`,
+  `edit_file`) and running commands (`run_command`)
+- `gate.py`: execution gating: every change or command is shown as a diff or command and waits
+  for an approval from the TUI or the phone, unless the policy in `~/.config/daex/approvals.json`
+  allows or forbids it; `python -m portal approvals` lists who approved what
 - `client.py`: client for the local server at `127.0.0.1:8080`
 - `tui/`: the terminal interface (Bun and OpenTUI); see `tui/README.md`
 - `portal/`: the agent as a service (ADR-0003) that the TUI and the phone connect to:

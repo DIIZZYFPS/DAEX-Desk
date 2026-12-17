@@ -33,6 +33,7 @@ STATUS = "status"
 MESSAGE_FINAL = "message.final"
 ERROR = "error"
 SESSION_RESET = "session.reset"  # DAEX addition: the conversation was forgotten
+APPROVAL_REQUEST = "approval.request"  # and approval.decision, echoed with who answered
 
 ICARUS = {"kind": "icarus", "name": "Icarus"}
 SYSTEM = {"kind": "system", "name": "core"}

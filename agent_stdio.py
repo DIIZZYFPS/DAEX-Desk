@@ -3,6 +3,7 @@
     python agent_stdio.py --root <folder> [--endpoint URL] [--budget N] [--max-turns N]
                           [--memory FILE] [--session ID] [--conversation ID]
                           [--store DB] [--embedder URL] [--compaction extractive|summary]
+                          [--hands read,write,run] [--approvals FILE]
 
 One JSON event per line each way; schema/v1/events.json defines them, events.py builds them.
 
@@ -11,10 +12,19 @@ In:   hello          first: the client's surface and caps (they choose the promp
                      connection} at once, answered after the turns before it (turn rules)
       turn.control   {"action": "stop", "turn"?} stops that turn, or the running one, at once,
                      and forgets it as Ctrl-C does in daex.py; a queued turn is dropped.
+      approval.decision  {"id", "decision": "approve"|"deny", "always"?, "reason"?, "by"?}
+                     answers a waiting approval.request; the first answer wins.
                      Control events skip the queue. SIGINT stops the running turn too.
       session.new    forget the conversation
-Out:  hello (the session is ready), status (thinking, tool, context, memory), message.final,
-      error, session.reset. A turn ends with message.final or an error that names it.
+Out:  hello (the session is ready), status (thinking, tool, context, memory, approval),
+      approval.request, approval.decision (how a request ended, and who said so),
+      message.final, error, session.reset. A turn ends with message.final or an error that
+      names it.
+
+--hands gives the agent more than reading: write (write_file, edit_file) and run
+(run_command). Each such call is gated (gate.py): the --approvals policy file may allow or
+deny it at once; otherwise an approval.request goes out and the turn waits for the first
+answer, a stop, or the policy's expiry, which counts as a denial.
 
 The Portal (portal/) runs one of these per session and relays its events; it can also be run
 directly, as the tests do. Event ids here count per process; the Portal renumbers them from its
@@ -31,6 +41,7 @@ can run against another checkout's agent.
 
 import argparse
 import json
+import time
 import os
 import queue
 import signal
@@ -56,10 +67,11 @@ def write(event: dict) -> None:
 try:
     import client
     import events
-    from daex import SYSTEM_PROMPT
+    from daex import system_prompt
     from harness import Agent, Memory, ToolCall, page_chars, reply_reserve, size_budget
     from memory_store import Store
-    from tools import read_only_tools
+    import gate
+    from tools import HANDS, agent_tools
 except Exception as exc:  # a missing or broken agent checkout: say so instead of a traceback
     # events.py may be what is missing, so this one envelope is written by hand.
     write({"v": 1, "id": 1, "ts": "", "stream": "session:none",
@@ -101,7 +113,102 @@ def phrase(call: ToolCall, args: dict) -> str:
         return "noting that down"
     if call.name == "recall":
         return f"recalling “{args.get('query', '')}”"
+    if call.name == "write_file":
+        return f"writing {path or 'a file'}"
+    if call.name == "edit_file":
+        return f"editing {path or 'a file'}"
+    if call.name == "run_command":
+        return f"running `{str(args.get('command', ''))[:80]}`"
     return call.name.replace("_", " ")
+
+
+class Approvals:
+    """The requests this session waits on: harness.Agent's `approve`.
+
+    The main thread (the turn) asks and waits; the stdin thread delivers answers the moment
+    they arrive, since decisions skip the turn queue. The first answer wins; a later one, or
+    one for a request no longer waiting, is refused with a conflict error.
+    """
+
+    def __init__(self, session: "Session", policy: "gate.Policy"):
+        self.session = session
+        self.policy = policy
+        self.waiting: dict[str, dict] = {}
+        self.lock = threading.Lock()
+
+    def __call__(self, call: ToolCall, tool, args: dict) -> str | None:
+        session = self.session
+        root = str(session.root)
+        request = gate.describe(tool.name, args, session.root)
+        verdict, rule = self.policy.decide(request, root)
+        if verdict == "deny":
+            why = f" (rule: {rule.get('match')})" if rule else ""
+            session.emit(events.STATUS, turn=session.turn, kind="approval",
+                         text=f"refused by your policy: {request.summary}")
+            return (f"Not run: the user's approvals policy forbids this{why}. Do not try to do "
+                    "it another way; say what you wanted to do.")
+        if verdict == "allow":
+            session.emit(events.STATUS, turn=session.turn, kind="approval",
+                         text=f"allowed by your rule: {request.summary}")
+            return None
+
+        request_id = events.new_id("a")
+        slot = {"done": threading.Event(), "answer": None}
+        with self.lock:
+            self.waiting[request_id] = slot
+        expires = time.time() + self.policy.expire_after
+        session.emit(events.APPROVAL_REQUEST, events.SYSTEM, id=request_id, turn=session.turn,
+                     tool=tool.name, summary=request.summary, detail=request.detail,
+                     risk=request.risk, project=root,
+                     expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
+        try:
+            slot["done"].wait(max(0.0, expires - time.time()))
+        except KeyboardInterrupt:  # the turn was stopped while it waited
+            self._end(request_id)
+            self._decided(request_id, "cancelled", "core")
+            raise
+        answer = self._end(request_id)
+        if answer is None:
+            self._decided(request_id, "expired", "core")
+            return ("Not run: nobody answered the approval request in time, which counts as no. "
+                    "Do not try it again unless the user asks.")
+        by = str(answer.get("by") or "local")
+        reason = str(answer.get("reason") or "")[:500]
+        if answer.get("decision") == "approve":
+            rule = self.policy.remember(request, root, by) if answer.get("always") else None
+            self._decided(request_id, "approved", by, answer.get("connection"), bool(rule))
+            return None
+        self._decided(request_id, "denied", by, answer.get("connection"), reason=reason)
+        said = f" They said: {reason}" if reason else ""
+        return ("Not run: the user denied this." + said +
+                " Do not try to do it another way unless they ask.")
+
+    def _end(self, request_id: str) -> dict | None:
+        with self.lock:
+            return self.waiting.pop(request_id, {}).get("answer")
+
+    def _decided(self, request_id: str, decision: str, by: str, connection=None,
+                 always: bool = False, reason: str = "") -> None:
+        data = {"id": request_id, "turn": self.session.turn, "decision": decision, "by": by,
+                "connection": connection, "always": always}
+        if reason:
+            data["reason"] = reason
+        actor = events.SYSTEM if by == "core" else events.USER
+        self.session.emit(events.APPROVAL_DECISION, actor, **data)
+
+    def answer(self, data: dict) -> str | None:
+        """From the stdin thread. None if taken; otherwise why it was refused."""
+        if data.get("decision") not in ("approve", "deny") or not isinstance(data.get("id"), str):
+            return "an approval.decision needs an id and a decision of approve or deny"
+        with self.lock:
+            slot = self.waiting.get(data["id"])
+            if slot is None:
+                return f"approval {data['id']} is not waiting (answered, expired or stopped)"
+            if slot["answer"] is not None:
+                return f"approval {data['id']} was already answered"
+            slot["answer"] = data
+            slot["done"].set()
+        return None
 
 
 PREFILL_SAMPLE_TOKENS = 512  # a request recomputing fewer tokens says little about speed
@@ -114,12 +221,14 @@ class Session:
         self.root = args.root.resolve()
         self.memory_file: Path | None = args.memory
         self.surface = surface
-        self.system = SYSTEM_PROMPT.format(root=self.root) + fragment(surface, caps)
         self.stream = events.Stream(args.session or events.new_id("s"),
                                     args.conversation or events.new_id("c"))
         self.store = store
         self.n_ctx = n_ctx  # the model's context, if the server says
         self.prefill_tps: float | None = None  # measured; sizes an automatic budget
+        self.hands = {h for h in (args.hands or "read").split(",") if h in HANDS} | {"read"}
+        self.system = system_prompt(self.root, self.hands) + fragment(surface, caps)
+        self.approvals = Approvals(self, gate.Policy(args.approvals))
         self.agent = self._make_agent()
         self.turn: int | None = None  # the client's number for the question being answered
 
@@ -178,12 +287,13 @@ class Session:
                         compaction=self.args.compaction if archive else None)
         return Agent(
             send,
-            tools=read_only_tools(self.root, page=lambda: page_chars(memory.max_tokens)),
+            tools=agent_tools(self.root, self.hands, page=lambda: page_chars(memory.max_tokens)),
             max_turns=self.args.max_turns,
             system=self.system,
             memory=memory,
             on_tool=on_tool,
             on_memory=on_memory,
+            approve=self.approvals,
         )
 
     # ---- the conversation outlives the window ----
@@ -323,6 +433,12 @@ class Inbox:
             elif isinstance(turn, int):
                 self.cancelled.add(turn)  # still queued: dropped when its time comes
             return
+        if event["type"] == events.APPROVAL_DECISION:
+            refused = (self.session.approvals.answer(data) if self.session
+                       else "no session yet: send hello first")
+            if refused:
+                self._reject("conflict", refused)
+            return
         what = data.get("action") if event["type"] == events.TURN_CONTROL else event["type"]
         self._reject("unsupported", f"{what} is not supported yet", data.get("turn"))
 
@@ -356,6 +472,9 @@ def main() -> int:
     parser.add_argument("--embedder", help="an /embeddings endpoint for the store's search")
     parser.add_argument("--compaction", choices=("summary", "extractive"), default="extractive",
                         help="how the turns a trim drops are summarised")
+    parser.add_argument("--hands", default="read",
+                        help="what the agent may do: read, write, run (comma-separated)")
+    parser.add_argument("--approvals", type=Path, help="the approvals policy (gate.py)")
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -388,7 +507,7 @@ def main() -> int:
     session.emit(events.HELLO, events.SYSTEM, session=session.stream.session,
                  conversation=session.stream.conversation, surface=session.surface,
                  root=str(session.root), endpoint=client.ENDPOINT,
-                 budget=session.agent.memory.max_tokens,
+                 budget=session.agent.memory.max_tokens, hands=sorted(session.hands),
                  max_turns=args.max_turns, restored=restored)
 
     while True:
