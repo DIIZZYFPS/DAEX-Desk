@@ -23,6 +23,8 @@ import sys
 import urllib.error
 import urllib.request
 
+import daexconfig
+
 from . import server
 from .config import REPO, DEFAULT_PORT, Device, load_devices, local_token, save_devices, token_file
 
@@ -52,13 +54,14 @@ def main() -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
     serve = sub.add_parser("serve")
-    serve.add_argument("--port", type=int, default=DEFAULT_PORT)
-    serve.add_argument("--local-only", action="store_true", help="do not listen on Tailscale")
+    serve.add_argument("--port", type=int, default=None, help="default: the config's portal.port")
+    serve.add_argument("--local-only", action="store_true", default=None,
+                       help="do not listen on Tailscale (default: the config's portal.localOnly)")
     serve.add_argument("--model-port", type=int,
                        help="where paired devices use the desktop's model (default: the port after --port)")
     serve.add_argument("-v", "--verbose", action="store_true")
     status = sub.add_parser("status")
-    status.add_argument("--port", type=int, default=DEFAULT_PORT)
+    status.add_argument("--port", type=int, default=None)
     devices = sub.add_parser("devices")
     dsub = devices.add_subparsers(dest="action")
     add = dsub.add_parser("add")
@@ -69,7 +72,7 @@ def main() -> int:
     remove = dsub.add_parser("remove")
     remove.add_argument("name")
     pending = dsub.add_parser("pending")
-    pending.add_argument("--port", type=int, default=DEFAULT_PORT)
+    pending.add_argument("--port", type=int, default=None)
     projects_ = sub.add_parser("projects")
     psub = projects_.add_subparsers(dest="action")
     padd = psub.add_parser("add")
@@ -88,10 +91,12 @@ def main() -> int:
                             format="%(asctime)s %(levelname)s %(message)s")
         # It logs every plain HTTP request (health, sessions) as a rejected WebSocket.
         logging.getLogger("websockets.server").setLevel(logging.WARNING)
-        asyncio.run(server.run(args.port, args.local_only, model_port=args.model_port))
+        portal_cfg = daexconfig.load()["portal"]
+        local_only = bool(portal_cfg.get("localOnly")) if args.local_only is None else args.local_only
+        asyncio.run(server.run(args.port or configured_port(), local_only, model_port=args.model_port))
         return 0
     if args.cmd == "status":
-        return status_(args.port)
+        return status_(args.port or configured_port())
     if args.cmd == "token":
         local_token()
         print(token_file())
@@ -104,6 +109,10 @@ def main() -> int:
         print(UNIT.format(repo=REPO, python=sys.executable), end="")
         return 0
     return devices_(args)
+
+
+def configured_port() -> int:
+    return int(daexconfig.load()["portal"].get("port") or DEFAULT_PORT)
 
 
 def approvals_(limit: int) -> int:
@@ -183,7 +192,7 @@ def pending_(port: int) -> int:
 
 def devices_(args) -> int:
     if args.action == "pending":
-        return pending_(args.port)
+        return pending_(args.port or configured_port())
     devices = load_devices()
     if args.action == "add":
         name = args.name or args.node

@@ -7,20 +7,21 @@ import { Grid, type Cells } from "./grid"
 import { LineEditor, type Key } from "./input"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
 import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
+import type { ModelInfo, Usage } from "../protocol"
 import TOKENS from "../../../design/tokens.json"
 
 export type { Config, Machine, Key, Entry }
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
-  | { type: "ready"; restored: number; budget?: number; project?: string | null; root?: string | null; projects?: { name: string; root: string }[] }
+  | { type: "ready"; restored: number; budget?: number; model?: ModelInfo; project?: string | null; root?: string | null; projects?: { name: string; root: string }[] }
   | { type: "project"; name: string | null; root: string | null; by: string; projects?: { name: string; root: string }[] } // opened or put away, by anyone
   | { type: "device"; node: string; login: string | null; address: string } // an unknown device asks to connect
   | { type: "deviceDecided"; node: string; decision: string; by: string }
   | { type: "asked"; text: string } // a question from another device following the session
   | { type: "infer" }
   | { type: "step"; name: string; args: string; phrase: string; output: string; chars: number }
-  | { type: "context"; tokens: number; budget: number; high: number; trims: number }
+  | { type: "context"; tokens: number; budget: number; high: number; trims: number; usage?: Usage }
   | { type: "reply"; text: string; done: boolean; reason: string; turns: number }
   | { type: "error"; message: string }
   | { type: "stopped" }
@@ -52,7 +53,7 @@ export interface Env {
   quit(): void
   /** settings were kept: write them and apply */
   save(cfg: Config): void
-  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde"> & { detect(): void }
+  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey"> & { detect(): void }
   link: string // "", or "over ssh" and the like, said in the status line
 }
 
@@ -94,7 +95,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   let him = false
   let pick = 0, picked = "" // the suggested command under the arrow, for the line it was chosen on
   // project: the one open in the conversation (null: none); undefined until the agent says
-  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; project?: string | null; root?: string | null; projects: { name: string; root: string }[] } = {
+  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; model?: ModelInfo; usage?: Usage; project?: string | null; root?: string | null; projects: { name: string; root: string }[] } = {
     state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8, projects: [],
   }
   // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
@@ -247,6 +248,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     }
   }
 
+  const short = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n))
   /** the side panel: what this conversation is, with him above it, small */
   function drawSide(accent: number) {
     const { w, h } = G, x0 = w - SIDE, x = x0 + 2, W = SIDE - 4
@@ -257,7 +259,12 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       const pct = agent.budget ? Math.round((agent.tokens / agent.budget) * 100) : 0
       info.push(["Context", SOFT], [`${agent.tokens.toLocaleString("en-US")} tokens`, DIM], [`${pct}% used of ${agent.budget.toLocaleString("en-US")}`, DIM], ["", 0])
       info.push(["Project", SOFT], [folder() || "none open", DIM], ["", 0])
-      info.push(["Model", SOFT], [cfg.model, DIM], ["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
+      const m = agent.model, hostedBy = m && m.local === false ? m.provider || "a provider" : !m && cfg.kind === "anthropic" ? cfg.provider : ""
+      info.push(["Model", SOFT], [m?.model || cfg.model, DIM], [hostedBy ? `hosted: sent to ${hostedBy}` : "runs on your machine", DIM])
+      const u = agent.usage
+      if (u && (u.input || u.output))
+        info.push([`${short(u.input)} in${u.cached ? ` (${short(u.cached)} cached)` : ""} · ${short(u.output)} out`, DIM])
+      info.push(["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
       if (cfg.hands.includes("write")) info.push(["changes files, asking first", DIM])
       if (cfg.hands.includes("run")) info.push(["runs commands, asking first", DIM])
       if (env.link) info.push(["", 0], ["Link", SOFT], [env.link, DIM])
@@ -373,7 +380,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     env.setup.detect()
     const base: Config = cfg
       ? structuredClone(cfg)
-      : { you: env.user, endpoint: "", model: "", root: "", budget: 0, maxTurns: 15, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" } }
+      : { you: env.user, endpoint: "", model: "", provider: "local", kind: "openai", root: "", budget: 0, maxTurns: 15, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" } }
     setup = new Setup(base, setupHost(false), art, false, art.t)
   }
   function openSettings() {
@@ -545,6 +552,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         agent.state = "ready"
         agent.error = ""
         if (ev.budget) agent.budget = ev.budget // sized by the agent when the setup leaves it to the model
+        if (ev.model) agent.model = ev.model
         if (ev.project !== undefined) (agent.project = ev.project), (agent.root = ev.root ?? null), (agent.projects = ev.projects ?? [])
         // the agent remembers nothing: do not show a conversation it cannot continue
         if (!ev.restored && chat.log.length && !busy) chat.clear()
@@ -562,6 +570,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         agent.tokens = ev.tokens
         agent.budget = ev.budget
         agent.high = ev.high
+        if (ev.usage) agent.usage = ev.usage
         // overexposure: peaks just before the history is trimmed, clears after
         art.want.burn = ss(0.5, 1, ev.tokens / (ev.budget * ev.high))
         break
@@ -591,7 +600,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         agent.project = ev.name
         agent.root = ev.root
         if (ev.projects) agent.projects = ev.projects
-        if (ev.name === was) break
+        if (ev.name === was) {
+          // asked from here for what was so already: say so, rather than nothing
+          if (ev.by === "local") chat.add({ k: "sys", who: "ICARUS", text: ev.name ? `${ev.name} is already open.` : "No project is open." })
+          break
+        }
         const who = ev.by === "agent" ? "" : ev.by === "local" ? "You " : `${ev.by} `
         const text = ev.name
           ? `${who || "Icarus "}opened ${ev.name}${was ? `, putting ${was} away` : ""}.`

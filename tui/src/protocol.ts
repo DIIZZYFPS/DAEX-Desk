@@ -20,7 +20,10 @@ export interface Envelope<D = Record<string, any>> {
 export type Turn = number | null
 
 export interface Project { name: string; root: string }
-export interface CoreHello { session: string; conversation: string; surface: string; root: string | null; project?: string | null; projects?: Project[]; restored: number; connection?: string; last?: number; endpoint?: string; budget?: number; max_turns?: number; hands?: string[] }
+/** what answers: its provider's name in the config, and whether it runs here or is hosted */
+export interface ModelInfo { provider?: string; kind?: string; model?: string; local?: boolean }
+export interface Usage { input: number; cached: number; output: number }
+export interface CoreHello { session: string; conversation: string; surface: string; root: string | null; project?: string | null; projects?: Project[]; restored: number; connection?: string; last?: number; endpoint?: string; model?: ModelInfo; budget?: number; max_turns?: number; hands?: string[] }
 /** a question taken by the session, sent to everyone following it */
 export interface MessageUserEcho { turn: number; text: string; ref?: number | string | null; connection?: string | null }
 export interface Status {
@@ -97,6 +100,7 @@ export function toAgentEvent(e: Envelope): Translated {
   switch (e.type) {
     case "hello":
       return { event: { type: "ready", restored: Number((d as CoreHello).restored) || 0, budget: Number((d as CoreHello).budget) || undefined,
+        ...((d as CoreHello).model && { model: (d as CoreHello).model }),
         ...("project" in d && { project: (d as CoreHello).project ?? null, root: (d as CoreHello).root ?? null, projects: (d as CoreHello).projects ?? [] }) } }
     case "status": {
       const s = d as Status

@@ -51,6 +51,8 @@ class FakeModel:
     def __init__(self):
         self.script: list = []
         self.requests: list = []
+        self.headers: list = []  # each request's headers, lowercased
+        self.paths: list = []
         self.gets: dict[str, dict] = {}  # GET path -> JSON answer; none by default (404)
         model = self
 
@@ -67,6 +69,8 @@ class FakeModel:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 model.requests.append(body)
+                model.headers.append({k.lower(): v for k, v in self.headers.items()})
+                model.paths.append(self.path)
                 delay, answer = model.script.pop(0) if model.script else reply("(no script)")
                 time.sleep(delay)
                 if body.get("stream"):  # the reply's text as server-sent events, a word at a time

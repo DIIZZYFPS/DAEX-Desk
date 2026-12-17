@@ -4,7 +4,7 @@ import { existsSync, readdirSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { CONFIG_FILE, tilde } from "./config"
-import type { Machine, Mind } from "./engine/setup"
+import { HOSTED, type Machine, type Mind } from "./engine/setup"
 import { locateAgent } from "./agent"
 import { link } from "./link"
 
@@ -20,11 +20,21 @@ const run = async (...a: string[]) => {
   }
 }
 
-/** models an OpenAI-compatible server lists; llama.cpp and Ollama both answer /v1/models */
-export async function listModels(endpoint: string, ms = 900): Promise<string[]> {
-  const r = await fetch(`${endpoint}/models`, { signal: AbortSignal.timeout(ms) })
-  if (!r.ok) throw new Error(`${endpoint}/models answered ${r.status}`)
+/** models a server lists: llama.cpp, Ollama, OpenAI and OpenRouter answer /v1/models, and so does
+ *  Anthropic with its own key header. A key, when given, goes only to that server. */
+export async function listModels(endpoint: string, ms = 900, auth?: { kind: "openai" | "anthropic"; key?: string }): Promise<string[]> {
+  const headers: Record<string, string> =
+    auth?.kind === "anthropic" ? { "x-api-key": auth.key ?? "", "anthropic-version": "2023-06-01" }
+    : auth?.key ? { authorization: `Bearer ${auth.key}` } : {}
+  const base = endpoint.replace(/\/+$/, "")
+  const url = auth?.kind === "anthropic" ? `${base.replace(/\/v1$/, "")}/v1/models?limit=1000` : `${base}/models`
+  const r = await fetch(url, { headers, signal: AbortSignal.timeout(ms) })
+  if (!r.ok) {
+    const why = r.status === 401 || r.status === 403 ? "the key was refused" : `it answered ${r.status}`
+    throw new Error(`${endpoint}: ${why}`)
+  }
   const j: any = await r.json()
+  if (auth?.key) return (j.data ?? j.models ?? []).map((m: any) => String(m.id ?? m.name ?? "")) // hosted ids are exact
   return (j.data ?? j.models ?? []).map((m: any) =>
     String(m.id ?? m.name ?? m.model ?? "model")
       .split("/")
@@ -81,5 +91,7 @@ export async function detect(): Promise<Machine> {
     ["terminal", `${L.term}${L.truecolor ? ", true colour" : ", limited colour"}${L.utf8 ? "" : ", no UTF-8 locale so the dots may not show"}`, L.truecolor && L.utf8 ? 1 : 2],
     ["link", L.remote ? `over ${L.remote}, so it draws less often` : L.mux ? `local, inside ${L.mux}` : "local", L.remote ? 2 : 1],
   ]
-  return { minds, dirs: sorted.map(([path, kind]) => ({ path, shown: tilde(path), kind })), found, configPath: tilde(CONFIG_FILE) }
+  // which hosted providers' keys are already in the environment: set or not, never what they are
+  const keys = Object.fromEntries(HOSTED.map((p) => [p.env, !!process.env[p.env]]))
+  return { minds, dirs: sorted.map(([path, kind]) => ({ path, shown: tilde(path), kind })), found, configPath: tilde(CONFIG_FILE), keys }
 }

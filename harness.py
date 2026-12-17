@@ -138,6 +138,9 @@ class Reply:
     completion_tokens: int
     recomputed: int = 0  # prompt tokens the server processed (cache misses), if it says
     prefill_ms: float = 0.0  # the time it took
+    # The reply as its API gave it, when the provider needs it sent back unchanged (Anthropic's
+    # thinking blocks). Kept with the message as "_raw": never sent as is, never counted.
+    raw: dict | None = None
 
 
 @dataclass
@@ -522,7 +525,8 @@ def truncate(output: str, tool: "Tool", args: dict, cap: int = MAX_TOOL_OUTPUT_C
 
 
 def _chars(messages: list[Message]) -> int:
-    return sum(len(json.dumps(m)) for m in messages)
+    return sum(len(json.dumps({k: v for k, v in m.items() if not k.startswith("_")}))
+               for m in messages)
 
 
 @dataclass
@@ -547,8 +551,11 @@ class Agent:
         on_tool: Callable[[ToolCall, str], None] | None = None,
         on_memory: Callable[[str], None] | None = None,
         approve: ApproveFn | None = None,
+        summarize_send: SendFn | None = None,
     ):
         """`on_tool` sees each tool call and the result the model gets, e.g. to show progress;
+        `summarize_send` asks another model (a small one) for compaction's summaries, instead of
+        `send`'s, which then reads them from its cached prompt;
         `on_memory` a line saying what memory is doing (compacting, recalling).
         `approve` gates every tool whose risk is not "read". Without it they run as they are:
         the experiments' run_command asks on its own."""
@@ -562,6 +569,7 @@ class Agent:
         self.on_tool = on_tool
         self.on_memory = on_memory
         self.approve = approve
+        self.summarize_send = summarize_send
         self._work: list[tuple[str, str, str]] = []  # this question's tool calls, for the archive
         note = {"note": {"type": "string"}}
         if self.memory.archive:
@@ -640,6 +648,8 @@ class Agent:
             message: Message = {"role": "assistant", "content": reply.content}
             if reply.reasoning:
                 message["reasoning_content"] = reply.reasoning
+            if reply.raw:
+                message["_raw"] = reply.raw
             if reply.tool_calls:
                 message["tool_calls"] = [
                     {
@@ -715,7 +725,7 @@ class Agent:
         words = int(self.memory.max_tokens * SUMMARY_SHARE * 0.6)
         ask = {"role": "user", "content": SUMMARIZE.format(words=words)}
         try:
-            reply = self.send([system, *self.memory.messages, ask], schemas)
+            reply = (self.summarize_send or self.send)([system, *self.memory.messages, ask], schemas)
         except Exception:
             return None
         if reply.tool_calls or reply.finish_reason == "length":

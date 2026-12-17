@@ -345,6 +345,35 @@
             "$ref": "#/$defs/project"
           },
           "description": "the projects that may be opened (project.open)"
+        },
+        "model": {
+          "type": "object",
+          "description": "what answers: the main model's provider (a name from the config), its kind, the model, and whether it runs on this machine or network (local) or is a hosted service that the conversation is sent to",
+          "required": [
+            "provider",
+            "kind",
+            "local"
+          ],
+          "properties": {
+            "provider": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "openai",
+                "anthropic"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "local": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },
@@ -420,6 +449,21 @@
             },
             "trims": {
               "type": "integer"
+            },
+            "usage": {
+              "type": "object",
+              "description": "tokens the session has used so far with its main model: input (cached included), cached, output",
+              "properties": {
+                "input": {
+                  "type": "integer"
+                },
+                "cached": {
+                  "type": "integer"
+                },
+                "output": {
+                  "type": "integer"
+                }
+              }
             }
           }
         }
@@ -681,7 +725,7 @@
         },
         "agent": {
           "type": "object",
-          "description": "settings for a session this hello starts",
+          "description": "deprecated: the agent's settings are the config's (config.json). Older clients send it; only this machine may",
           "properties": {
             "endpoint": {
               "type": "string"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# daex: DAEX's one command, run from the checkout this file is in (~/.local/bin/daex links here).
+here=$(dirname "$(readlink -f "$0")")
+exec python3 "$here/../daexcli.py" "$@"

@@ -6,15 +6,17 @@ import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, openSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import { CONFIG_DIR, readJson, STATE_DIR, tilde, writeJson } from "./config"
+import { configDir, readJson, stateDir, tilde, writeJson } from "./config"
 import type { AgentEvent, Config } from "./engine/app"
 import { decode, encode, toAgentEvent, TUI_HELLO, type ClientEvent } from "./protocol"
 
 const MODULES = ["harness.py", "tools.py", "client.py", "daex.py", "events.py", "agent_stdio.py", "portal/__main__.py"]
 const RETRIES = [500, 1_000, 2_000, 4_000] // reconnecting after a drop, in ms
 
-export const portalPort = () => Number(process.env.DAEX_PORTAL_PORT) || 8795
-const CURSOR_FILE = () => join(STATE_DIR, "portal-cursor.json")
+/** where the Portal listens: DAEX_PORTAL_PORT (tests), else the config's portal.port */
+export const portalPort = () =>
+  Number(process.env.DAEX_PORTAL_PORT) || Number(readJson<{ portal?: { port?: number } }>(join(configDir(), "config.json"))?.portal?.port) || 8795
+const CURSOR_FILE = () => join(stateDir(), "portal-cursor.json")
 /** the Portal this window started, if it did (tests stop it) */
 export let startedPortal: number | null = null
 
@@ -56,8 +58,8 @@ export async function ensurePortal(): Promise<{ port: number; token: string } | 
     if (unit.exitCode === 0 && !process.env.DAEX_PORTAL_PORT) {
       Bun.spawnSync(["systemctl", "--user", "start", "daex-portal.service"])
     } else {
-      mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 })
-      const out = openSync(join(STATE_DIR, "portal.log"), "a", 0o600)
+      mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
+      const out = openSync(join(stateDir(), "portal.log"), "a", 0o600)
       const child = spawn(home.python!, ["-m", "portal", "serve", "--port", String(port)], {
         cwd: home.dir!, detached: true, stdio: ["ignore", out, out],
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
@@ -70,12 +72,12 @@ export async function ensurePortal(): Promise<{ port: number; token: string } | 
       await Bun.sleep(250)
       up = await healthy(port)
     }
-    if (!up) return { problem: `the Portal did not start on port ${port}; see ${tilde(join(STATE_DIR, "portal.log"))}` }
+    if (!up) return { problem: `the Portal did not start on port ${port}; see ${tilde(join(stateDir(), "portal.log"))}` }
   }
   try {
-    return { port, token: readFileSync(join(CONFIG_DIR, "portal-token"), "utf8").trim() }
+    return { port, token: readFileSync(join(configDir(), "portal-token"), "utf8").trim() }
   } catch {
-    return { problem: `no Portal token in ${tilde(join(CONFIG_DIR, "portal-token"))}` }
+    return { problem: `no Portal token in ${tilde(join(configDir(), "portal-token"))}` }
   }
 }
 
@@ -133,9 +135,9 @@ export class AgentConnector {
       const c = this.cfg
       this.since = "since" in resume ? resume.since : undefined
       // Resuming follows the conversation as it is, with whatever project is open in it now; a
-      // new start names the setup's folder, which the Portal opens in the conversation.
-      ws.send(encode({ type: "hello", data: { ...TUI_HELLO, ...("session" in resume ? resume : { root: c.root }),
-        agent: { endpoint: c.endpoint, budget: c.budget, max_turns: c.maxTurns, hands: c.hands } } }))
+      // new start names the setup's folder, which the Portal opens in the conversation. The
+      // agent's settings are the config's: the Portal reads the file, and follows its changes.
+      ws.send(encode({ type: "hello", data: { ...TUI_HELLO, ...("session" in resume ? resume : { root: c.root }) } }))
     }
     ws.onmessage = (m) => this.line(String(m.data))
     ws.onclose = (ev) => {
@@ -170,7 +172,9 @@ export class AgentConnector {
       // Caught up from `since` (the replay follows), or new here: from the latest event on.
       this.lastId = this.since ?? Number(d.last ?? 0)
       for (const q of this.queue.splice(0)) this.ws?.send(q)
-      this.onEvent({ type: "ready", restored: Number(d.restored) || 0, budget: Number(d.budget) || undefined })
+      // with the project open in the session now, which Icarus may have changed while this window was away
+      const t = toAgentEvent(e)
+      if ("event" in t) this.onEvent(t.event)
       this.saveCursor()
       return
     }

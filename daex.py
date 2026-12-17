@@ -13,7 +13,8 @@ import json
 import sys
 from pathlib import Path
 
-import client
+import daexconfig
+import providers
 from harness import Agent, Memory, Result, ToolCall
 from tools import read_only_tools
 
@@ -81,8 +82,11 @@ def show_tool(call: ToolCall, output: str) -> None:
 
 
 def make_agent(root: Path, args: argparse.Namespace) -> Agent:
+    model = args.model_provider
+    temperature = None if model.kind == "anthropic" else args.temperature
+
     def send(messages, tools):
-        return client.send_prompt(messages, tools=tools, temperature=args.temperature)
+        return model.chat(messages, tools, temperature=temperature, max_tokens=4096)
 
     return Agent(
         send,
@@ -123,16 +127,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("question", nargs="*", help="ask this once and exit")
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="project folder (default: here)")
-    parser.add_argument("--endpoint", default=client.ENDPOINT, help="OpenAI-compatible base URL")
+    parser.add_argument("--endpoint", help="an OpenAI-compatible base URL (default: the config's main model)")
     parser.add_argument("--budget", type=int, default=16_000, help="context budget in tokens")
     parser.add_argument("--max-turns", type=int, default=15, help="model calls per question")
-    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--temperature", type=float, help="default: the config's")
     args = parser.parse_args()
+    cfg = daexconfig.load()
+    if args.temperature is None:
+        args.temperature = float(cfg["agent"].get("temperature", 0.7))
+    try:
+        args.model_provider = (providers.from_endpoint(args.endpoint.rstrip("/")) if args.endpoint
+                               else providers.make(daexconfig.model_for(cfg, "main")))
+    except providers.ProviderError as exc:
+        parser.error(str(exc))
 
     root = args.root.resolve()
     if not root.is_dir():
         parser.error(f"{root} is not a folder")
-    client.ENDPOINT = args.endpoint.rstrip("/")
     agent = make_agent(root, args)
 
     if args.question:

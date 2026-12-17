@@ -136,7 +136,13 @@ class PortalTest(unittest.TestCase):
 
     # ---- auth ----
     def test_health_is_open_the_rest_needs_the_token(self):
-        self.assertEqual(self.http("/v1/health"), (200, {"ok": True, "v": 1}))
+        status, health = self.http("/v1/health")
+        self.assertEqual((status, health["ok"], health["v"]), (200, True, 1))
+        # what `daex doctor` and `daex update` read: the code it runs, and what a restart would cut
+        self.assertEqual({"commit", "dirty", "code", "started", "pid", "busy", "approvals", "config"}
+                         - health.keys(), set())
+        self.assertEqual((health["busy"], health["approvals"]), (0, 0))
+        self.assertNotIn("token", json.dumps(health))
         self.assertEqual(self.http("/v1/sessions")[0], 401)
         self.assertEqual(self.http("/v1/sessions", "wrong")[0], 401)
         self.assertEqual(self.http("/v1/sessions", self.token), (200, {"sessions": []}))

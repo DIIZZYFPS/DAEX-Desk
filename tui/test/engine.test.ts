@@ -7,11 +7,11 @@ import { readPng } from "../src/png"
 
 const map = readPng(readFileSync(join(import.meta.dir, "../assets/maps.png")))
 const CFG: Config = {
-  you: "tester", endpoint: "http://127.0.0.1:9/v1", model: "test-model", root: "/tmp/project",
+  you: "tester", endpoint: "http://127.0.0.1:9/v1", model: "test-model", provider: "local", kind: "openai", root: "/tmp/project",
   budget: 16_000, maxTurns: 15, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
 }
 
-function harness(cfg: Config | null, size: [number, number] = [160, 48], link = "") {
+function harness(cfg: Config | null, size: [number, number] = [160, 48], link = "", keys: Record<string, boolean> = {}, secrets: string[] = []) {
   let clock = 0
   const asked: string[] = [], calls: string[] = []
   const env: Env = {
@@ -22,8 +22,8 @@ function harness(cfg: Config | null, size: [number, number] = [160, 48], link = 
     decideDevice: (node, allow, approve) => calls.push(`device ${node} ${allow ? "in" : "out"}${approve ? " approve" : ""}`),
     save: () => calls.push("save"),
     setup: {
-      machine: () => ({ minds: [{ name: "m1", where: "llama.cpp on :8080", endpoint: "http://127.0.0.1:8080/v1" }], dirs: [{ path: "/tmp/project", shown: "/tmp/project", kind: "git" }], found: [["model", "m1", 1], ["agent", "ok", 1], ["terminal", "kitty", 1], ["link", "local", 1]], configPath: "~/.config/daex/config.json" }),
-      detect: () => {}, folder: (p) => p, tilde: (p) => p,
+      machine: () => ({ minds: [{ name: "m1", where: "llama.cpp on :8080", endpoint: "http://127.0.0.1:8080/v1" }], dirs: [{ path: "/tmp/project", shown: "/tmp/project", kind: "git" }], found: [["model", "m1", 1], ["agent", "ok", 1], ["terminal", "kitty", 1], ["link", "local", 1]], configPath: "~/.config/daex/config.json", keys }),
+      detect: () => {}, folder: (p) => p, tilde: (p) => p, hasKey: (ref) => secrets.includes(ref),
       check: async (i) => ({ ok: true, text: `check ${i}` }),
     },
   }
@@ -486,6 +486,135 @@ describe("setup", () => {
     expect(h.app.config?.root).toBe("/tmp/project")
     h.step(4)
     expect(h.text(h.step(3))).toContain("I have you, Diizzy.")
+  })
+})
+
+describe("hosted models", () => {
+  /** through setup to the mind step, with the first steps answered */
+  const toMind = (h: ReturnType<typeof harness>) => {
+    h.step(1)
+    h.key("Enter") // found
+    h.step(0.5)
+    h.key("Enter") // you: the name offered
+    h.step(0.5)
+  }
+  const KEY = "sk-ant-api03-SECRETVALUE-1234wxyz"
+
+  test("Claude asks for its key, never shows it, then which model; nothing is written until check", async () => {
+    const h = harness(null)
+    toMind(h)
+    let s = h.text(h.step(0.6))
+    expect(s).toContain("What should it think with?")
+    expect(s).toContain("m1") // the local one found is still first
+    expect(s).toContain("Claude")
+    expect(s).toContain("hosted, needs a key")
+    h.key("ArrowDown") // Claude
+    h.key("Enter")
+    s = h.text(h.step(0.6))
+    expect(s).toContain("Your Claude API key?")
+    expect(s).toContain("Kept in secrets.json, which only you can read; never in")
+    h.type("short")
+    h.key("Enter")
+    expect(h.text(h.step(0.2))).toContain("does not look like a key")
+    for (let i = 0; i < 5; i++) h.key("Backspace")
+    h.type(KEY)
+    s = h.text(h.step(0.3))
+    expect(s).not.toContain("SECRETVALUE")
+    expect(s).toContain("wxyz") // its last four say it arrived
+    h.key("Enter")
+    s = h.text(h.step(0.6))
+    expect(s).toContain("Which Claude model?")
+    expect(s).toContain("claude-sonnet-5-5")
+    expect(s).toContain("Hosted: what you ask, and what it reads, are sent to")
+    h.key("ArrowDown") // claude-opus-5-5
+    h.key("Enter")
+    expect(h.calls).not.toContain("save")
+    h.key("Enter") // hands
+    h.key("Enter") // limits
+    h.key(" ") // work
+    h.key("Enter")
+    h.key("Enter") // look
+    s = h.text(h.step(1))
+    expect(s).toContain("sends")
+    expect(s).toContain("to Anthropic: questions, and what it reads")
+    expect(s).toContain("the Claude key in secrets.json")
+    expect(s).toContain("claude-opus-5-5, hosted by Anthropic")
+    expect(s).not.toContain("SECRETVALUE")
+    h.key("Enter")
+    for (let i = 0; i < 4; i++) {
+      h.step(0.7)
+      await Bun.sleep(1)
+    }
+    const c = h.app.config!
+    expect(c).toMatchObject({ provider: "anthropic", kind: "anthropic", model: "claude-opus-5-5", endpoint: "https://api.anthropic.com", key: "secret:anthropic", newKey: KEY })
+  })
+
+  test("a key already in the environment, or in secrets.json, is used without asking", () => {
+    let h = harness(null, [160, 48], "", { ANTHROPIC_API_KEY: true })
+    toMind(h)
+    expect(h.text(h.step(0.6))).toContain("$ANTHROPIC_API_KEY is set")
+    h.key("ArrowDown")
+    h.key("Enter")
+    expect(h.text(h.step(0.6))).toContain("Which Claude model?")
+    h.key("Enter")
+    h.step(0.2)
+    h.key("Escape") // back to the mind step, to see it
+    expect(h.text(h.step(0.6))).toContain("claude-sonnet-5-5, hosted")
+
+    h = harness(null, [160, 48], "", {}, ["secret:openrouter"])
+    toMind(h)
+    h.key("ArrowDown")
+    h.key("ArrowDown")
+    h.key("ArrowDown") // OpenRouter
+    h.key("Enter")
+    let s = h.text(h.step(0.6))
+    expect(s).toContain("Which OpenRouter model?")
+    expect(s).toContain("vendor/model")
+    h.type("moonshotai/kimi-k3")
+    h.key("Enter")
+    h.step(0.2)
+    h.key("Escape")
+    s = h.text(h.step(0.6))
+    expect(s).toContain("moonshotai/kimi-k3, hosted")
+  })
+
+  test("in settings, going back to a local server drops the hosted key", () => {
+    const h = harness({ ...CFG, provider: "anthropic", kind: "anthropic", endpoint: "https://api.anthropic.com", model: "claude-sonnet-5-5", key: "secret:anthropic" })
+    h.app.recall(null)
+    h.step(5)
+    h.type("/settings")
+    h.key("Enter")
+    let s = h.text(h.step(0.6))
+    expect(s).toContain("claude-sonnet-5-5, hosted by Anthropic")
+    h.key("ArrowDown")
+    h.key("Enter") // thinks with
+    s = h.text(h.step(0.8))
+    expect(s).toContain("Hosted: what you ask, and what it reads, are sent to")
+    h.key("ArrowUp")
+    h.key("ArrowUp")
+    h.key("ArrowUp")
+    h.key("ArrowUp") // m1, on this machine
+    h.key("Enter")
+    expect(h.calls).toContain("save")
+    expect(h.app.config).toMatchObject({ provider: "local", kind: "openai", endpoint: "http://127.0.0.1:8080/v1", model: "m1" })
+    expect(h.app.config!.key).toBeUndefined()
+  })
+
+  test("the side panel says where the model runs, and the tokens it used", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.type("hello")
+    h.key("Enter") // the conversation, with the side panel
+    h.app.onAgent({ type: "ready", restored: 0, model: { provider: "anthropic", kind: "anthropic", model: "claude-sonnet-5-5", local: false } })
+    h.app.onAgent({ type: "context", tokens: 5000, budget: 100000, high: 0.8, trims: 0, usage: { input: 41234, cached: 30000, output: 812 } })
+    let s = h.text(h.step(0.5))
+    expect(s).toContain("claude-sonnet-5-5")
+    expect(s).toContain("hosted: sent to anthropic")
+    expect(s).toContain("41k in (30k cached) · 812 out")
+    h.app.onAgent({ type: "ready", restored: 0, model: { provider: "local", kind: "openai", model: "qwen", local: true } })
+    s = h.text(h.step(0.5))
+    expect(s).toContain("runs on your machine")
   })
 })
 

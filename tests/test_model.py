@@ -123,6 +123,59 @@ class ModelLendingTest(unittest.TestCase):
         self.assertEqual(status, 502)
         self.model = FakeModel()  # for tearDown
 
+    def configure(self, **portal_and_providers):
+        import daexconfig
+        cfg, _ = daexconfig.migrate({"endpoint": self.model.endpoint})
+        for dotted, value in portal_and_providers.items():
+            daexconfig.set_path(cfg, dotted.replace("__", "."), value)
+        daexconfig.save(cfg)
+
+    def complete(self, port, model="whatever"):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions", method="POST",
+            data=json.dumps({"model": model, "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            headers={"Content-Type": "application/json", "X-Node": "pixel"})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as r:
+                return r.status, json.load(r)
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.load(e)
+
+    def test_lending_can_be_turned_off(self):
+        port = self.discover(**{"X-Node": "pixel"})[1]["port"]
+        self.configure(portal__lendModel="off")
+        status, body = self.discover(**{"X-Node": "pixel"})
+        self.assertEqual(status, 503)
+        status, body = self.complete(port)
+        self.assertEqual(status, 503)
+        self.assertIn("lendModel", body["error"])
+        self.assertEqual(self.model.requests, [])
+
+    def test_the_upstream_key_is_added_and_the_device_token_is_not_passed_on(self):
+        import daexconfig
+        daexconfig.set_secret("local", "sk-upstream")
+        self.configure(providers__local__key="secret:local")
+        port = self.discover(**{"X-Node": "pixel"})[1]["port"]
+        self.model.script = [reply("hello")]
+        status, _ = self.complete(port, model="phone-model")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.model.headers[-1]["authorization"], "Bearer sk-upstream")
+        self.assertNotIn("x-node", self.model.headers[-1])
+        # a server on this machine serves the model it has: the request passes untouched
+        self.assertEqual(self.model.requests[-1]["model"], "phone-model")
+
+    def test_a_hosted_model_is_lent_only_when_allowed_and_asked_for_by_its_name(self):
+        from portal.config import Settings
+        from portal.model import _named
+        hosted = Settings(endpoint="https://api.example.com/v1", lend="local", lent_model="gpt-x")
+        self.assertIsNone(hosted.lent_upstream())  # it would spend the key: not by default
+        hosted.lend = "any"
+        self.assertEqual(hosted.lent_upstream(), "https://api.example.com/v1")
+        body = json.dumps({"model": "phone-model", "messages": []}).encode()
+        self.assertEqual(json.loads(_named(body, "gpt-x", "https://api.example.com/v1"))["model"], "gpt-x")
+        self.assertEqual(_named(body, "gpt-x", "http://127.0.0.1:8080/v1"), body)
+
 
 if __name__ == "__main__":
     unittest.main()

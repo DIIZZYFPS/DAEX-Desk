@@ -12,7 +12,7 @@ import { userInfo } from "node:os"
 import { resolve } from "node:path"
 import MAPS from "../assets/maps.png" with { type: "file" }
 import { AgentConnector, tryAgent } from "./agent"
-import { CONFIG_FILE, TRANSCRIPT_FILE, WINDOW_FILE, loadConfig, readJson, tilde, writeJson } from "./config"
+import { CONFIG_FILE, TRANSCRIPT_FILE, WINDOW_FILE, hasSecret, loadConfig, persist, readJson, resolveKey, tilde, writeJson } from "./config"
 import { detect, listModels } from "./detect"
 import { createApp, type Config, type Entry, type Machine, type Remembered } from "./engine/app"
 import { bytesFor, link } from "./link"
@@ -122,12 +122,15 @@ const app = createApp(
     save: (c) => {
       // the folder given on the command line is for this time only
       const keep = folderArg && savedRoot && c.root === cfg?.root ? { ...c, root: savedRoot } : c
+      let kept = c
       try {
-        writeJson(CONFIG_FILE, keep)
+        kept = { ...c, key: persist(keep).key, newKey: undefined }
       } catch {}
       const before = cfg
-      cfg = c
-      if (!before || before.endpoint !== c.endpoint || before.root !== c.root || before.budget !== c.budget || before.maxTurns !== c.maxTurns || before.hands.join() !== c.hands.join()) startAgent(c)
+      cfg = kept
+      // the Portal restarts the agent itself when the config's model or limits change; the
+      // folder is this connection's own
+      if (!before || before.root !== kept.root) startAgent(kept)
     },
     setup: {
       machine: () => machine,
@@ -149,28 +152,37 @@ const app = createApp(
         }
       },
       tilde,
+      hasKey: (ref) => hasSecret(ref),
       check: async (i, c) => {
         if (i === 0) {
+          const local = c.kind === "openai" && !c.key
+          const key = c.newKey ?? resolveKey(c.key)
+          if (!local && !key) return { ok: false, text: "There is no key for it.", detail: `${c.key ?? "no key"} is empty: choose it again and paste the key` }
           try {
-            const models = await listModels(c.endpoint, 4000)
-            return { ok: true, text: `the model answers${models[0] ? `: ${models[0]}` : ""}` }
+            // listing the models costs nothing, and says the key is accepted
+            const models = await listModels(c.endpoint, local ? 4000 : 10000, local ? undefined : { kind: c.kind, key })
+            if (!local && models.length && !models.includes(c.model))
+              return { ok: false, text: `${c.model} is not one this key can use.`, detail: `it can use ${models.slice(0, 4).join(", ")}${models.length > 4 ? "…" : ""}` }
+            return { ok: true, text: local ? `the model answers${models[0] ? `: ${models[0]}` : ""}` : `the key works, and ${c.model} is there` }
           } catch (e: any) {
-            return { ok: false, text: "The model did not answer.", detail: `${c.endpoint}: ${e?.message ?? e}` }
+            return { ok: false, text: "The model did not answer.", detail: String(e?.message ?? e) }
           }
         }
         if (i === 1) {
-          const res = await tryAgent(c)
-          const name = c.root.split("/").filter(Boolean).at(-1)
-          return res.ok ? { ok: true, text: `the agent starts, and can read ${name}` } : { ok: false, text: "The agent did not start.", detail: res.detail }
+          try {
+            const kept = persist(c)
+            Object.assign(c, { key: kept.key, newKey: undefined })
+            return { ok: true, text: `wrote ${tilde(CONFIG_FILE)}` }
+          } catch (e: any) {
+            return { ok: false, text: "Could not write the config.", detail: String(e?.message ?? e) }
+          }
         }
-        try {
-          writeJson(CONFIG_FILE, c)
-          cfg = c
-          startAgent(c)
-          return { ok: true, text: `wrote ${tilde(CONFIG_FILE)}` }
-        } catch (e: any) {
-          return { ok: false, text: "Could not write the config.", detail: String(e?.message ?? e) }
-        }
+        const res = await tryAgent(c)
+        const name = c.root.split("/").filter(Boolean).at(-1)
+        if (!res.ok) return { ok: false, text: "The agent did not start.", detail: res.detail }
+        cfg = { ...c }
+        startAgent(cfg)
+        return { ok: true, text: `the agent starts, and can read ${name}` }
       },
     },
   },

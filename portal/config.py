@@ -6,12 +6,14 @@ import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import daexconfig
+
 REPO = Path(__file__).resolve().parent.parent  # agent_stdio.py and the agent's modules
 DEFAULT_PORT = 8795
 
 
 def config_dir() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "daex"
+    return daexconfig.config_dir()
 
 
 def state_dir() -> Path:
@@ -20,29 +22,43 @@ def state_dir() -> Path:
 
 @dataclass
 class Settings:
-    """How a new session's agent is run. Read from the TUI's setup (config.json)."""
+    """How a new session's agent is run, from the config (daexconfig.py). The agent reads its
+    models and keys from the config itself; these are what the Portal needs to know."""
 
     root: str = str(Path.home())
-    endpoint: str = "http://127.0.0.1:8080/v1"
+    endpoint: str = ""  # the main model's server, when it is OpenAI-compatible (lent to devices)
     budget: int = 0  # 0: sized from the model (harness.size_budget)
     max_turns: int = 15
-    embedder: str = "http://127.0.0.1:8090/v1"  # for the conversation store's search
     hands: tuple[str, ...] = ("read",)  # what the agent may do; write and run are gated
+    lend: str = "local"  # lend the main model to devices: local, any or off
+    lent_key: str | None = None  # the key the lent model needs upstream, if any
+    lent_model: str = ""  # the model it is asked for by name (a hosted server serves many)
+    signature: str = ""  # changes when what an agent was started with changes
 
     @classmethod
     def load(cls) -> "Settings":
-        try:
-            saved = json.loads((config_dir() / "config.json").read_text())
-        except (OSError, ValueError):
-            return cls()
+        cfg = daexconfig.load()
+        main = daexconfig.model_for(cfg, "main") or {}
+        agent = cfg["agent"]
         return cls(
-            root=str(saved.get("root") or cls.root),
-            endpoint=str(saved.get("endpoint") or cls.endpoint),
-            budget=int(saved.get("budget") or 0),
-            max_turns=int(saved.get("maxTurns") or cls.max_turns),
-            embedder=str(saved.get("embedder") or cls.embedder),
-            hands=tuple(h for h in saved.get("hands") or ["read"] if h in ("read", "write", "run")),
+            root=str(cfg.get("root") or cls.root),
+            endpoint=str(main.get("url") or "") if main.get("kind") == "openai" else "",
+            budget=int(agent.get("budget") or 0),
+            max_turns=int(agent.get("maxTurns") or cls.max_turns),
+            hands=tuple(h for h in agent.get("hands") or ["read"] if h in ("read", "write", "run")),
+            lend=str(cfg["portal"].get("lendModel") or "local"),
+            lent_key=main.get("key") if main.get("kind") == "openai" else None,
+            lent_model=str(main.get("model") or ""),
+            signature=daexconfig.signature(cfg),
         )
+
+    def lent_upstream(self) -> str | None:
+        """The model server devices may use through the Portal, or None if it is not lent."""
+        if not self.endpoint or self.lend == "off":
+            return None
+        if self.lend == "local" and not daexconfig.is_local(self.endpoint):
+            return None
+        return self.endpoint
 
 
 def _private(path: Path, text: str) -> None:

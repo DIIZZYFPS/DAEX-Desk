@@ -50,6 +50,8 @@ class Session:
         self._proc: asyncio.subprocess.Process | None = None
         self._ready: asyncio.Future | None = None
         self._lock = asyncio.Lock()
+        self.stale = False  # the settings changed during a turn: restart once it is over
+        self.last_turn = 0  # turns go on being numbered from here when the worker restarts
 
     # ---- the worker ----
     @property
@@ -64,11 +66,13 @@ class Session:
             self._proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-u", str(REPO / "agent_stdio.py"),
                 *(["--root", self.row.root] if self.row.root else []),  # none: no project open
-                "--endpoint", s.endpoint, "--budget", str(s.budget),
+                # The models, their keys and the embedder come from the config, read by the agent.
+                "--budget", str(s.budget),
                 "--max-turns", str(s.max_turns), "--memory", self.row.memory,
                 "--session", self.row.id, "--conversation", self.row.conversation,
-                "--store", str(state_dir() / "memory.db"), "--embedder", s.embedder,
+                "--store", str(state_dir() / "memory.db"),
                 "--hands", ",".join(s.hands), "--approvals", str(approvals_file()),
+                "--turns-from", str(self.last_turn),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
             )
@@ -82,11 +86,17 @@ class Session:
                 raise RuntimeError("the agent did not start within 30 seconds") from None
 
     async def restart(self, settings: Settings) -> None:
-        """New settings take effect for the next turn; a turn being answered is not cut short."""
+        """New settings take effect for the next turn; a turn being answered is not cut short:
+        the worker is restarted when the last one ends (see publish)."""
         self.settings = settings
-        if self.running and not self.pending:
-            await self.stop()
-            await self.start()
+        if not self.running:
+            return
+        if self.pending:
+            self.stale = True
+            return
+        self.stale = False
+        await self.stop()
+        await self.start()
 
     async def stop(self) -> None:
         proc = self._proc
@@ -142,8 +152,12 @@ class Session:
         kind = event.get("type")
         if kind == events.MESSAGE_USER:
             self.pending.add(data.get("turn"))
+            if isinstance(data.get("turn"), int):
+                self.last_turn = max(self.last_turn, data["turn"])
         elif kind in (events.MESSAGE_FINAL, events.ERROR) and data.get("turn") is not None:
             self.pending.discard(data.get("turn"))
+            if self.stale and not self.pending:
+                asyncio.get_running_loop().create_task(self.restart(self.settings))
         if kind == events.ERROR and data.get("turn") is None:
             # Not part of any turn (a line the worker refused): for the moment, not the record.
             return self.broadcast({**self._envelope(event), "id": 0})

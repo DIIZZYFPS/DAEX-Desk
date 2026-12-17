@@ -4,6 +4,9 @@ A chat with the DAEX agent in the terminal, with Icarus falling beside it. Built
 [OpenTUI](https://github.com/sst/opentui) from the Icarus design draft (`Icarus/tui/app/`,
 ADR-0005). Team views, projects and approvals are left out for now.
 
+`daex` (the command at the repo root, installed by `./install.sh`) runs it from any folder, and
+`daex update` tests and builds it. By hand:
+
 ```sh
 bun install
 bun src/main.ts              # first run: setup. After that: the chat
@@ -44,9 +47,11 @@ Commands: `/new` forgets this conversation, `/view` switches between the chat an
 src/main.ts         the terminal: OpenTUI, keys, pacing, leaving and coming back
 src/agent.ts        follows a session on the Portal, starting the Portal if it is not running
 src/protocol.ts     the protocol's types, and its events as the engine's
-src/detect.ts       what setup finds: models on :8080 and :11434, python and the agent, projects
+src/detect.ts       what setup finds: models on :8080 and :11434, which hosted providers' key
+                    variables are set (never their values), python and the agent, projects
 src/link.ts         local or SSH, and so how many frames and bytes the terminal gets
-src/config.ts       ~/.config/daex/config.json and ~/.local/state/daex/
+src/config.ts       ~/.config/daex/config.json (version 2, as daexconfig.py reads it), secrets.json,
+                    and ~/.local/state/daex/
 src/engine/         the interface, with no idea what it is drawn on or who answers
   app.ts            layout, intro, keys, agent events
   art.ts            Icarus and the tracking layer      figure.ts  particles from assets/maps.png
@@ -63,7 +68,7 @@ being worked on when the window closes is there when it opens again: the TUI kee
 (`portal-cursor.json`: the session and the last event seen) and catches up from it.
 
 The TUI says `hello` (a text surface without Markdown, which picks the short-reply prompt, plus
-the folder and the agent's settings), asks with `message.user`, stops with `turn.control`, and
+the folder), asks with `message.user`, stops with `turn.control`, and
 forgets with `session.new`. It gets back the session's events: questions (its own, and those from
 another device following the same session, which it shows too), `status` (thinking, each tool
 step, context), `message.final`, `error` and `session.reset`. A stop skips the queue and reaches
@@ -75,12 +80,27 @@ A compiled binary finds the Portal and the agent there too.
 
 ## What is kept between runs
 
-- `~/.config/daex/config.json`: what setup chose. Written only at setup's last step. Deleting it undoes setup.
+- `~/.config/daex/config.json`: what setup chose, in the shared config (docs/config.md). Written only at
+  setup's last step, keeping whatever else is in it (other providers, roles, the Portal's settings).
+  The Portal applies a change within seconds: settings never restart the window's connection.
+  Deleting it undoes setup.
+- `~/.config/daex/secrets.json` (0600): a key typed in setup. The config names it (`secret:anthropic`),
+  and the key is never drawn: only its last four characters show while it is typed.
 - The conversation lives in the Portal (`~/.local/state/daex/portal.db` and `sessions/`), per folder.
   `transcript.json` is what this window showed, and `portal-cursor.json` where it left off. Opening
   the TUI again continues it; `/new` forgets it. A pre-Portal `agent-memory.json` is taken over once.
 - `~/.local/state/daex/window.json`: the draft, scroll and sent lines. Back within 15 minutes
   you are where you left off; later, the intro plays and you arrive at rest.
+
+## Models
+
+Setup's "What should it think with?" lists the servers found on this machine, then Claude,
+OpenAI and OpenRouter, then any address. A hosted one asks for its key (unless
+`$ANTHROPIC_API_KEY` and the like are set, or `secrets.json` has one), then which model. The
+last step checks the key by listing the provider's models, which costs nothing. Setup, settings
+and the side panel all say when the model is hosted, and so who sees what is asked and read.
+The side panel also counts the tokens this session has used (cached input apart). More roles
+(a smaller model for summaries, the embedder) are set with `daex config`.
 
 ## Over SSH
 

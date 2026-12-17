@@ -1,0 +1,347 @@
+"""DAEX's one config: ~/.config/daex/config.json, and the keys it names in secrets.json.
+
+Everything reads its settings here: the Portal and the agents it runs, the `daex` command, and
+(through the same file and schema/v1/config.json) the TUI. Version 2 looks like this:
+
+    {
+      "version": 2,
+      "you": "diizzy",
+      "root": "/home/me/Projects/DAEX-Desk",          the setup's folder, always a project
+      "providers": {
+        "local":     {"kind": "openai", "url": "http://127.0.0.1:8080/v1"},
+        "anthropic": {"kind": "anthropic", "key": "secret:anthropic"}
+      },
+      "models": {
+        "main":   {"provider": "local", "model": "Qwen4-35B", "context": 0},
+        "memory": null,                              summaries; null: the main model
+        "embed":  {"provider": "embed"}              recall's vectors; null: keywords only
+      },
+      "agent":  {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
+                 "compaction": "extractive"},
+      "portal": {"port": 8795, "lendModel": "local", "localOnly": false},
+      "tui":    {"look": {...}}
+    }
+
+A provider is `openai` (any OpenAI-compatible server: llama.cpp, Ollama, vLLM, LM Studio,
+OpenAI, OpenRouter, Groq...) or `anthropic` (the Messages API). Its `key` is a reference, never
+the key: "secret:NAME" reads secrets.json (0600, next to this file), "env:VAR" an environment
+variable. A key written straight into config.json still works; `daex doctor` says to move it.
+
+The version 1 file the TUI wrote (flat: endpoint, model, root, budget, maxTurns, hands, look,
+embedder) is read as version 2; `migrate` says whether anything changed, and `save` writes v2.
+Keys this module does not know are kept, so an older or newer program does not lose them.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+VERSION = 2
+KINDS = ("openai", "anthropic")
+ROLES = ("main", "memory", "embed")
+HANDS = ("read", "write", "run")
+LEND = ("local", "any", "off")
+COMPACTION = ("extractive", "summary")
+ANTHROPIC_URL = "https://api.anthropic.com"
+
+DEFAULTS: dict = {
+    "version": VERSION,
+    "you": "",
+    "root": "",
+    "providers": {},
+    "models": {"main": None, "memory": None, "embed": None},
+    "agent": {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
+              "compaction": "extractive"},
+    "portal": {"port": 8795, "lendModel": "local", "localOnly": False},
+    "tui": {"look": {}},
+}
+
+
+# ---- where ----
+def config_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "daex"
+
+
+def config_file() -> Path:
+    return config_dir() / "config.json"
+
+
+def secrets_file() -> Path:
+    return config_dir() / "secrets.json"
+
+
+# ---- reading ----
+def read(path: Path | None = None) -> tuple[dict, list[str]]:
+    """The config as version 2, with defaults filled in, and what was wrong reading it.
+    A missing file is the defaults; a broken one is the defaults and a problem."""
+    path = path or config_file()
+    try:
+        raw = json.loads(path.read_text())
+    except FileNotFoundError:
+        return complete({}), []
+    except (OSError, ValueError) as exc:
+        return complete({}), [f"{path} cannot be read: {exc}"]
+    if not isinstance(raw, dict):
+        return complete({}), [f"{path} is not a JSON object"]
+    cfg, _ = migrate(raw)
+    return cfg, validate(cfg)
+
+
+def load(path: Path | None = None) -> dict:
+    return read(path)[0]
+
+
+def exists(path: Path | None = None) -> bool:
+    return (path or config_file()).exists()
+
+
+def complete(cfg: dict) -> dict:
+    """`cfg` with every default it leaves out, nested; unknown keys are kept."""
+    out = copy.deepcopy(DEFAULTS)
+    _merge(out, copy.deepcopy(cfg))
+    return out
+
+
+def _merge(base: dict, extra: dict) -> None:
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict) and k != "providers":
+            _merge(base[k], v)
+        else:
+            base[k] = v
+
+
+def migrate(raw: dict) -> tuple[dict, bool]:
+    """Version 2 from what is on disk. Returns it and whether it differs from `raw`."""
+    if raw.get("version") == VERSION:
+        cfg = complete(raw)
+        return cfg, cfg != raw
+    old = dict(raw)
+    cfg: dict = {k: v for k, v in old.items()
+                 if k not in ("endpoint", "model", "budget", "maxTurns", "hands", "look",
+                              "embedder", "temperature", "version")}
+    providers: dict = {}
+    models: dict = {"main": None, "memory": None, "embed": None}
+    if old.get("endpoint"):
+        providers["local"] = {"kind": "openai", "url": str(old["endpoint"]).rstrip("/")}
+        models["main"] = {"provider": "local", "model": str(old.get("model") or ""), "context": 0}
+    # The Portal searched the conversation store with an embedder on :8090 unless told otherwise.
+    embedder = old.get("embedder", "http://127.0.0.1:8090/v1" if old.get("endpoint") else None)
+    if embedder:
+        providers["embed"] = {"kind": "openai", "url": str(embedder).rstrip("/")}
+        models["embed"] = {"provider": "embed"}
+    cfg["version"] = VERSION
+    cfg["providers"] = providers
+    cfg["models"] = models
+    agent = {}
+    if "budget" in old:
+        agent["budget"] = int(old.get("budget") or 0)
+    if old.get("maxTurns"):
+        agent["maxTurns"] = int(old["maxTurns"])
+    if isinstance(old.get("hands"), list):
+        agent["hands"] = [h for h in old["hands"] if h in HANDS]
+    if "temperature" in old:
+        agent["temperature"] = float(old["temperature"])
+    cfg["agent"] = agent
+    if isinstance(old.get("look"), dict):
+        cfg["tui"] = {"look": old["look"]}
+    return complete(cfg), True
+
+
+def validate(cfg: dict) -> list[str]:
+    """What is wrong with a version 2 config, in words a person can act on."""
+    problems: list[str] = []
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return ["providers must be an object of named providers"]
+    for name, p in providers.items():
+        if not isinstance(p, dict):
+            problems.append(f"provider {name} must be an object")
+            continue
+        if p.get("kind") not in KINDS:
+            problems.append(f"provider {name}: kind must be one of {', '.join(KINDS)}")
+        if p.get("kind") == "openai" and not p.get("url"):
+            problems.append(f"provider {name}: an openai provider needs a url")
+        if p.get("url") and urlsplit(str(p["url"])).scheme not in ("http", "https"):
+            problems.append(f"provider {name}: url must start with http:// or https://")
+        if p.get("kind") == "anthropic" and not p.get("key"):
+            problems.append(f"provider {name}: an anthropic provider needs a key (secret:NAME)")
+    models = cfg.get("models") or {}
+    for role in ROLES:
+        m = models.get(role)
+        if m is None:
+            continue
+        if not isinstance(m, dict):
+            problems.append(f"models.{role} must be an object or null")
+            continue
+        if m.get("provider") not in providers:
+            problems.append(f"models.{role}: no provider called {m.get('provider')!r}")
+        elif providers[m["provider"]].get("kind") == "anthropic" and role == "embed":
+            problems.append("models.embed: Anthropic has no embeddings; use an openai provider")
+        if role != "embed" and m.get("provider") in providers and not m.get("model") \
+                and providers[m["provider"]].get("kind") == "anthropic":
+            problems.append(f"models.{role}: name the model, such as claude-sonnet-5-5")
+        if m.get("context") not in (None, 0) and not (isinstance(m.get("context"), int) and m["context"] > 0):
+            problems.append(f"models.{role}.context must be a number of tokens, or 0 to ask the server")
+    agent = cfg.get("agent") or {}
+    if not isinstance(agent.get("budget"), int) or agent["budget"] < 0:
+        problems.append("agent.budget must be 0 (sized from the model) or a number of tokens")
+    if not isinstance(agent.get("maxTurns"), int) or agent["maxTurns"] < 1:
+        problems.append("agent.maxTurns must be 1 or more")
+    if not isinstance(agent.get("temperature"), (int, float)) or not 0 <= agent["temperature"] <= 2:
+        problems.append("agent.temperature must be between 0 and 2")
+    if not isinstance(agent.get("hands"), list) or any(h not in HANDS for h in agent["hands"]):
+        problems.append(f"agent.hands may hold only {', '.join(HANDS)}")
+    if agent.get("compaction") not in COMPACTION:
+        problems.append(f"agent.compaction must be one of {', '.join(COMPACTION)}")
+    portal = cfg.get("portal") or {}
+    if portal.get("lendModel") not in LEND:
+        problems.append(f"portal.lendModel must be one of {', '.join(LEND)}")
+    if not isinstance(portal.get("port"), int) or not 0 < portal["port"] < 65535:
+        problems.append("portal.port must be a port number")
+    return problems
+
+
+# ---- writing ----
+def save(cfg: dict, path: Path | None = None) -> None:
+    """Write the config whole or not at all, readable only by you."""
+    _private(path or config_file(), json.dumps(cfg, indent=1) + "\n")
+
+
+def _private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+# ---- secrets ----
+def secrets(path: Path | None = None) -> dict[str, str]:
+    try:
+        saved = json.loads((path or secrets_file()).read_text())
+    except (OSError, ValueError):
+        return {}
+    keys = saved.get("keys") if isinstance(saved, dict) else None
+    return {str(k): str(v) for k, v in (keys or {}).items()}
+
+
+def set_secret(name: str, value: str | None, path: Path | None = None) -> None:
+    """Keep a key under `name` (None removes it). The file is only ever 0600."""
+    path = path or secrets_file()
+    keys = secrets(path)
+    if value is None:
+        keys.pop(name, None)
+    else:
+        keys[name] = value
+    _private(path, json.dumps({"keys": keys}, indent=1) + "\n")
+
+
+def resolve(ref: str | None, path: Path | None = None) -> str | None:
+    """The key a reference names: secret:NAME, env:VAR, or the text itself."""
+    if not ref:
+        return None
+    ref = str(ref)
+    if ref.startswith("secret:"):
+        return secrets(path).get(ref.removeprefix("secret:")) or None
+    if ref.startswith("env:"):
+        return os.environ.get(ref.removeprefix("env:")) or None
+    return ref
+
+
+def is_reference(ref: str | None) -> bool:
+    return not ref or str(ref).startswith(("secret:", "env:"))
+
+
+# ---- what a role runs on ----
+def model_for(cfg: dict, role: str = "main") -> dict | None:
+    """The provider and model a role uses, as one dict (kind, url, key, model, context...),
+    the key resolved. The memory role falls back to main; None when the role has none."""
+    m = (cfg.get("models") or {}).get(role)
+    if m is None and role == "memory":
+        m = (cfg.get("models") or {}).get("main")
+    if not isinstance(m, dict):
+        return None
+    p = (cfg.get("providers") or {}).get(m.get("provider"))
+    if not isinstance(p, dict):
+        return None
+    out = {**p, **{k: v for k, v in m.items() if k != "provider"}, "name": m.get("provider")}
+    if out.get("kind") == "anthropic":
+        out["url"] = str(out.get("url") or ANTHROPIC_URL).rstrip("/")
+    out["key"] = resolve(p.get("key"))
+    out["keyRef"] = p.get("key")
+    return out
+
+
+def is_local(url: str | None) -> bool:
+    """A server on this machine (or a private address): nothing said to it leaves the house."""
+    import ipaddress
+
+    host = (urlsplit(url or "").hostname or "").lower()
+    if host == "localhost" or host.endswith((".local", ".ts.net")):  # this machine, the LAN, the tailnet
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")
+
+
+def signature(cfg: dict) -> str:
+    """Changes when anything an agent was started with changes (a worker then restarts)."""
+    agent_part = {k: cfg.get(k) for k in ("providers", "models", "agent")}
+    keys = {name: resolve(p.get("key")) for name, p in (cfg.get("providers") or {}).items()
+            if isinstance(p, dict)}
+    blob = json.dumps([agent_part, keys], sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+
+# ---- dotted paths, for `daex config get/set` ----
+def get_path(cfg: dict, dotted: str):
+    node = cfg
+    for part in dotted.split("."):
+        if not isinstance(node, dict) or part not in node:
+            raise KeyError(dotted)
+        node = node[part]
+    return node
+
+
+def set_path(cfg: dict, dotted: str, value) -> None:
+    parts = dotted.split(".")
+    node = cfg
+    for part in parts[:-1]:
+        if not isinstance(node.get(part), dict):
+            node[part] = {}
+        node = node[part]
+    if value is _UNSET:
+        node.pop(parts[-1], None)
+    else:
+        node[parts[-1]] = value
+
+
+_UNSET = object()
+
+
+def unset_path(cfg: dict, dotted: str) -> None:
+    set_path(cfg, dotted, _UNSET)
+
+
+def parse_value(text: str):
+    """A value typed on the command line: JSON when it is JSON (3, true, null, [..]), else text."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def shown(cfg: dict) -> dict:
+    """The config to print: keys written into it are hidden (references are not secret)."""
+    out = copy.deepcopy(cfg)
+    for p in (out.get("providers") or {}).values():
+        if isinstance(p, dict) and p.get("key") and not is_reference(p["key"]):
+            p["key"] = "••••" + str(p["key"])[-4:]
+    return out

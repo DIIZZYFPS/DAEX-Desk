@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://daex.local/schema/v1/config.json",
+  "title": "DAEX config, version 2 (~/.config/daex/config.json)",
+  "description": "Read by the Portal, its agents, the daex command and the TUI. daexconfig.py fills in defaults and migrates version 1; keys not named here are kept.",
+  "type": "object",
+  "required": ["version", "providers", "models"],
+  "properties": {
+    "version": { "const": 2 },
+    "you": { "type": "string", "description": "what Icarus calls you" },
+    "root": { "type": "string", "description": "the setup's folder; always one of the projects" },
+    "providers": {
+      "type": "object",
+      "description": "named model servers; models.* refer to them by name",
+      "additionalProperties": { "$ref": "#/$defs/provider" }
+    },
+    "models": {
+      "type": "object",
+      "properties": {
+        "main": { "$ref": "#/$defs/modelOrNull", "description": "answers and uses the tools" },
+        "memory": { "$ref": "#/$defs/modelOrNull", "description": "summaries when agent.compaction is summary; null: main" },
+        "embed": { "$ref": "#/$defs/modelOrNull", "description": "vectors for recall; null: keyword search only" }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "properties": {
+        "budget": { "type": "integer", "minimum": 0, "description": "context budget in tokens; 0 sizes it from the model" },
+        "maxTurns": { "type": "integer", "minimum": 1 },
+        "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+        "hands": { "type": "array", "items": { "enum": ["read", "write", "run"] }, "uniqueItems": true },
+        "compaction": { "enum": ["extractive", "summary"] }
+      }
+    },
+    "portal": {
+      "type": "object",
+      "properties": {
+        "port": { "type": "integer", "minimum": 1, "maximum": 65534 },
+        "lendModel": { "enum": ["local", "any", "off"], "description": "lend the main model to paired devices: only a model on this machine or network, any (spends your API key), or never" },
+        "localOnly": { "type": "boolean", "description": "do not listen on Tailscale" }
+      }
+    },
+    "tui": { "type": "object" }
+  },
+  "$defs": {
+    "provider": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["openai", "anthropic"] },
+        "url": { "type": "string", "pattern": "^https?://", "description": "the /v1 base for openai; https://api.anthropic.com by default for anthropic" },
+        "key": { "type": "string", "description": "secret:NAME (secrets.json), env:VAR, or the key itself (not advised)" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "sendReasoning": { "type": "boolean", "description": "send reasoning_content back (llama.cpp templates); default: only to servers on this machine or network" }
+      },
+      "if": { "properties": { "kind": { "const": "openai" } } },
+      "then": { "required": ["kind", "url"] },
+      "else": { "required": ["kind", "key"] }
+    },
+    "model": {
+      "type": "object",
+      "required": ["provider"],
+      "properties": {
+        "provider": { "type": "string" },
+        "model": { "type": "string" },
+        "context": { "type": "integer", "minimum": 0, "description": "the model's context in tokens; 0 asks the server or uses what is known of the model" },
+        "maxOutput": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "modelOrNull": { "oneOf": [{ "$ref": "#/$defs/model" }, { "type": "null" }] }
+  }
+}

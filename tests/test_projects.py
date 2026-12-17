@@ -126,6 +126,18 @@ class WorkerProjectsTest(unittest.TestCase):
         self.bridge.send("project.open", project="/etc")
         self.assertIn("not one of your projects", self.bridge.until(of("error"))["data"]["message"])
 
+    def test_a_client_closing_what_the_agent_closed_is_still_answered(self):
+        # A client that missed the agent's change (it was away) still learns what is open.
+        self.bridge.send("project.open", project="proj")
+        self.bridge.until(of("session.project", project="proj"))
+        self.model.script = [reply(calls=[("open_project", {"name": "none"})]), reply("Closed.")]
+        self.bridge.send("message.user", ref=1, text="close it")
+        self.assertEqual(self.bridge.until(of("session.project"))["data"]["by"], "agent")
+        self.bridge.until(of("message.final"))
+        self.bridge.send("project.open", project=None, by="local")
+        again = self.bridge.until(of("session.project"))["data"]
+        self.assertEqual((again["project"], again["by"]), (None, "local"))
+
 
 class PairingTest(unittest.TestCase):
     def test_knocks_are_kept_once_denied_ones_rest_and_quiet_ones_go(self):

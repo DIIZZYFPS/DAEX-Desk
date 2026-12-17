@@ -1,6 +1,17 @@
 # DAEX-Desk
 
-A small, provider-agnostic agent harness for a local OpenAI-compatible model.
+A small agent harness for any model: a local OpenAI-compatible server (llama.cpp, Ollama, vLLM,
+LM Studio), a hosted one (OpenAI, OpenRouter, Groq), or Claude through Anthropic's own API.
+
+```sh
+./install.sh                 # once: checks what it needs, puts `daex` on your PATH, runs daex update
+daex                         # the TUI: setup on the first run, then the chat
+daex update                  # after a change: tests, build, restart the Portal on it
+daex doctor                  # what is wrong, and how to fix it
+```
+
+The config (`~/.config/daex/config.json`: providers, which model does what, keys kept in
+`secrets.json`) and the `daex` command are in [docs/config.md](docs/config.md).
 
 - `harness.py`: the agent loop and `Memory`, which keeps the history under a token budget
   sized from the model (`size_budget`) and compacts it when full
@@ -17,14 +28,21 @@ A small, provider-agnostic agent harness for a local OpenAI-compatible model.
 - `gate.py`: execution gating: every change or command is shown as a diff or command and waits
   for an approval from the TUI or the phone, unless the policy in `~/.config/daex/approvals.json`
   allows or forbids it; `python -m portal approvals` lists who approved what
-- `client.py`: client for the local server at `127.0.0.1:8080`
+- `daexconfig.py`, `schema/v1/config.json`: the one config, read by everything (the TUI reads
+  the same file); version 1 configs are migrated
+- `providers.py`: the model clients: `openai` (any OpenAI-compatible server) and `anthropic`
+  (the Messages API, with prompt caching and thinking kept across tool calls), with retries,
+  usage counting and errors that say what to fix
+- `daexcli.py`, `bin/daex`: the `daex` command (`update`, `doctor`, `config`, the TUI)
+- `client.py`: the old single-endpoint client, kept for scripts; it uses `providers.py`
 - `tui/`: the terminal interface (Bun and OpenTUI); see `tui/README.md`
 - `portal/`: the agent as a service (ADR-0003) that the TUI and the phone connect to:
   `python -m portal serve`. Sessions several clients follow, an event log to catch up from,
   a local token for this machine and Tailscale device records for others; a device that
   asks to connect is shown in the TUI, which lets it in with a key. Paired devices can also use the
-  desktop's model for their own harness (`portal/model.py`, on the next port). `python -m portal unit`
-  prints a systemd user unit. How a client connects: [docs/portal.md](docs/portal.md)
+  desktop's model for their own harness (`portal/model.py`, on the next port). `daex update`
+  installs it as a systemd user unit. It applies config changes as they are saved, restarting
+  a session's agent between turns. How a client connects: [docs/portal.md](docs/portal.md)
 - `agent_stdio.py`: one session's agent, run by the Portal; speaks the event protocol on stdin
   and stdout
 - `events.py`, `schema/v1/events.json`: the event protocol (ADR-0003): envelope and event types

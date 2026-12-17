@@ -15,6 +15,11 @@ const env = (type: string, data: object, id = 1): Envelope => ({
 describe("translation", () => {
   test("each core event becomes the engine's event", () => {
     expect(toAgentEvent(env("hello", { restored: 4 }))).toEqual({ event: { type: "ready", restored: 4 } })
+    const model = { provider: "anthropic", kind: "anthropic", model: "claude-sonnet-5-5", local: false }
+    expect(toAgentEvent(env("hello", { restored: 0, model }))).toEqual({ event: { type: "ready", restored: 0, model } })
+    const usage = { input: 1200, cached: 900, output: 40 }
+    expect(toAgentEvent(env("status", { turn: 1, kind: "context", text: "", context: { tokens: 10, budget: 100, high: 0.8, trims: 0, usage } })))
+      .toEqual({ event: { type: "context", tokens: 10, budget: 100, high: 0.8, trims: 0, usage } })
     expect(toAgentEvent(env("approval.request", { id: "a_1", turn: 2, tool: "edit_file", summary: "edit x.py", detail: "-a\n+b", risk: "write", project: "/p", expires: "2026-12-17T00:00:00Z" })))
       .toEqual({ event: { type: "approval", id: "a_1", tool: "edit_file", summary: "edit x.py", detail: "-a\n+b", risk: "write", expires: "2026-12-17T00:00:00Z" } })
     expect(toAgentEvent(env("session.project", { project: "icarus", root: "/p/icarus", by: "agent" })))
@@ -77,6 +82,9 @@ describe("connector and Portal", () => {
     process.env.XDG_STATE_HOME = join(dir, "state")
     process.env.DAEX_PORTAL_PORT = String(20_000 + Math.floor(Math.random() * 20_000))
     agentMod = await import("../src/agent")
+    // The agent's model is the config's: the Portal reads the file the TUI writes.
+    const { saveConfig } = await import("../src/config")
+    saveConfig(testConfig(), join(dir, "config/daex/config.json"))
   })
   afterAll(() => {
     if (agentMod?.startedPortal) process.kill(agentMod.startedPortal, "SIGTERM")
@@ -84,12 +92,17 @@ describe("connector and Portal", () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
+  function testConfig(): Config {
+    return {
+      you: "tester", endpoint: `http://127.0.0.1:${server.port}/v1`, model: "fake", provider: "local", kind: "openai",
+      root: join(dir, "project"), budget: 16_000, maxTurns: 5, hands: ["read"],
+      look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
+    }
+  }
+
   function connect(cursor = false) {
     const seen: AgentEvent[] = []
-    const cfg: Config = {
-      you: "tester", endpoint: `http://127.0.0.1:${server.port}/v1`, model: "fake", root: join(dir, "project"),
-      budget: 16_000, maxTurns: 5, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
-    }
+    const cfg = testConfig()
     const conn = new agentMod.AgentConnector(cfg, (e) => seen.push(e), { cursor })
     const until = async (test: (e: AgentEvent) => boolean, ms = 15_000) => {
       const end = Date.now() + ms
@@ -107,7 +120,7 @@ describe("connector and Portal", () => {
   test("starts the Portal, then a question and its reply", async () => {
     const { conn, until, type } = connect()
     await conn.start()
-    expect(await until(type("ready"))).toEqual({ type: "ready", restored: 0, budget: 16_000 })
+    expect(await until(type("ready"))).toMatchObject({ type: "ready", restored: 0, budget: 16_000, project: "project" }) // the open project comes with it
     expect(agentMod.startedPortal).toBeGreaterThan(0)
     script.push({ delay: 0, text: "Hello back." })
     await conn.ask("hi")

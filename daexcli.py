@@ -1,0 +1,1109 @@
+"""daex: the one command for DAEX on this machine.
+
+    daex                         the TUI (any folder: it is launched from this checkout)
+    daex ask "question"          one answer in the terminal, with the config's model
+    daex config ...              show, get, set, edit the config, its providers and keys
+    daex update [--pull]         rebuild, test and restart the Portal on this checkout's code
+    daex doctor [--fix] [--live] what is wrong, and how to fix it
+    daex portal ...              the Portal's own commands (python -m portal ...)
+    daex install                 put `daex` on your PATH (~/.local/bin)
+
+It runs from the checkout it lives in, so a change you make there is what `daex update` applies.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO))
+
+import daexconfig  # noqa: E402
+
+# ---------- output ----------
+TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(code: str, text: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if TTY else text
+
+
+def ok(text: str) -> None:
+    print(f"  {_c('32', '✓')} {text}")
+
+
+def warn(text: str, fix: str = "") -> None:
+    print(f"  {_c('33', '!')} {text}" + (f"\n      {_c('2', fix)}" if fix else ""))
+
+
+def bad(text: str, fix: str = "") -> None:
+    print(f"  {_c('31', '✗')} {text}" + (f"\n      {_c('2', fix)}" if fix else ""))
+
+
+def head(text: str) -> None:
+    print(_c("1", text))
+
+
+def die(text: str, code: int = 1) -> int:
+    print(f"daex: {text}", file=sys.stderr)
+    return code
+
+
+# ---------- daex config ----------
+PRESETS = {  # what `provider add` fills in when only a kind or a well-known name is given
+    "anthropic": {"kind": "anthropic"},
+    "openai": {"kind": "openai", "url": "https://api.openai.com/v1"},
+    "openrouter": {"kind": "openai", "url": "https://openrouter.ai/api/v1"},
+    "groq": {"kind": "openai", "url": "https://api.groq.com/openai/v1"},
+    "ollama": {"kind": "openai", "url": "http://127.0.0.1:11434/v1"},
+    "llamacpp": {"kind": "openai", "url": "http://127.0.0.1:8080/v1"},
+    "lmstudio": {"kind": "openai", "url": "http://127.0.0.1:1234/v1"},
+}
+
+
+def config_cmd(args) -> int:
+    action = args.action or "show"
+    path = daexconfig.config_file()
+    if action == "path":
+        print(path)
+        return 0
+    cfg, problems = daexconfig.read()
+    if action == "show":
+        if getattr(args, "json", False):
+            print(json.dumps(daexconfig.shown(cfg), indent=1))
+            return 0
+        _summary(cfg, path)
+        for p in problems:
+            bad(p)
+        return 1 if problems else 0
+    if action == "get":
+        try:
+            value = daexconfig.get_path(daexconfig.shown(cfg), args.key)
+        except KeyError:
+            return die(f"{args.key} is not set")
+        print(value if isinstance(value, str) else json.dumps(value, indent=1))
+        return 0
+    if action in ("set", "unset"):
+        if args.key.split(".")[0] == "version":
+            return die("the version is the program's to change (daex config migrate)")
+        if action == "set":
+            daexconfig.set_path(cfg, args.key, daexconfig.parse_value(args.value))
+        else:
+            daexconfig.unset_path(cfg, args.key)
+        return _save_checked(cfg)
+    if action == "migrate":
+        return migrate_config(verbose=True)
+    if action == "edit":
+        return edit_config()
+    if action == "use":
+        return use_model(cfg, args)
+    if action == "provider":
+        return provider_cmd(cfg, args)
+    if action == "key":
+        return key_cmd(args)
+    return die(f"unknown config action {action}")
+
+
+def _summary(cfg: dict, path: Path) -> None:
+    head(f"config  {_tilde(path)}" + ("" if path.exists() else "  (not written yet: defaults)"))
+    for role in daexconfig.ROLES:
+        m = daexconfig.model_for(cfg, role)
+        explicit = (cfg.get("models") or {}).get(role)
+        if m is None:
+            print(f"  {role:<7} {_c('2', 'none' if role != 'embed' else 'none: recall searches by keyword')}")
+            continue
+        where = m.get("url") or ""
+        local = "this machine/network" if daexconfig.is_local(where) else _c("33", "hosted: the conversation is sent there")
+        key = ""
+        if m.get("keyRef"):
+            key = f", key {m['keyRef']}" + ("" if m.get("key") else _c("31", " (missing)"))
+        same = "  (= main)" if role == "memory" and explicit is None else ""
+        print(f"  {role:<7} {m.get('model') or '(the server’s)'} on {m['name']} ({m['kind']}, {where}{key}){same}  {_c('2', local)}")
+    a = cfg["agent"]
+    print(f"  agent   budget {a['budget'] or 'auto'}, {a['maxTurns']} turns, hands {', '.join(a['hands'])}, "
+          f"temperature {a['temperature']}, compaction {a['compaction']}")
+    p = cfg["portal"]
+    print(f"  portal  port {p['port']}, lends its model: {p['lendModel']}" + (", local only" if p.get("localOnly") else ""))
+    names = sorted((cfg.get("providers") or {}).keys())
+    print(f"  providers: {', '.join(names) or 'none'}   (daex config provider list)")
+
+
+def _save_checked(cfg: dict) -> int:
+    problems = daexconfig.validate(cfg)
+    if problems:
+        for p in problems:
+            bad(p)
+        return die("not saved: the config would not be valid")
+    daexconfig.save(cfg)
+    ok(f"saved {_tilde(daexconfig.config_file())} (the Portal applies it within seconds)")
+    return 0
+
+
+def migrate_config(verbose: bool = False) -> int:
+    path = daexconfig.config_file()
+    try:
+        raw = json.loads(path.read_text())
+    except FileNotFoundError:
+        if verbose:
+            ok("no config yet: setup in the TUI writes one")
+        return 0
+    except (OSError, ValueError) as exc:
+        return die(f"{path} cannot be read: {exc}")
+    cfg, changed = daexconfig.migrate(raw)
+    if not changed or raw.get("version") == daexconfig.VERSION:
+        if verbose:
+            ok(f"the config is version {daexconfig.VERSION} already")
+        if changed:  # only defaults were missing: no need to write them in
+            pass
+        return 0
+    backup = path.with_name(f"config.v{raw.get('version', 1)}.json.bak")
+    shutil.copy2(path, backup)
+    os.chmod(backup, 0o600)
+    daexconfig.save(cfg)
+    ok(f"config moved to version {daexconfig.VERSION}; the old one is in {_tilde(backup)}")
+    return 0
+
+
+def edit_config() -> int:
+    path = daexconfig.config_file()
+    if not path.exists():
+        daexconfig.save(daexconfig.load())
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+    while True:
+        subprocess.call([*editor.split(), str(path)])
+        cfg, problems = daexconfig.read()
+        if not problems:
+            ok("the config is valid; the Portal applies it within seconds")
+            return 0
+        for p in problems:
+            bad(p)
+        if not sys.stdin.isatty() or input("  edit again? [Y/n] ").strip().lower() == "n":
+            return 1
+
+
+def use_model(cfg: dict, args) -> int:
+    providers = cfg.get("providers") or {}
+    if args.provider not in providers:
+        return die(f"no provider called {args.provider} (daex config provider list)")
+    role = args.role
+    was = (cfg.get("models") or {}).get(role) or {}
+    entry = {"provider": args.provider}
+    if was.get("provider") == args.provider:  # the same server: keep what it was told
+        entry.update({k: v for k, v in was.items() if k in ("model", "context", "maxOutput")})
+    if args.model:
+        entry["model"] = args.model
+    if args.context:
+        entry["context"] = args.context
+    cfg["models"][role] = entry
+    return _save_checked(cfg)
+
+
+def provider_cmd(cfg: dict, args) -> int:
+    sub = args.paction or "list"
+    providers = cfg.setdefault("providers", {})
+    if sub == "list":
+        if not providers:
+            print("no providers: daex config provider add NAME")
+        for name, p in sorted(providers.items()):
+            key = p.get("key")
+            state = ""
+            if key:
+                state = " key " + (key if daexconfig.is_reference(key) else "(written in the config)")
+                state += "" if daexconfig.resolve(key) else _c("31", " missing")
+            uses = [r for r in daexconfig.ROLES if ((cfg.get("models") or {}).get(r) or {}).get("provider") == name]
+            print(f"  {name:<12} {p.get('kind'):<9} {p.get('url') or daexconfig.ANTHROPIC_URL}{state}"
+                  + (f"  ({', '.join(uses)})" if uses else ""))
+        return 0
+    if sub == "add":
+        name = args.name
+        preset = PRESETS.get(args.kind or name, {}) if not args.url or not args.kind else {}
+        entry = {**providers.get(name, {}), **preset}
+        if args.kind:
+            entry["kind"] = args.kind
+        if args.url:
+            entry["url"] = args.url.rstrip("/")
+        if not entry.get("kind"):
+            return die(f"say what {name} is: --kind openai --url URL, or --kind anthropic "
+                       f"(known names: {', '.join(PRESETS)})")
+        if args.key_env:
+            entry["key"] = f"env:{args.key_env}"
+        elif args.key or (entry["kind"] == "anthropic" and not entry.get("key")) or args.ask_key:
+            value = args.key if args.key and args.key != "-" else _read_key(name)
+            if value:
+                daexconfig.set_secret(name, value)
+                entry["key"] = f"secret:{name}"
+        providers[name] = entry
+        if args.use:
+            cfg["models"][args.use] = {"provider": name, **({"model": args.model} if args.model else {})}
+        elif args.model:
+            cfg["models"]["main"] = {"provider": name, "model": args.model}
+        return _save_checked(cfg)
+    if sub == "remove":
+        if args.name not in providers:
+            return die(f"no provider called {args.name}")
+        users = [r for r in daexconfig.ROLES if ((cfg.get("models") or {}).get(r) or {}).get("provider") == args.name]
+        if users and not args.force:
+            return die(f"{args.name} runs {', '.join(users)}: choose another first (daex config use), or --force")
+        for r in users:
+            cfg["models"][r] = None
+        ref = providers.pop(args.name).get("key")
+        if ref and str(ref) == f"secret:{args.name}":
+            daexconfig.set_secret(args.name, None)
+        return _save_checked(cfg)
+    if sub == "test":
+        return provider_test(cfg, args.name, args.live, args.model)
+    return die(f"unknown provider action {sub}")
+
+
+def _read_key(name: str) -> str:
+    if sys.stdin.isatty():
+        return getpass.getpass(f"  {name} API key (kept in {_tilde(daexconfig.secrets_file())}): ").strip()
+    return sys.stdin.readline().strip()
+
+
+def key_cmd(args) -> int:
+    if args.kaction == "set":
+        value = _read_key(args.name)
+        if not value:
+            return die("no key given")
+        daexconfig.set_secret(args.name, value)
+        ok(f"kept as secret:{args.name} in {_tilde(daexconfig.secrets_file())}")
+        return 0
+    if args.kaction == "remove":
+        daexconfig.set_secret(args.name, None)
+        ok(f"secret:{args.name} removed")
+        return 0
+    for name in sorted(daexconfig.secrets()):
+        print(f"  secret:{name}")
+    return 0
+
+
+def provider_test(cfg: dict, name: str | None, live: bool, model: str | None = None) -> int:
+    """Reach a provider: list its models (free), and with --live ask one tiny question with a
+    tool, as the agent does (a hosted provider charges for it)."""
+    import providers as prov
+
+    names = [name] if name else [m.get("provider") for m in (cfg.get("models") or {}).values() if m]
+    failed = 0
+    for n in dict.fromkeys(names):
+        p = (cfg.get("providers") or {}).get(n)
+        if p is None:
+            bad(f"no provider called {n}")
+            failed += 1
+            continue
+        role = next((r for r in daexconfig.ROLES if ((cfg.get("models") or {}).get(r) or {}).get("provider") == n), None)
+        spec = daexconfig.model_for(cfg, role) if role else {**p, "name": n, "key": daexconfig.resolve(p.get("key"))}
+        if model:
+            spec["model"] = model
+        failed += _test_one(prov, n, spec, live and role != "embed")
+    return 1 if failed else 0
+
+
+def _test_one(prov, name: str, spec: dict, live: bool) -> int:
+    try:
+        provider = prov.make(spec)
+    except prov.ProviderError as exc:
+        bad(f"{name}: {exc}")
+        return 1
+    if spec.get("keyRef") and not spec.get("key"):
+        bad(f"{name}: its key {spec['keyRef']} is not there", f"daex config key set {name}")
+        return 1
+    try:
+        listed = provider.models()
+        ok(f"{name}: reachable, {len(listed)} model(s)" + (f", {provider.model} among them" if provider.model in listed else ""))
+        if provider.model and listed and provider.model not in listed and not provider.local:
+            warn(f"{name}: {provider.model} is not in its list", "check the name: daex config provider test --model NAME")
+    except prov.ProviderError as exc:
+        (warn if exc.kind not in ("auth",) else bad)(f"{name}: {exc}")
+        if exc.kind == "auth":
+            return 1
+    if not live:
+        return 0
+    tool = {"type": "function", "function": {"name": "get_time", "description": "The time now.",
+                                             "parameters": {"type": "object", "properties": {}}}}
+    try:
+        reply = provider.chat([{"role": "system", "content": "Call get_time, then say the time."},
+                               {"role": "user", "content": "What time is it?"}], [tool],
+                              temperature=None if provider.kind == "anthropic" else 0.2, max_tokens=256)
+    except prov.ProviderError as exc:
+        bad(f"{name}: a question failed: {exc}")
+        return 1
+    if reply.tool_calls:
+        ok(f"{name}: answered and called a tool ({reply.prompt_tokens} tokens in, {reply.completion_tokens} out)")
+    else:
+        warn(f"{name}: answered but did not call the tool: the agent needs tool calling",
+             "pick a model that supports tools (function calling)")
+    return 0
+
+
+def _tilde(p: Path | str) -> str:
+    s, home = str(p), str(Path.home())
+    return "~" + s[len(home):] if s == home or s.startswith(home + "/") else s
+
+
+# ---------- the parser ----------
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="daex", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+
+    cfg = sub.add_parser("config", help="show and change the config")
+    csub = cfg.add_subparsers(dest="action")
+    show = csub.add_parser("show")
+    show.add_argument("--json", action="store_true", help="the whole config (keys hidden)")
+    csub.add_parser("path")
+    get = csub.add_parser("get")
+    get.add_argument("key", help="a dotted path, like agent.maxTurns")
+    st = csub.add_parser("set")
+    st.add_argument("key")
+    st.add_argument("value", help="JSON (3, true, null, [..], {..}) or text")
+    un = csub.add_parser("unset")
+    un.add_argument("key")
+    csub.add_parser("edit", help="open it in $EDITOR, and check it")
+    csub.add_parser("migrate", help="write an older config as version 2 (a backup is kept)")
+    use = csub.add_parser("use", help="run a role on a provider's model")
+    use.add_argument("provider")
+    use.add_argument("model", nargs="?")
+    use.add_argument("--role", choices=daexconfig.ROLES, default="main")
+    use.add_argument("--context", type=int, help="the model's context in tokens, if the server does not say")
+    prov = csub.add_parser("provider", help="the model servers")
+    psub = prov.add_subparsers(dest="paction")
+    psub.add_parser("list")
+    add = psub.add_parser("add", help=f"add or change one; known names: {', '.join(PRESETS)}")
+    add.add_argument("name")
+    add.add_argument("--kind", choices=daexconfig.KINDS)
+    add.add_argument("--url")
+    add.add_argument("--key", help="the key; '-' or nothing reads it without echoing (kept in secrets.json)")
+    add.add_argument("--ask-key", action="store_true", help="ask for a key")
+    add.add_argument("--key-env", help="read the key from this environment variable instead")
+    add.add_argument("--model", help="make it the main model, with this model")
+    add.add_argument("--use", choices=daexconfig.ROLES, help="run this role on it")
+    rm = psub.add_parser("remove")
+    rm.add_argument("name")
+    rm.add_argument("--force", action="store_true")
+    test = psub.add_parser("test", help="reach it; --live also asks one tiny question (costs tokens)")
+    test.add_argument("name", nargs="?")
+    test.add_argument("--live", action="store_true")
+    test.add_argument("--model")
+    key = csub.add_parser("key", help="keys in secrets.json")
+    ksub = key.add_subparsers(dest="kaction")
+    ksub.add_parser("list")
+    kset = ksub.add_parser("set")
+    kset.add_argument("name")
+    krm = ksub.add_parser("remove")
+    krm.add_argument("name")
+    up = sub.add_parser("update", help="apply this checkout: rebuild, test, restart the Portal")
+    up.add_argument("--pull", action="store_true", help="git pull --ff-only first (the tree must be clean)")
+    up.add_argument("--skip-tests", action="store_true")
+    up.add_argument("--no-build", action="store_true", help="leave the TUI binary as it is")
+    up.add_argument("--wait", type=int, default=120,
+                    help="seconds to wait for a running answer or approval before restarting")
+    up.add_argument("--force", action="store_true", help="restart even if an answer is running")
+    up.add_argument("--no-unit", action="store_true", help="do not install the systemd unit")
+
+    doc = sub.add_parser("doctor", help="check everything; say how to fix what is wrong")
+    doc.add_argument("--fix", action="store_true", help="fix what is safe to fix")
+    doc.add_argument("--live", action="store_true",
+                     help="ask hosted models one tiny question too (costs tokens); local ones are always asked")
+
+    sub.add_parser("install", help="put daex on your PATH (~/.local/bin/daex)")
+    sub.add_parser("restart", help="restart the Portal (after any running answer)")
+    sub.add_parser("status", help="the Portal: running, its code, its sessions")
+    return ap
+
+
+# ---------- the Portal: where, what it runs, starting and stopping ----------
+UNIT_NAME = "daex-portal.service"
+
+
+def portal_port() -> int:
+    if os.environ.get("DAEX_PORTAL_PORT"):
+        return int(os.environ["DAEX_PORTAL_PORT"])
+    return int(daexconfig.load()["portal"].get("port") or 8795)
+
+
+def health(port: int | None = None, timeout: float = 2.0) -> dict | None:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port or portal_port()}/v1/health", timeout=timeout) as r:
+            return json.load(r)
+    except (OSError, ValueError):
+        return None
+
+
+def checkout_code() -> str:
+    """The same hash the Portal reports for the code it started from (portal.server.code_hash)."""
+    import hashlib
+    h = hashlib.sha256()
+    for path in sorted([*REPO.glob("*.py"), *(REPO / "portal").glob("*.py"), REPO / "schema/v1/events.json"]):
+        try:
+            h.update(path.name.encode() + b"\0" + path.read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
+
+
+def git(*args: str) -> str:
+    try:
+        return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def systemd() -> dict:
+    """The Portal's user unit: whether systemd runs here, the unit is installed, and its process."""
+    state = {"systemd": False, "installed": False, "active": False, "pid": None,
+             "path": Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user" / UNIT_NAME}
+    if not shutil.which("systemctl"):
+        return state
+    try:
+        out = subprocess.run(["systemctl", "--user", "show", UNIT_NAME, "-p", "LoadState,ActiveState,MainPID"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return state
+    if out.returncode != 0:
+        return state
+    props = dict(line.split("=", 1) for line in out.stdout.splitlines() if "=" in line)
+    state["systemd"] = True
+    state["installed"] = props.get("LoadState") == "loaded"
+    state["active"] = props.get("ActiveState") == "active"
+    state["pid"] = int(props.get("MainPID") or 0) or None
+    return state
+
+
+def unit_text() -> str:
+    from portal.__main__ import UNIT
+    return UNIT.format(repo=REPO, python=sys.executable)
+
+
+def install_unit() -> bool:
+    unit = systemd()
+    if not unit["systemd"]:
+        warn("systemd is not here: the Portal runs as a process of its own", "it is started by daex or the TUI when needed")
+        return False
+    path = unit["path"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(unit_text())
+    for cmd in (["daemon-reload"], ["enable", UNIT_NAME]):
+        subprocess.run(["systemctl", "--user", *cmd], capture_output=True, timeout=30)
+    ok(f"the Portal is a systemd user unit now ({_tilde(path)}): it starts at login, and restarts if it fails")
+    return True
+
+
+def _wait_for(test, seconds: float) -> bool:
+    import time
+    end = time.time() + seconds
+    while time.time() < end:
+        if test():
+            return True
+        time.sleep(0.25)
+    return test()
+
+
+def listener_pid(port: int) -> int | None:
+    """The process listening on this port on 127.0.0.1: for a Portal too old to say its pid."""
+    try:
+        inodes = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            for line in Path(table).read_text().splitlines()[1:]:
+                parts = line.split()
+                if parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:  # LISTEN
+                    inodes.add(parts[9])
+        for proc in Path("/proc").iterdir():
+            if not proc.name.isdigit():
+                continue
+            try:
+                for fd in (proc / "fd").iterdir():
+                    link = os.readlink(fd)
+                    if link.startswith("socket:[") and link[8:-1] in inodes:
+                        return int(proc.name)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    out = _run(["lsof", "-t", f"-iTCP:{port}", "-sTCP:LISTEN"])[1].split()
+    return int(out[0]) if out and out[0].isdigit() else None
+
+
+def stop_pid(pid: int) -> None:
+    import signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    if not _wait_for(lambda: not _alive(pid), 10):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+_started: list = []  # Portals started here: they outlive this command, on purpose
+
+
+def start_portal(port: int) -> bool:
+    """Start the Portal: through its unit when it has one, else as a process of its own."""
+    unit = systemd()
+    if unit["installed"] and not os.environ.get("DAEX_PORTAL_PORT"):
+        subprocess.run(["systemctl", "--user", "restart", UNIT_NAME], capture_output=True, timeout=30)
+    else:
+        from portal.config import state_dir
+        state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(state_dir() / "portal.log", "a") as log:  # the Portal keeps its own copy
+            _started.append(subprocess.Popen(
+                [sys.executable, "-m", "portal", "serve", "--port", str(port)], cwd=REPO,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}))
+    return _wait_for(lambda: health(port) is not None, 20)
+
+
+def wait_idle(port: int, wait: int, force: bool) -> bool:
+    """Wait for answers and approvals in progress to finish: a restart would cut them."""
+    import time
+    h = health(port)
+    if not h or force or (not h.get("busy") and not h.get("approvals")):
+        return True
+    print(f"  … the Portal is answering ({h.get('busy', 0)} turn(s), {h.get('approvals', 0)} approval(s) waiting); "
+          f"waiting up to {wait}s")
+    end = time.time() + wait
+    while time.time() < end:
+        time.sleep(1)
+        h = health(port)
+        if not h or (not h.get("busy") and not h.get("approvals")):
+            return True
+    if sys.stdin.isatty() and input("  still busy: restart anyway, cutting it short? [y/N] ").strip().lower() == "y":
+        return True
+    return False
+
+
+def restart_portal(port: int, wait: int = 120, force: bool = False) -> int:
+    """Restart the Portal on this checkout's code, after anything running, and check it did."""
+    before = health(port)
+    if before and not wait_idle(port, wait, force):
+        return die("not restarted: an answer is still running (--force to cut it, --wait N to wait longer)")
+    unit = systemd()
+    old_pid = (before.get("pid") or listener_pid(port)) if before else None
+    if old_pid and (not unit["installed"] or old_pid != unit["pid"]):
+        stop_pid(int(old_pid))  # a Portal the unit did not start: it would hold the port
+        if not _wait_for(lambda: health(port) is None, 10):
+            return die(f"the old Portal (pid {old_pid}) did not stop")
+    if not start_portal(port):
+        return die(f"the Portal did not come back on port {port}; see ~/.local/state/daex/portal.log "
+                   f"or journalctl --user -u {UNIT_NAME}")
+    after = health(port) or {}
+    if old_pid and after.get("pid") == old_pid:
+        return die("the Portal did not restart (the same process answers)")
+    if after.get("code") != checkout_code():
+        warn("the Portal answers, but not with this checkout's code", "daex doctor says more")
+        return 1
+    ok(f"the Portal runs this checkout now (pid {after.get('pid')}, {(after.get('commit') or '')[:7]}"
+       + (" with uncommitted changes" if after.get("dirty") else "") + ")")
+    return 0
+
+
+# ---------- daex update ----------
+def bun() -> str | None:
+    return shutil.which("bun") or (str(Path.home() / ".bun/bin/bun") if (Path.home() / ".bun/bin/bun").exists() else None)
+
+
+def _step(name: str) -> None:
+    print(_c("1", f"\n{name}"))
+
+
+def _run(cmd: list[str], cwd: Path = REPO, quiet: bool = False, timeout: int = 900) -> tuple[int, str]:
+    try:
+        out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    except subprocess.TimeoutExpired:
+        return 1, f"{' '.join(cmd)} took longer than {timeout}s"
+    except OSError as exc:
+        return 1, str(exc)
+    return out.returncode, (out.stdout + out.stderr)
+
+
+def _stamp_file() -> Path:
+    from portal.config import state_dir
+    return state_dir() / "update.json"
+
+
+def update_cmd(args) -> int:
+    import hashlib
+    import time
+    started = time.time()
+    port = portal_port()
+    head(f"daex update  {_tilde(REPO)}")
+
+    if args.pull:
+        _step("pull")
+        if git("status", "--porcelain", "--untracked-files=no"):
+            return die("the checkout has uncommitted changes: commit or stash them, or update without --pull")
+        code, out = _run(["git", "pull", "--ff-only"])
+        if code:
+            return die(f"git pull failed:\n{out}")
+        ok(out.strip().splitlines()[-1] if out.strip() else "up to date")
+
+    _step("config")
+    if migrate_config():
+        return 1
+    cfg, problems = daexconfig.read()
+    for p in problems:
+        bad(p)
+    if problems:
+        return die("fix the config first (daex config edit), then update again")
+    ok("the config is valid" if daexconfig.config_file().exists() else "no config yet: the TUI's setup writes one (run daex)")
+
+    _step("dependencies")
+    try:
+        import websockets  # noqa: F401
+        ok("python: websockets is there")
+    except ImportError:
+        return die(f"python needs websockets: {sys.executable} -m pip install --user websockets")
+    b = bun()
+    tui = REPO / "tui"
+    stamps = {}
+    try:
+        stamps = json.loads(_stamp_file().read_text())
+    except (OSError, ValueError):
+        pass
+    lock = hashlib.sha256(b"".join((tui / f).read_bytes() for f in ("package.json", "bun.lock") if (tui / f).exists())).hexdigest()
+    if not b:
+        warn("bun is not installed: the TUI cannot be built or run", "https://bun.sh")
+    elif lock != stamps.get("lock") or not (tui / "node_modules").exists():
+        code, out = _run([b, "install"], cwd=tui)
+        if code:
+            return die(f"bun install failed:\n{out}")
+        ok("the TUI's packages installed")
+    else:
+        ok("the TUI's packages are current")
+
+    if not args.skip_tests:
+        _step("tests")
+        code, out = _run([sys.executable, "-m", "unittest", "discover", "-s", "tests"])
+        summary = [l for l in out.splitlines() if l.startswith(("Ran ", "OK", "FAILED"))]
+        if code:
+            print(out[-3000:])
+            return die("the agent's tests failed: nothing was restarted")
+        ok(f"agent: {' '.join(summary)}")
+        if b:
+            code, out = _run([b, "test"], cwd=tui)
+            if code:
+                print(out[-3000:])
+                return die("the TUI's tests failed: nothing was restarted")
+            passed = next((l.strip() for l in out.splitlines() if l.strip().endswith("pass")), "passed")
+            ok(f"TUI: {passed}")
+
+    if b and not args.no_build:
+        _step("build")
+        code, out = _run([b, "run", "build"], cwd=tui)
+        if code:
+            print(out[-3000:])
+            return die("the TUI did not build")
+        ok(f"built {_tilde(tui / 'dist/daex-tui')}")
+
+    _step("Portal")
+    unit = systemd()
+    if unit["systemd"] and not unit["installed"] and not args.no_unit and not os.environ.get("DAEX_PORTAL_PORT"):
+        install_unit()
+    elif unit["installed"] and unit["path"].exists() and unit["path"].read_text() != unit_text():
+        unit["path"].write_text(unit_text())  # the checkout or python moved
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30)
+        ok("the unit points at this checkout again")
+    h = health(port)
+    if h and h.get("code") == checkout_code() and not args.force and (not unit["installed"] or h.get("pid") == unit["pid"]):
+        ok(f"the Portal already runs this code (pid {h.get('pid')}): not restarted")
+        code = 0
+    else:
+        code = restart_portal(port, args.wait, args.force)
+    _stamp_file().parent.mkdir(parents=True, exist_ok=True)
+    _stamp_file().write_text(json.dumps({"lock": lock, "commit": git("rev-parse", "HEAD"), "code": checkout_code(),
+                                         "at": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n")
+    print(f"\n{'done' if not code else 'finished with problems'} in {time.time() - started:.0f}s")
+    return code
+
+
+# ---------- daex doctor ----------
+class Doctor:
+    def __init__(self, fix: bool, live: bool):
+        self.fix, self.live = fix, live
+        self.bad = self.warned = 0
+
+    def ok(self, text):
+        ok(text)
+
+    def warn(self, text, fix=""):
+        self.warned += 1
+        warn(text, fix)
+
+    def bad_(self, text, fix=""):
+        self.bad += 1
+        bad(text, fix)
+
+    def run(self) -> int:
+        self.code()
+        cfg = self.config()
+        if cfg is not None:
+            self.models(cfg)
+        self.portal()
+        self.devices()
+        self.leftovers()
+        print()
+        if self.bad:
+            print(_c("31", f"{self.bad} problem(s)") + (f", {self.warned} warning(s)" if self.warned else ""))
+            if not self.fix:
+                print(_c("2", "daex doctor --fix fixes what is safe to fix"))
+            return 1
+        print(_c("32", "all good") + (f", {self.warned} warning(s)" if self.warned else ""))
+        return 0
+
+    # -- the code and what it needs --
+    def code(self):
+        head("code")
+        v = sys.version_info
+        (self.ok if v >= (3, 10) else self.bad_)(f"python {v.major}.{v.minor} ({sys.executable})")
+        try:
+            import websockets
+            self.ok(f"websockets {getattr(websockets, '__version__', '')}".strip())
+        except ImportError:
+            self.bad_("python has no websockets: the Portal cannot run", f"{sys.executable} -m pip install --user websockets")
+        commit = git("rev-parse", "--short", "HEAD")
+        dirty = git("status", "--porcelain", "--untracked-files=no")
+        self.ok(f"checkout {_tilde(REPO)} at {commit or '?'}" + (" with uncommitted changes" if dirty else ""))
+        b = bun()
+        if not b:
+            self.warn("bun is not installed: the TUI cannot run", "https://bun.sh")
+        elif not (REPO / "tui/node_modules").exists():
+            if self.fix and _run([b, "install"], cwd=REPO / "tui")[0] == 0:
+                self.ok("the TUI's packages installed")
+            else:
+                self.bad_("the TUI's packages are not installed", "daex update (or: cd tui && bun install)")
+        else:
+            self.ok(f"bun, and the TUI's packages ({_run([b, '--version'])[1].strip()})")
+        on_path = shutil.which("daex")
+        if not on_path:
+            self.warn("daex is not on your PATH", "python3 daexcli.py install")
+
+    # -- the config --
+    def config(self) -> dict | None:
+        head("\nconfig")
+        path = daexconfig.config_file()
+        if not path.exists():
+            self.bad_(f"no config at {_tilde(path)}", "run daex (the TUI) to set up, or daex config provider add")
+            return None
+        try:
+            raw = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            self.bad_(f"{_tilde(path)} cannot be read: {exc}", "daex config edit")
+            return None
+        if raw.get("version") != daexconfig.VERSION:
+            if self.fix and migrate_config() == 0:
+                pass
+            else:
+                self.bad_(f"the config is version {raw.get('version', 1)}", "daex config migrate (a backup is kept)")
+        cfg, problems = daexconfig.read()
+        for p in problems:
+            self.bad_(p, "daex config edit")
+        if not problems:
+            self.ok(f"{_tilde(path)} is valid")
+        self._private(daexconfig.config_dir(), 0o700)
+        self._private(path, 0o600)
+        if daexconfig.secrets_file().exists():
+            self._private(daexconfig.secrets_file(), 0o600)
+        written = [n for n, p in (cfg.get("providers") or {}).items() if p.get("key") and not daexconfig.is_reference(p["key"])]
+        for name in written:
+            if self.fix:
+                daexconfig.set_secret(name, cfg["providers"][name]["key"])
+                cfg["providers"][name]["key"] = f"secret:{name}"
+                daexconfig.save(cfg)
+                self.ok(f"{name}'s key moved to secrets.json")
+            else:
+                self.warn(f"{name}'s key is written in config.json", "daex doctor --fix moves it to secrets.json")
+        unit = systemd()
+        for name, p in (cfg.get("providers") or {}).items():
+            ref = str(p.get("key") or "")
+            if ref.startswith("env:") and unit["installed"]:
+                env = _run(["systemctl", "--user", "show-environment"])[1]
+                if f"{ref[4:]}=" not in env:
+                    self.warn(f"{name}'s key is read from ${ref[4:]}, which the Portal's unit does not see",
+                              f"daex config provider add {name} --ask-key (keeps it in secrets.json)")
+        if cfg.get("root") and not Path(cfg["root"]).is_dir():
+            self.warn(f"the setup's folder {cfg['root']} is gone", "pick another in the TUI's /settings")
+        return cfg
+
+    def _private(self, path: Path, mode: int):
+        actual = path.stat().st_mode & 0o777
+        if actual & ~mode:
+            if self.fix:
+                os.chmod(path, mode)
+                self.ok(f"{_tilde(path)} made private ({oct(mode)[2:]})")
+            else:
+                self.bad_(f"{_tilde(path)} can be read by others ({oct(actual)[2:]})", f"chmod {oct(mode)[2:]} {path}")
+
+    # -- the models --
+    def models(self, cfg: dict):
+        import providers as prov
+        head("\nmodels")
+        hands = cfg["agent"].get("hands") or []
+        tested = set()
+        for role in daexconfig.ROLES:
+            spec = daexconfig.model_for(cfg, role)
+            if spec is None:
+                if role == "main":
+                    self.bad_("no main model", "daex config provider add NAME --model MODEL")
+                elif role == "embed":
+                    self.ok("embed: none (recall searches by keyword)")
+                continue
+            if role == "memory" and (cfg.get("models") or {}).get("memory") is None:
+                continue  # it is main's
+            label = f"{role}: {spec.get('model') or '(the server’s)'} on {spec['name']}"
+            key = (spec["name"], spec.get("model"), role == "embed")
+            if key in tested:
+                self.ok(f"{label} (as above)")
+                continue
+            tested.add(key)
+            if spec.get("keyRef") and not spec.get("key"):
+                self.bad_(f"{label}: its key ({spec['keyRef']}) is not there", f"daex config key set {spec['name']}")
+                continue
+            try:
+                provider = prov.make(spec)
+            except prov.ProviderError as exc:
+                self.bad_(f"{label}: {exc}")
+                continue
+            if role == "embed":
+                self._embed(label, spec, provider)
+                continue
+            try:
+                listed = provider.models()
+            except prov.ProviderError as exc:
+                (self.bad_ if exc.kind == "auth" or provider.local else self.warn)(f"{label}: {exc}",
+                    "is the server running?" if provider.local else "check the key: daex config provider test")
+                continue
+            if provider.model and listed and provider.model not in listed and not provider.local:
+                self.warn(f"{label}: {provider.model} is not among its models", f"daex config provider test {spec['name']}")
+            n_ctx = provider.context_size()
+            where = "on this machine/network" if provider.local else "hosted: conversations are sent there"
+            if not provider.local and ({"write", "run"} & set(hands)):
+                where += "; it may ask to change files and run commands (approvals still apply)"
+            self.ok(f"{label} answers ({where})" + (f", context {n_ctx:,}" if n_ctx else ""))
+            if provider.local or self.live:
+                if _test_one(prov, spec["name"], spec, True):
+                    self.bad += 1
+            elif role == "main":
+                print(_c("2", "      not asked a question: daex doctor --live does (it costs a few tokens)"))
+
+    def _embed(self, label: str, spec: dict, provider):
+        if not provider.local and not self.live:
+            self.ok(f"{label} (hosted: daex doctor --live tries it)")
+            return
+        from memory_store import Embedder
+        e = Embedder(spec.get("url"), spec.get("key"), spec.get("model"))
+        if e.embed("a test", timeout=10) is not None:
+            self.ok(f"{label} answers")
+        else:
+            self.warn(f"{label} does not answer: recall falls back to keywords", "start the embedding server, or daex config set models.embed null")
+
+    # -- the Portal --
+    def portal(self):
+        head("\nPortal")
+        port = portal_port()
+        unit = systemd()
+        h = health(port)
+        if h is None:
+            if self.fix and start_portal(port):
+                self.ok(f"the Portal was not running; started on port {port}")
+                h = health(port)
+            else:
+                self.bad_(f"the Portal is not running on port {port}", "daex restart (or it starts with the TUI)")
+        if h is not None:
+            code = h.get("code")
+            if code is None:
+                self.bad_("the Portal runs code from before daex update existed", "daex update")
+            elif code != checkout_code():
+                if self.fix and not h.get("busy") and restart_portal(port, 0) == 0:
+                    pass
+                else:
+                    self.bad_(f"the Portal runs older code than the checkout (started {h.get('started', '?')})", "daex update")
+            else:
+                self.ok(f"the Portal runs this checkout's code (pid {h.get('pid')}, since {h.get('started')})")
+            try:
+                from portal.config import Settings
+                if h.get("config") and h["config"] != Settings.load().signature:
+                    self.warn("the Portal has not applied the latest config yet", "it does within seconds; else daex restart")
+            except Exception:
+                pass
+            if h.get("busy") or h.get("approvals"):
+                self.ok(f"busy: {h.get('busy', 0)} turn(s) answering, {h.get('approvals', 0)} approval(s) waiting")
+        if not unit["systemd"]:
+            self.ok("no systemd here: the Portal runs as a process of its own")
+        elif not unit["installed"]:
+            if self.fix:
+                install_unit()
+            else:
+                self.warn("the Portal is not a systemd unit: it stops when you log out, and is not restarted if it fails",
+                          "daex update installs it (or daex doctor --fix)")
+        elif h and unit["pid"] != h.get("pid"):
+            self.warn(f"a Portal the unit did not start is serving (pid {h.get('pid')})", "daex restart hands it to the unit")
+        else:
+            self.ok(f"the systemd unit runs it ({UNIT_NAME})")
+        from portal.config import token_file
+        if token_file().exists():
+            self._private(token_file(), 0o600)
+
+    # -- devices --
+    def devices(self):
+        from portal.config import load_devices
+        devices = load_devices()
+        if not devices:
+            return
+        head("\ndevices")
+        cfg = daexconfig.load()
+        if cfg["portal"].get("localOnly"):
+            self.warn(f"{len(devices)} device(s) may connect, but the Portal listens on this machine only",
+                      "daex config set portal.localOnly false")
+        if not shutil.which("tailscale"):
+            self.bad_("devices are paired, but tailscale is not installed")
+            return
+        try:
+            status = json.loads(_run(["tailscale", "status", "--json"])[1] or "{}")
+        except ValueError:
+            status = {}
+        if status.get("BackendState") == "Running":
+            peers = {p.get("HostName", "").lower(): p.get("Online") for p in (status.get("Peer") or {}).values()}
+            for d in devices:
+                state = "online" if peers.get(d.node.lower()) else "offline" if d.node.lower() in peers else "not in the tailnet"
+                (self.ok if state != "not in the tailnet" else self.warn)(f"{d.name}: {state}, may {', '.join(d.may)}")
+        else:
+            self.warn(f"tailscale is {status.get('BackendState') or 'not running'}: paired devices cannot reach the Portal",
+                      "sudo tailscale up")
+
+    # -- what earlier versions left --
+    def leftovers(self):
+        from portal.config import state_dir
+        stale = state_dir() / "agent_stdio.py"
+        notes = []
+        if stale.exists():
+            if self.fix:
+                stale.unlink()
+                notes.append(("ok", f"removed {_tilde(stale)}, a copy of the agent from before the Portal"))
+            else:
+                notes.append(("warn", f"{_tilde(stale)} is a copy of the agent from before the Portal; nothing uses it"))
+        before = state_dir() / "agent-memory.json.before-portal"
+        if before.exists():
+            notes.append(("ok", f"{_tilde(before)} keeps the conversation from before the Portal (kept on purpose)"))
+        binary = REPO / "tui/dist/daex-tui"
+        if binary.exists():
+            newest = max((p.stat().st_mtime for p in (REPO / "tui/src").rglob("*.ts")), default=0)
+            if newest > binary.stat().st_mtime:
+                notes.append(("warn", "the built TUI is older than its source (daex runs the source; daex update rebuilds it)"))
+        if not notes:
+            return
+        head("\nleftovers")
+        for kind, text in notes:
+            (self.ok if kind == "ok" else lambda t: self.warn(t, "daex doctor --fix removes it" if "copy" in t else ""))(text)
+
+
+def doctor_cmd(args) -> int:
+    head(f"daex doctor  {_tilde(REPO)}\n")
+    return Doctor(args.fix, args.live).run()
+
+
+# ---------- daex install, daex (the TUI), daex ask, daex portal ----------
+def install_cmd() -> int:
+    bindir = Path.home() / ".local/bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    target = bindir / "daex"
+    launcher = REPO / "bin/daex"
+    if target.is_symlink() or target.exists():
+        if target.resolve() == launcher.resolve():
+            ok(f"{_tilde(target)} is already this checkout's daex")
+        else:
+            return die(f"{target} is something else: move it away first")
+    else:
+        target.symlink_to(launcher)
+        ok(f"{_tilde(target)} → {_tilde(launcher)}")
+    if str(bindir) not in os.environ.get("PATH", "").split(os.pathsep):
+        warn(f"{_tilde(bindir)} is not on your PATH", f"add it in your shell's config (fish: fish_add_path {bindir})")
+    print(_c("2", "next: daex update (installs the Portal as a service and checks everything), then daex doctor"))
+    return 0
+
+
+def tui_cmd(argv: list[str]) -> int:
+    b = bun()
+    tui = REPO / "tui"
+    if b:
+        if not (tui / "node_modules").exists():
+            print("installing the TUI's packages first…")
+            if subprocess.call([b, "install"], cwd=tui):
+                return die("bun install failed")
+        os.execv(b, [b, str(tui / "src/main.ts"), *argv])
+    binary = tui / "dist/daex-tui"
+    if binary.exists():
+        os.execv(str(binary), [str(binary), *argv])
+    return die("the TUI needs bun (https://bun.sh), or a built tui/dist/daex-tui")
+
+
+COMMANDS = {"config", "update", "doctor", "install", "restart", "status", "ask", "portal", "tui", "help"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    first = argv[0] if argv else ""
+    if first in ("-h", "--help", "help"):
+        parser().print_help()
+        return 0
+    if first not in COMMANDS:  # daex, daex FOLDER, daex --setup: the TUI
+        if first and not first.startswith("-") and not Path(first).expanduser().is_dir():
+            near = [c for c in sorted(COMMANDS) if c[:2] == first[:2]]
+            return die(f"{first} is neither a command nor a folder"
+                       + (f" (did you mean {' or '.join(near)}?)" if near else "; daex help lists the commands"))
+        return tui_cmd(argv)
+    if first == "tui":
+        return tui_cmd(argv[1:])
+    if first == "ask":
+        os.execv(sys.executable, [sys.executable, str(REPO / "daex.py"), *argv[1:]])
+    if first == "portal":
+        os.chdir(REPO)
+        os.execv(sys.executable, [sys.executable, "-m", "portal", *argv[1:]])
+    args = parser().parse_args(argv)
+    if args.cmd == "config":
+        return config_cmd(args)
+    if args.cmd == "update":
+        return update_cmd(args)
+    if args.cmd == "doctor":
+        return doctor_cmd(args)
+    if args.cmd == "install":
+        return install_cmd()
+    if args.cmd == "restart":
+        return restart_portal(portal_port())
+    if args.cmd == "status":
+        h = health()
+        if h is None:
+            return die(f"the Portal is not running on port {portal_port()}")
+        same = h.get("code") == checkout_code()
+        print(f"the Portal runs on port {portal_port()}, pid {h.get('pid')}, since {h.get('started')}")
+        print(f"  code: {(h.get('commit') or '?')[:7]}{' with changes' if h.get('dirty') else ''}, "
+              + ("this checkout's" if same else _c("33", "older than the checkout: daex update")))
+        print(f"  busy: {h.get('busy', 0)} turn(s), {h.get('approvals', 0)} approval(s) waiting")
+        sys.stdout.flush()
+        return subprocess.call([sys.executable, "-m", "portal", "status", "--port", str(portal_port())], cwd=REPO)
+    return die(f"unknown command {first}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

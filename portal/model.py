@@ -37,8 +37,8 @@ ROUTES = {("GET", "/v1/models"), ("POST", "/v1/chat/completions"), ("GET", "/pro
 
 class ModelProxy:
     def __init__(self, gate, upstream, knocked=None):
-        """`upstream()` gives the model server's /v1 URL (read each time: setup may change it);
-        `knocked(unknown)` notes a device with no record, as the stream does."""
+        """`upstream()` gives the Portal's Settings (read each time: the config may change):
+        what is lent and its key; `knocked(unknown)` notes a device with no record."""
         self.gate = gate
         self.upstream = upstream
         self.knocked = knocked or (lambda unknown: None)
@@ -81,25 +81,36 @@ class ModelProxy:
             if size > MAX_BODY:
                 return await _reply(writer, 413, {"error": "request too large"})
             body = await reader.readexactly(size)
-        base = urlsplit(self.upstream())
-        if base.scheme != "http" or not base.hostname:
-            return await _reply(writer, 502, {"error": "the model is not served over plain http here"})
+        settings = self.upstream()
+        lent = settings.lent_upstream()
+        if not lent:
+            return await _reply(writer, 503, {"error": "the desktop does not lend its model "
+                                                       "(config: portal.lendModel)"})
+        base = urlsplit(lent)
+        if base.scheme not in ("http", "https") or not base.hostname:
+            return await _reply(writer, 502, {"error": "the model's address is not http or https"})
         if url.path == "/props":
-            return await self._props(writer, base)
+            return await self._props(writer, lent, settings.lent_key)
         if url.path == "/v1/chat/completions":
             log.info("%s uses the model", caller.who)
+            body = _named(body, settings.lent_model, lent)
         path = base.path.rstrip("/") + url.path.removeprefix("/v1")
-        await self._pipe(writer, base, method, path, body, headers)
+        await self._pipe(writer, base, method, path, body, headers, settings.lent_key)
 
-    async def _pipe(self, writer, base, method, path, body, headers) -> None:
-        """Send the request on and pipe the answer back as it arrives (SSE included)."""
+    async def _pipe(self, writer, base, method, path, body, headers, key=None) -> None:
+        """Send the request on and pipe the answer back as it arrives (SSE included).
+        The device's own credentials stay here; the upstream's key, if any, is added."""
+        tls = base.scheme == "https"
         try:
-            up_reader, up_writer = await asyncio.open_connection(base.hostname, base.port or 80)
+            up_reader, up_writer = await asyncio.open_connection(
+                base.hostname, base.port or (443 if tls else 80), ssl=True if tls else None)
         except OSError as exc:
             return await _reply(writer, 502, {"error": f"the model server is not answering: {exc}"})
         try:
             head = [f"{method} {path} HTTP/1.1", f"Host: {base.netloc}", "Connection: close",
                     f"Accept: {headers.get('Accept') or '*/*'}"]
+            if key:
+                head.append(f"Authorization: Bearer {key}")
             if body:
                 head += [f"Content-Type: {headers.get('Content-Type') or 'application/json'}",
                          f"Content-Length: {len(body)}"]
@@ -111,10 +122,27 @@ class ModelProxy:
         finally:
             up_writer.close()
 
-    async def _props(self, writer, base) -> None:
-        n_ctx = await context_size(base.geturl())
+    async def _props(self, writer, v1: str, key=None) -> None:
+        n_ctx = await context_size(v1, key)
         settings = {"n_ctx": n_ctx} if n_ctx else {}
         await _reply(writer, 200, {"default_generation_settings": settings})
+
+
+def _named(body: bytes, model: str, upstream: str) -> bytes:
+    """A request to a hosted server asks for the configured model, whatever the device named:
+    one on this machine serves the model it has loaded, so its requests pass untouched."""
+    import daexconfig
+
+    if not model or daexconfig.is_local(upstream):
+        return body
+    try:
+        request = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(request, dict):
+        return body
+    request["model"] = model
+    return json.dumps(request).encode()
 
 
 class Headers:
@@ -133,36 +161,38 @@ async def _reply(writer, status: int, body: dict) -> None:
     text = json.dumps(body) + "\n"
     reason = {200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
               404: "Not Found", 411: "Length Required", 413: "Payload Too Large",
-              431: "Request Header Fields Too Large", 502: "Bad Gateway"}.get(status, "Error")
+              431: "Request Header Fields Too Large", 502: "Bad Gateway",
+              503: "Service Unavailable"}.get(status, "Error")
     writer.write((f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
                   f"Content-Length: {len(text.encode())}\r\nConnection: close\r\n\r\n{text}").encode())
     await writer.drain()
 
 
-async def _get_json(url: str) -> dict | None:
+async def _get_json(url: str, key: str | None = None) -> dict | None:
     """A small GET to the model server, off the event loop."""
     import urllib.request
 
     def get():
         try:
-            with urllib.request.urlopen(url, timeout=5) as r:
+            request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
+            with urllib.request.urlopen(request, timeout=5) as r:
                 return json.load(r)
         except (OSError, ValueError):
             return None
     return await asyncio.to_thread(get)
 
 
-async def context_size(v1: str) -> int | None:
-    props = await _get_json(v1.rstrip("/").removesuffix("/v1") + "/props")
+async def context_size(v1: str, key: str | None = None) -> int | None:
+    props = await _get_json(v1.rstrip("/").removesuffix("/v1") + "/props", key)
     try:
         return int(props["default_generation_settings"]["n_ctx"])
     except (TypeError, KeyError, ValueError):
         return None
 
 
-async def describe(v1: str) -> dict:
+async def describe(v1: str, key: str | None = None) -> dict:
     """What the model is, for discovery: its name and context, or why it is not there."""
-    models = await _get_json(v1.rstrip("/") + "/models")
+    models = await _get_json(v1.rstrip("/") + "/models", key)
     if models is None:
         return {"ready": False, "error": "the model server is not answering"}
     name = None
@@ -170,7 +200,7 @@ async def describe(v1: str) -> dict:
         name = (models.get("data") or [{}])[0].get("id") or (models.get("models") or [{}])[0].get("model")
     except (AttributeError, IndexError):
         pass
-    return {"ready": True, "model": name, "name": short_name(name), "n_ctx": await context_size(v1)}
+    return {"ready": True, "model": name, "name": short_name(name), "n_ctx": await context_size(v1, key)}
 
 
 def short_name(model: str | None) -> str | None:

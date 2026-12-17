@@ -12,11 +12,17 @@ The event schema is `schema/v1/events.json`; this page is how to use it.
 | | |
 |---|---|
 | Live events | `ws://<desktop's Tailscale address>:8795/v1/stream` (WebSocket) |
-| Is it up? | `GET http://<address>:8795/v1/health` → `{"ok": true, "v": 1}`, no auth |
+| Is it up? | `GET http://<address>:8795/v1/health`, no auth (below) |
 | Sessions | `GET http://<address>:8795/v1/sessions` (same auth as the stream) |
 
 The Portal listens on localhost and the desktop's Tailscale addresses only, so the phone must
-be on the tailnet. Plain `ws://` is fine there: Tailscale encrypts the link.
+be on the tailnet. Plain `ws://` is fine there: Tailscale encrypts the link. The port is the
+config's `portal.port` (docs/config.md), 8795 unless changed.
+
+`/v1/health` says nothing private: `{"ok": true, "v": 1, "commit": "e3351ee…", "dirty": true,
+"code": "<hash of the code it runs>", "started": "…", "pid": 1234, "busy": 0, "approvals": 0,
+"config": "<hash of the settings it applied>"}`. `busy` counts questions being answered and
+`approvals` requests waiting: what a restart would cut. `daex update` waits for both to be 0.
 
 **Auth from the phone is the Tailscale identity**: no token, no login. The Portal asks the
 desktop's Tailscale daemon who owns the connecting address and looks for a device record.
@@ -63,7 +69,9 @@ Every message is one JSON object per WebSocket text frame.
    `{"session", "conversation", "root", "project", "projects", "connection", "last", ...}`.
    Keep `connection`: it is how you recognise your own questions. `last` is the latest event id.
    `project` is the open project's name and `root` its folder, both `null` when none is open;
-   `projects` is the list that may be opened, `[{"name", "root"}]`.
+   `projects` is the list that may be opened, `[{"name", "root"}]`. `model` says what answers:
+   `{"provider", "kind", "model", "local"}`; `local` false means a hosted model, so what is
+   asked, and what the agent reads, go to that provider: say so in the app.
 
 3. **Then the events after `since`, then everything live**, in id order. Every event is an
    envelope:
@@ -88,7 +96,7 @@ Every message is one JSON object per WebSocket text frame.
 | Event | Data | Meaning |
 |---|---|---|
 | `message.user` | `turn, text, ref, connection` | A question was taken. If `connection` is yours and `ref` matches, `turn` is your question's number. Otherwise someone else (the TUI) asked it: show it too. |
-| `status` | `turn, kind, text`, and `tool` or `context` | Progress. `kind` `thinking`; `tool` with a readable `text` such as "reading harness.py" and `tool.name/args/output`; `context` with token use; `memory` with a `text` such as "summarising earlier turns" or "recalled 2 earlier findings", and `approval` with a `text` such as "allowed by your rule: run `git status`" (show both like a tool line). Never final. |
+| `status` | `turn, kind, text`, and `tool` or `context` | Progress. `kind` `thinking`; `tool` with a readable `text` such as "reading harness.py" and `tool.name/args/output`; `context` with token use (`tokens, budget, high, trims`, and `usage`: the session's `input`, `cached` and `output` tokens so far); `memory` with a `text` such as "summarising earlier turns" or "recalled 2 earlier findings", and `approval` with a `text` such as "allowed by your rule: run `git status`" (show both like a tool line). Never final. |
 | `message.final` | `turn, text, done, reason, turns` | The answer; ends the turn. `done` false: it ran out of turns or budget. |
 | `error` | `turn, code, message` | With a `turn`, ends that turn: `stopped`, `model` (the model is unreachable), `internal`. Without one, a line you sent was refused (`protocol`, `unsupported`, or `conflict`: an approval already answered or no longer waiting). |
 | `approval.request` | `id, turn, tool, summary, detail, risk, project, expires` | The agent waits for a person. See below. |
@@ -172,7 +180,11 @@ Declare `"approvals": true` in your `hello` caps when the app can answer them.
 
 Besides following the desktop's agent, a paired device can run its own conversation (its
 tools, memory and documents) on the desktop's model. The Portal lends it on the port after its
-own (8796), behind the same pairing: a device that may `chat` may use it. Ask where first:
+own (8796), behind the same pairing: a device that may `chat` may use it. The config's
+`portal.lendModel` decides what is lent: `local` (the default: only a main model on this
+machine or network), `any` (a hosted OpenAI-compatible one too: the desktop adds its key on the
+way out, so the phone never holds it, and the use is on the desktop's bill) or `off` (503).
+Ask where first:
 
 ```
 GET http://<address>:8795/v1/model

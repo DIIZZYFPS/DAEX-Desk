@@ -1,6 +1,6 @@
 """Serve the agent to one client over stdin and stdout, in the DAEX event protocol (ADR-0003).
 
-    python agent_stdio.py [--root <folder>] [--endpoint URL] [--budget N] [--max-turns N]
+    python agent_stdio.py [--root <folder>] [--config FILE] [--endpoint URL] [--budget N] [--max-turns N]
                           [--memory FILE] [--session ID] [--conversation ID]
                           [--store DB] [--embedder URL] [--compaction extractive|summary]
                           [--hands read,write,run] [--approvals FILE] [--projects FILE]
@@ -71,8 +71,9 @@ def write(event: dict) -> None:
 
 
 try:
-    import client
+    import daexconfig
     import events
+    import providers
     from daex import system_prompt
     from harness import Agent, Memory, ToolCall, page_chars, reply_reserve, size_budget
     from memory_store import Store
@@ -227,8 +228,12 @@ PREFILL_SAMPLE_TOKENS = 512  # a request recomputing fewer tokens says little ab
 
 class Session:
     def __init__(self, args: argparse.Namespace, surface: str, caps: dict,
-                 store: "Store | None" = None, n_ctx: int | None = None):
+                 store: "Store | None" = None, n_ctx: int | None = None,
+                 model: "providers.Provider | None" = None,
+                 summarizer: "providers.Provider | None" = None):
         self.args = args
+        self.model = model or providers.from_endpoint(args.endpoint or "http://127.0.0.1:8080/v1")
+        self.summarizer = summarizer  # another model for compaction's summaries, if set
         self.root: Path | None = args.root.resolve() if args.root else None
         self.projects_file: Path | None = args.projects
         self.memory_file: Path | None = args.memory
@@ -247,6 +252,13 @@ class Session:
     @property
     def budget(self) -> int:
         return size_budget(self.n_ctx, self.prefill_tps, wanted=self.args.budget or None)
+
+    def temperature(self, model) -> float | None:
+        """The configured temperature, for a model that takes one. Claude thinks by default,
+        and a request that changes the temperature then can be refused: it is left out."""
+        if model.kind == "anthropic":
+            return None
+        return self.args.temperature
 
     def _measure(self, reply) -> None:
         """Follow the prefill speed, so an automatic budget keeps trims short."""
@@ -328,29 +340,34 @@ class Session:
         by = str(data.get("by") or "local")
         wanted = data.get("project")
         if not wanted:
-            if self.root is not None:
-                self.switch(None, by)
+            self.switch(None, by)
             return
         found = projects.find(str(wanted), self.projects())
         if found is None:
             self.error("protocol", f"{wanted} is not one of your projects")
             return
-        if self.root is None or not projects._same(found.root, str(self.root)):
-            self.switch(Path(found.root), by)
+        # Switched even when it is open already: the answer tells a client that thought
+        # otherwise what is open, instead of leaving it waiting on a change that never comes.
+        self.switch(Path(found.root), by)
 
     def _make_agent(self) -> Agent:
         def send(messages, tools):
             self.emit(events.STATUS, turn=self.turn, kind="thinking", text="thinking")
-            reply = client.send_prompt(messages, tools=tools, temperature=self.args.temperature,
-                                       max_tokens=reply_reserve(self.n_ctx) if self.n_ctx else 4096)
+            reply = self.model.chat(messages, tools, temperature=self.temperature(self.model),
+                                    max_tokens=reply_reserve(self.n_ctx) if self.n_ctx else 4096)
             self._measure(reply)
             memory = self.agent.memory
             tokens = reply.prompt_tokens + reply.completion_tokens
             self.emit(events.STATUS, turn=self.turn, kind="context",
                       text=f"{tokens} of {memory.max_tokens} tokens",
                       context={"tokens": tokens, "budget": memory.max_tokens,
-                               "high": memory.high, "trims": memory.trims})
+                               "high": memory.high, "trims": memory.trims,
+                               "usage": self.model.usage.as_dict()})
             return reply
+
+        def summarize(messages, tools):
+            model = self.summarizer
+            return model.chat(messages, tools, temperature=self.temperature(model), max_tokens=2048)
 
         def on_tool(call: ToolCall, output: str) -> None:
             try:
@@ -379,6 +396,7 @@ class Session:
             memory=memory,
             on_tool=on_tool,
             on_memory=on_memory,
+            summarize_send=summarize if self.summarizer is not None else None,
             approve=self.approvals,
         )
 
@@ -393,7 +411,7 @@ class Session:
             if not self.args.session and saved.get("root") != (str(self.root) if self.root else ""):
                 return 0
             speed = saved.get("prefill") or {}  # measured on this model only
-            if speed.get("endpoint") == client.ENDPOINT and speed.get("n_ctx") == self.n_ctx:
+            if speed.get("endpoint") == self.model.url and speed.get("n_ctx") == self.n_ctx:
                 self.prefill_tps = float(speed.get("tps") or 0) or None
             if saved.get("conversation") and saved["conversation"] != self.stream.conversation:
                 self.stream.conversation = str(saved["conversation"])
@@ -415,7 +433,7 @@ class Session:
         memory = self.agent.memory
         data = {"root": str(self.root) if self.root else "", "conversation": self.stream.conversation,
                 "messages": memory.messages, "notes": memory.notes,
-                "tokens_per_char": memory.tokens_per_char, "prefill": {"endpoint": client.ENDPOINT, "n_ctx": self.n_ctx, "tps": self.prefill_tps}}
+                "tokens_per_char": memory.tokens_per_char, "prefill": {"endpoint": self.model.url, "n_ctx": self.n_ctx, "tps": self.prefill_tps}}
         try:
             self.memory_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             tmp = self.memory_file.with_suffix(".tmp")
@@ -548,30 +566,58 @@ class Inbox:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, help="the project open at the start; none if left out")
-    parser.add_argument("--endpoint", default=client.ENDPOINT)
+    parser.add_argument("--config", type=Path,
+                        help="the config to read models, keys and settings from (daexconfig.py)")
+    parser.add_argument("--endpoint",
+                        help="an OpenAI-compatible server to use instead of the config's main model")
     parser.add_argument("--budget", type=int, default=0,
                         help="context budget in tokens; 0 sizes it from the model")
     parser.add_argument("--max-turns", type=int, default=15)
-    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--temperature", type=float, help="default: the config's")
     parser.add_argument("--memory", type=Path)
     parser.add_argument("--session", help="session id (the Portal chooses it)")
     parser.add_argument("--conversation", help="conversation id for a new conversation")
     parser.add_argument("--store", type=Path, help="the conversation store (SQLite)")
     parser.add_argument("--embedder", help="an /embeddings endpoint for the store's search")
-    parser.add_argument("--compaction", choices=("summary", "extractive"), default="extractive",
-                        help="how the turns a trim drops are summarised")
+    parser.add_argument("--compaction", choices=("summary", "extractive"),
+                        help="how the turns a trim drops are summarised (default: the config's)")
     parser.add_argument("--hands", default="read",
                         help="what the agent may do: read, write, run (comma-separated)")
     parser.add_argument("--approvals", type=Path, help="the approvals policy (gate.py)")
     parser.add_argument("--projects", type=Path, help="the projects list (default: projects.py's)")
+    parser.add_argument("--turns-from", type=int, default=0,
+                        help="the last turn number already used (a restarted worker goes on from it)")
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, signal.default_int_handler)
     inbox = Inbox()
+    inbox._turns = max(0, args.turns_from)
     if args.root and not args.root.is_dir():
         inbox._reject("fatal", f"{args.root} is not a folder")
         return 1
-    client.ENDPOINT = args.endpoint.rstrip("/")
+    cfg, problems = daexconfig.read(args.config)
+    for problem in problems:
+        print(f"config: {problem}", file=sys.stderr)
+    if args.temperature is None:
+        args.temperature = float(cfg["agent"].get("temperature", 0.7))
+    if args.compaction is None:
+        args.compaction = cfg["agent"].get("compaction") or "extractive"
+    try:
+        if args.endpoint:
+            model = providers.from_endpoint(args.endpoint.rstrip("/"))
+            summarizer = None
+        else:
+            model = providers.make(daexconfig.model_for(cfg, "main"))
+            memory_spec = (cfg.get("models") or {}).get("memory")
+            summarizer = providers.make(daexconfig.model_for(cfg, "memory")) if memory_spec else None
+    except providers.ProviderError as exc:
+        inbox._reject("fatal", str(exc))
+        return 1
+    embed_key = embed_model = None
+    if args.embedder is None and not args.endpoint:
+        embed = daexconfig.model_for(cfg, "embed")
+        if embed and embed.get("kind") == "openai":
+            args.embedder, embed_key, embed_model = embed["url"], embed.get("key"), embed.get("model")
 
     # The session starts with the client's hello: its surface picks the prompt fragment.
     session = None
@@ -586,18 +632,18 @@ def main() -> int:
         store = None
         if args.store:
             try:
-                store = Store(args.store, args.embedder)
+                store = Store(args.store, args.embedder, key=embed_key, model=embed_model)
             except (OSError, sqlite3.Error) as exc:  # answer without it rather than not at all
                 print(f"cannot open the conversation store: {exc}", file=sys.stderr)
         session = Session(args, str(data.get("surface", "text")), dict(data.get("caps") or {}),
-                          store, client.context_size(args.endpoint))
+                          store, model.context_size(), model=model, summarizer=summarizer)
     inbox.session = session
     restored = session.load()
     session.emit(events.HELLO, events.SYSTEM, session=session.stream.session,
                  conversation=session.stream.conversation, surface=session.surface,
                  root=str(session.root) if session.root else None, project=session.project,
                  projects=[{"name": p.name, "root": p.root} for p in session.projects()],
-                 endpoint=client.ENDPOINT,
+                 endpoint=model.url, model=model.describe(),
                  budget=session.agent.memory.max_tokens, hands=sorted(session.hands),
                  max_turns=args.max_turns, restored=restored)
 

@@ -5,7 +5,7 @@ import type { Hit } from "./chat"
 import { BODY, DIM, HINT, META, SOFT, WHITE } from "./chat"
 import type { Grid } from "./grid"
 import type { Key } from "./input"
-import { clamp, hex } from "./util"
+import { clamp, hex, wrap } from "./util"
 
 export interface Look {
   scheme: string
@@ -16,8 +16,12 @@ export interface Look {
 
 export interface Config {
   you: string
-  endpoint: string // OpenAI-compatible base URL, ending in /v1
-  model: string // what to call it; the server decides what answers
+  endpoint: string // the main model's server: an OpenAI-compatible /v1 URL, or Anthropic's
+  model: string // the model asked for; a server on this machine answers with the one it has
+  provider: string // its name in the config's providers (local, anthropic, openrouter...)
+  kind: "openai" | "anthropic"
+  key?: string // a reference to its key (secret:NAME, env:VAR), never the key itself
+  newKey?: string // a key typed in setup: written to secrets.json with the config, then dropped
   root: string // the one folder the agent may read
   budget: number
   maxTurns: number
@@ -36,6 +40,7 @@ export interface Machine {
   dirs: { path: string; shown: string; kind: string }[]
   found: [string, string, 0 | 1 | 2][] // label, what, 1 ready / 0 missing / 2 works but limited
   configPath: string
+  keys?: Record<string, boolean> // which providers' key variables are set (never their values)
 }
 
 export interface SetupHost {
@@ -45,6 +50,8 @@ export interface SetupHost {
   folder(path: string): string | null
   /** a path as the user would write it, with ~ */
   tilde(path: string): string
+  /** whether a key reference (secret:NAME, env:VAR) has a key behind it; the key is not read out */
+  hasKey?(ref: string): boolean
   done(cfg: Config): void
   close(): void
 }
@@ -60,6 +67,15 @@ const HANDS: [string, string, string][] = [
   ["change files", "asks you before each change", "write"],
   ["run commands", "asks you before each command", "run"],
 ]
+/** models run by someone else: what you ask, and what it reads, are sent to them */
+export interface Hosted { name: string; label: string; kind: "openai" | "anthropic"; url: string; env: string; models: string[]; where: string }
+export const HOSTED: Hosted[] = [
+  { name: "anthropic", label: "Claude", kind: "anthropic", url: "https://api.anthropic.com", env: "ANTHROPIC_API_KEY", where: "Anthropic",
+    models: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"] },
+  { name: "openai", label: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", env: "OPENAI_API_KEY", where: "OpenAI", models: [] },
+  { name: "openrouter", label: "OpenRouter", kind: "openai", url: "https://openrouter.ai/api/v1", env: "OPENROUTER_API_KEY", where: "OpenRouter and the model's maker", models: [] },
+]
+const hosted = (name: string) => HOSTED.find((p) => p.name === name)
 const MOTION = ["still", "drift", "plunge"]
 const LOOK: [string, string[], (c: Config) => string, (c: Config, v: string) => void][] = [
   ["scheme", SCHEME_NAMES, (c) => c.look.scheme, (c, v) => (c.look.scheme = v)],
@@ -76,7 +92,7 @@ const LOOKNOTE: Record<string, Record<string, string>> = {
 const STEP = [
   { id: "found", ask: "This is what is already here.", note: "Nothing has been changed.", part: "contour", focus: null },
   { id: "you", ask: "What should you be called?", note: "", part: "legs", focus: ["FOOT_R", "FOOT_L"] },
-  { id: "mind", ask: "What should it think with?", note: "Any OpenAI-compatible server. You can change this any time.", part: "head", focus: ["HEAD"] },
+  { id: "mind", ask: "What should it think with?", note: "A server on this machine, or a hosted model. You can change this any time.", part: "head", focus: ["HEAD"] },
   { id: "hands", ask: "What may it do?", note: "Space gives or takes a hand. Changing files and running commands ask you first, each time, here or on the phone.", part: "arms", focus: ["HAND_L", "HAND_R"] },
   { id: "limits", ask: "How much may it take on at once?", note: "Past this it forgets old tool output first. He brightens as it fills.", part: "torso", focus: ["main"] },
   { id: "work", ask: "What may it see?", note: "It reads only the folder you pick. Nothing is opened until you pick it.", part: "wings", focus: ["WING_SHEAR_L", "WING_SHEAR_R"] },
@@ -99,6 +115,8 @@ export class Setup {
   readonly settings: boolean
   private seen = 0
   private menuSel = 1
+  /** a hosted model being chosen: its key first, if it has none yet, then which model */
+  sub: { p: Hosted; phase: "key" | "model" } | null = null
 
   constructor(
     public cfg: Config,
@@ -123,11 +141,66 @@ export class Setup {
   private get step() {
     return STEP[this.i]
   }
+  /** the model picked is an OpenAI-compatible server: the config's "local" provider, unless it
+   *  already had a name of its own for one */
+  private openai() {
+    if (this.cfg.kind !== "openai" || !this.cfg.provider || hosted(this.cfg.provider)) this.cfg.provider = "local"
+    this.cfg.kind = "openai"
+    this.cfg.key = undefined
+    this.cfg.newKey = undefined
+  }
+
+  /** rows of the mind step: [shown, where, address or hosted:NAME, or "" for another address] */
   private minds() {
-    const m = this.host.machine()
+    const m = this.host.machine(), c = this.cfg
+    if (this.sub?.phase === "model") {
+      const p = this.sub.p
+      return [...p.models.map((q) => [q, q === p.models[0] ? "a good start" : "", `model:${q}`] as [string, string, string]),
+        [p.models.length ? "another model" : "name the model", p.name === "openrouter" ? "vendor/model, as OpenRouter names it" : "as the provider names it", "model:"] as [string, string, string]]
+    }
     const L = (m?.minds ?? []).map((q) => [q.name, q.where, q.endpoint] as [string, string, string])
-    if (this.cfg.endpoint && !L.some((q) => q[2] === this.cfg.endpoint)) L.push([this.cfg.model || "configured", this.cfg.endpoint, this.cfg.endpoint])
+    if (c.endpoint && !hosted(c.provider) && !L.some((q) => q[2] === c.endpoint)) L.push([c.model || "configured", c.endpoint, c.endpoint])
+    for (const p of HOSTED) {
+      const has = c.provider === p.name ? `${c.model}, hosted` : m?.keys?.[p.env] ? `hosted, $${p.env} is set` : "hosted, needs a key"
+      L.push([p.label, has, `hosted:${p.name}`])
+    }
     return [...L, ["another address", "any OpenAI-compatible server", ""] as [string, string, string]]
+  }
+  private isOn(addr: string) {
+    const c = this.cfg
+    if (addr.startsWith("hosted:")) return c.provider === addr.slice(7)
+    if (addr.startsWith("model:")) return !!addr.slice(6) && c.model === addr.slice(6) && c.provider === this.sub?.p.name
+    return !!addr && addr === c.endpoint && !hosted(c.provider)
+  }
+  /** a hosted provider was picked: the key it has, else ask for one; then which model */
+  private pickHosted(p: Hosted) {
+    const c = this.cfg, m = this.host.machine()
+    const known = c.provider === p.name && c.key ? c.key
+      : this.host.hasKey?.(`secret:${p.name}`) ? `secret:${p.name}`
+      : m?.keys?.[p.env] ? `env:${p.env}` : null
+    this.sel = 0
+    if (known) {
+      this.sub = { p, phase: "model" }
+      this.pendingKey = known
+      this.text = p.models.length ? null : (c.provider === p.name ? c.model : "")
+    } else {
+      this.sub = { p, phase: "key" }
+      this.text = ""
+    }
+  }
+  private pendingKey: string | null = null
+  private typedKey: string | null = null
+  private useHosted(model: string) {
+    const p = this.sub!.p, c = this.cfg
+    c.provider = p.name
+    c.kind = p.kind
+    c.endpoint = p.url
+    c.model = model
+    c.key = this.typedKey ? `secret:${p.name}` : this.pendingKey ?? `secret:${p.name}`
+    c.newKey = this.typedKey ?? undefined
+    this.sub = null
+    this.text = null
+    this.typedKey = this.pendingKey = null
   }
   private dirs() {
     const m = this.host.machine(), L = (m?.dirs ?? []).map((d) => [d.shown, d.kind, d.path] as [string, string, string])
@@ -141,10 +214,11 @@ export class Setup {
     this.text = null
     this.run = null
     this.msg = ""
+    this.sub = null
     const id = STEP[i]?.id
     this.sel =
       id === "limits" ? Math.max(0, LIMITS.findIndex((l) => l[2] === this.cfg.budget))
-      : id === "mind" ? Math.max(0, this.minds().findIndex((m) => !!m[2] && m[2] === this.cfg.endpoint))
+      : id === "mind" ? Math.max(0, this.minds().findIndex((m) => this.isOn(m[2])))
       : id === "work" ? Math.max(0, this.dirs().findIndex((d) => !!d[2] && d[2] === this.cfg.root))
       : 0
     if (id === "you") this.text = this.cfg.you
@@ -155,7 +229,7 @@ export class Setup {
   private short(id: StepId): string {
     const c = this.cfg
     if (id === "you") return c.you
-    if (id === "mind") return c.endpoint ? `${c.model}, ${c.endpoint.replace(/^https?:\/\//, "")}` : "not set"
+    if (id === "mind") return !c.endpoint ? "not set" : hosted(c.provider) ? `${c.model}, hosted by ${hosted(c.provider)!.where}` : `${c.model}, ${c.endpoint.replace(/^https?:\/\//, "")}`
     if (id === "hands") return c.hands.length > 1 ? ["reads", c.hands.includes("write") && "changes files", c.hands.includes("run") && "runs commands"].filter(Boolean).join(", ") : "read only"
     if (id === "limits") return (LIMITS.find((l) => l[2] === c.budget) ?? LIMITS[0]!)[0].toLowerCase()
     if (id === "work") return c.root ? this.host.tilde(c.root) : "nothing yet"
@@ -165,7 +239,10 @@ export class Setup {
 
   private rows(): Row[] {
     const id = this.step?.id, c = this.cfg
-    if (id === "mind") return this.minds().map((m) => [m[0], m[1], m[2] && m[2] === c.endpoint ? "on" : "off"])
+    if (id === "mind") {
+      if (this.sub?.phase === "key") return []
+      return this.minds().map((m) => [m[0], m[1], this.isOn(m[2]) ? "on" : "off"])
+    }
     if (id === "hands") return HANDS.map((q) => [q[0], q[1], q[2] === "read" ? "yes" : c.hands.includes(q[2]) ? "on" : "off"])
     if (id === "limits") return LIMITS.map((l) => [l[0], l[1], l[2] === c.budget ? "on" : "off"])
     if (id === "work") return this.dirs().map((d) => [d[0], d[1], d[2] && d[2] === c.root ? "on" : "off"])
@@ -175,7 +252,8 @@ export class Setup {
 
   private checks(): string[] {
     const m = this.host.machine()
-    return ["the model answers", "the agent starts", `wrote ${m?.configPath ?? "the config"}`]
+    // the config is written before the agent is tried: the Portal starts it from the config
+    return ["the model answers", `wrote ${m?.configPath ?? "the config"}`, "the agent starts"]
   }
 
   /** strokes arrive at the pace of a hand, never all at once */
@@ -250,7 +328,7 @@ export class Setup {
     const m = this.host.machine(), opts = this.rows()
     const kids =
       s.id === "found" ? (m?.found.length ?? 1)
-      : s.id === "check" ? (this.run ? this.checks().length + 4 : 6)
+      : s.id === "check" ? (this.run ? this.checks().length + 4 : 6 + (hosted(this.cfg.provider) ? 1 : 0) + (this.cfg.newKey ? 1 : 0))
       : s.id === "you" ? 1
       : Math.max(1, opts.length) + (s.id === "look" || s.id === "limits" ? 2 : 0) + (this.text !== null ? 2 : 0)
     const top = h - 8 - kids
@@ -266,7 +344,10 @@ export class Setup {
         }
       })
     }
-    const ask = s.id === "check" && this.run ? (this.run.done ? "" : this.run.bad ? this.run.bad : "Starting.") : s.ask
+    const sub = s.id === "mind" ? this.sub : null
+    const ask = s.id === "check" && this.run ? (this.run.done ? "" : this.run.bad ? this.run.bad : "Starting.")
+      : sub ? (sub.phase === "key" ? `Your ${sub.p.label} API key?` : `Which ${sub.p.label} model?`)
+      : s.ask
     G.str(x, top - 2, ask.slice(0, Math.floor(age * 60)).slice(0, cw), WHITE)
     let r = top
     if (s.id === "found") {
@@ -289,6 +370,9 @@ export class Setup {
           ["reads", this.cfg.root ? this.host.tilde(this.cfg.root) : "nothing: pick a folder first"],
           ["undo", "delete that file"],
         ]
+        const p = hosted(this.cfg.provider)
+        if (p) rows.splice(2, 0, ["sends", `to ${p.where}: questions, and what it reads`])
+        if (this.cfg.newKey) rows.splice(1, 0, ["keeps", `the ${p?.label ?? ""} key in secrets.json, only you can read it`])
         for (const q of rows) {
           G.str(x, r, q[0], DIM)
           G.str(x + 14, r, q[1].slice(0, cw - 14), BODY)
@@ -328,7 +412,7 @@ export class Setup {
         }
       }
     } else {
-      if (!opts.length) G.str(x, r, "Nothing found.", DIM)
+      if (!opts.length && !sub) G.str(x, r, "Nothing found.", DIM)
       const lw = Math.max(22, ...opts.map((q) => q[0].length + 5))
       opts.forEach(([a, b, st], i) => {
         const on = this.sel === i && this.text === null, mk = { on: "●", off: "○", yes: "■", not: "□", no: " ", turn: "" }[st]
@@ -353,10 +437,19 @@ export class Setup {
         const [k, , g] = LOOK[this.sel]!
         G.str(x, ++r, (LOOKNOTE[k]?.[g(this.cfg)] ?? "").slice(0, cw), DIM)
       }
-      if (this.text !== null) this.drawText(G, x, (r += 2) - 1, t, c, s.id === "mind" ? "http://" : "~/")
+      if (this.text !== null)
+        this.drawText(G, x, (r += 2) - (opts.length ? 1 : 2), t, c,
+          sub?.phase === "key" ? "paste it here" : sub ? "model name" : s.id === "mind" ? "http://" : "~/", sub?.phase === "key")
     }
+    const note = sub?.phase === "key" ? `Kept in secrets.json, which only you can read; never in config.json. Or set $${sub.p.env}.`
+      : sub ? `Hosted: what you ask, and what it reads, are sent to ${sub.p.where}.`
+      : s.id === "mind" && hosted(this.cfg.provider) ? `Hosted: what you ask, and what it reads, are sent to ${hosted(this.cfg.provider)!.where}.`
+      : s.note
     if (this.msg) G.str(x, h - 5, this.msg.slice(0, cw), c)
-    else if (s.note && !this.run && age > 0.5) G.str(x, h - 5, s.note.slice(0, cw), HINT)
+    else if (note && !this.run && age > 0.5) {
+      const L = wrap(note, cw).slice(0, 2) // two lines at most, ending where one would
+      L.forEach((line, i) => G.str(x, h - 4 - L.length + i, line, HINT))
+    }
     const pickable = s.id === "work" || s.id === "mind"
     if (!this.run)
       G.str(
@@ -371,8 +464,10 @@ export class Setup {
     }
   }
 
-  private drawText(G: Grid, x: number, r: number, t: number, c: number, hint = "") {
-    const v = this.text ?? ""
+  private drawText(G: Grid, x: number, r: number, t: number, c: number, hint = "", secret = false) {
+    const typed = this.text ?? ""
+    // a key is never drawn: its length, and its last four, say it arrived
+    const v = secret && typed ? "•".repeat(Math.min(24, Math.max(0, typed.length - 4))) + typed.slice(-4) : typed
     G.str(x, r, "› ", c)
     G.str(x + 2, r, v || hint, v ? WHITE : DIM)
     if (t % 1.1 < 0.65) G.chr(x + 2 + v.length, r, "▏", WHITE)
@@ -418,7 +513,12 @@ export class Setup {
       return true
     }
     if (k === "Escape") {
-      if (this.text !== null && s.id !== "you") this.text = null
+      if (s.id === "mind" && this.sub) {
+        this.sub = null
+        this.text = null
+        this.typedKey = this.pendingKey = null
+        this.sel = Math.max(0, this.minds().findIndex((m) => this.isOn(m[2])))
+      } else if (this.text !== null && s.id !== "you") this.text = null
       else back()
       return true
     }
@@ -432,6 +532,22 @@ export class Setup {
           }
           this.cfg.you = v.slice(0, 32)
           next()
+        } else if (s.id === "mind" && this.sub?.phase === "key") {
+          if (v.length < 8 || /\s/.test(v)) {
+            this.msg = "That does not look like a key: paste it whole."
+            return true
+          }
+          this.typedKey = v
+          this.sub.phase = "model"
+          this.sel = 0
+          this.text = this.sub.p.models.length ? null : ""
+        } else if (s.id === "mind" && this.sub) {
+          if (!v) {
+            this.msg = "Name a model."
+            return true
+          }
+          this.useHosted(v.slice(0, 120))
+          next()
         } else if (s.id === "mind") {
           if (!/^https?:\/\/\S+/.test(v)) {
             this.msg = "It should start with http:// or https://"
@@ -439,6 +555,7 @@ export class Setup {
           }
           this.cfg.endpoint = v.replace(/\/+$/, "").replace(/(?<!\/v1)$/, "/v1")
           this.cfg.model = new URL(v).host
+          this.openai()
           this.text = null
           next()
         } else if (s.id === "work") {
@@ -452,7 +569,7 @@ export class Setup {
           next()
         }
       } else if (k === "Backspace") this.text = this.text.slice(0, -1)
-      else if (k.length === 1 && !e.ctrlKey) this.text = (this.text + k).slice(0, 200)
+      else if (k.length === 1 && !e.ctrlKey) this.text = (this.text + k).slice(0, 400)
       return true
     }
     if (k === "ArrowDown") this.sel = Math.min(opts.length - 1, this.sel + 1)
@@ -464,12 +581,25 @@ export class Setup {
     } else if (k === " " || k === "Enter") {
       if (s.id === "mind") {
         const o = this.minds()[this.sel]!
+        if (o[2].startsWith("model:")) {
+          if (!o[2].slice(6)) this.text = this.cfg.provider === this.sub?.p.name ? this.cfg.model : ""
+          else {
+            this.useHosted(o[2].slice(6))
+            if (k === "Enter") next()
+          }
+          return true
+        }
+        if (o[2].startsWith("hosted:")) {
+          this.pickHosted(hosted(o[2].slice(7))!)
+          return true
+        }
         if (!o[2]) {
-          this.text = this.cfg.endpoint
+          this.text = hosted(this.cfg.provider) ? "" : this.cfg.endpoint
           return true
         }
         this.cfg.endpoint = o[2]
         this.cfg.model = o[0]
+        this.openai()
         if (k === "Enter") next()
       } else if (s.id === "work") {
         const o = this.dirs()[this.sel]

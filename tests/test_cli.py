@@ -1,0 +1,186 @@
+"""The daex command (daexcli.py): config, doctor, and restarting the Portal, in folders and on
+a port of the test's own.
+
+    python -m unittest tests.test_cli
+"""
+
+import contextlib
+import io
+import json
+import os
+import socket
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPO)]
+
+import daexcli  # noqa: E402
+import daexconfig  # noqa: E402
+from test_protocol import FakeModel, reply  # noqa: E402
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Sandbox:
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self._env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "DAEX_PORTAL_PORT")}
+        os.environ["XDG_CONFIG_HOME"] = str(self.base / "c")
+        os.environ["XDG_STATE_HOME"] = str(self.base / "s")
+        os.environ["DAEX_PORTAL_PORT"] = str(free_port())
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.tmp.cleanup()
+
+    def daex(self, *argv, stdin_key=None) -> tuple[int, str]:
+        out = io.StringIO()
+        patch = mock.patch.object(daexcli, "_read_key", lambda name: stdin_key or "")
+        with patch, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = daexcli.main(list(argv))
+        return code, out.getvalue()
+
+
+class ConfigCommandTest(Sandbox, unittest.TestCase):
+    def test_providers_keys_and_roles(self):
+        code, out = self.daex("config", "provider", "add", "anthropic", "--model", "claude-sonnet-5-5",
+                              stdin_key="sk-ant-xyz")
+        self.assertEqual(code, 0, out)
+        cfg = daexconfig.load()
+        self.assertEqual(cfg["providers"]["anthropic"], {"kind": "anthropic", "key": "secret:anthropic"})
+        self.assertEqual(cfg["models"]["main"], {"provider": "anthropic", "model": "claude-sonnet-5-5"})
+        self.assertEqual(daexconfig.secrets(), {"anthropic": "sk-ant-xyz"})
+        self.assertNotIn("sk-ant-xyz", daexconfig.config_file().read_text())
+        code, out = self.daex("config", "provider", "add", "ollama", "--use", "memory")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(daexconfig.load()["providers"]["ollama"]["url"], "http://127.0.0.1:11434/v1")
+        code, out = self.daex("config", "provider", "add", "mystery")
+        self.assertEqual(code, 1)
+        self.assertIn("say what mystery is", out)
+        # a provider that runs a role is not removed by accident
+        code, out = self.daex("config", "provider", "remove", "anthropic")
+        self.assertEqual(code, 1)
+        self.assertIn("runs main", out)
+        code, out = self.daex("config", "provider", "remove", "anthropic", "--force")
+        self.assertEqual(code, 0, out)
+        self.assertIsNone(daexconfig.load()["models"]["main"])
+        self.assertEqual(daexconfig.secrets(), {})  # its key went with it
+        code, out = self.daex("config", "show")
+        self.assertIn("memory  (the server’s) on ollama", out)
+
+    def test_set_refuses_what_would_break_the_config(self):
+        self.assertEqual(self.daex("config", "set", "agent.maxTurns", "4")[0], 0)
+        code, out = self.daex("config", "set", "agent.maxTurns", "0")
+        self.assertEqual(code, 1)
+        self.assertIn("not saved", out)
+        self.assertEqual(daexconfig.load()["agent"]["maxTurns"], 4)
+        self.assertEqual(self.daex("config", "get", "agent.maxTurns"), (0, "4\n"))
+        self.assertEqual(self.daex("config", "set", "version", "3")[0], 1)
+
+    def test_migrate_keeps_a_backup(self):
+        path = daexconfig.config_file()
+        path.parent.mkdir(parents=True)
+        v1 = {"you": "me", "endpoint": "http://127.0.0.1:8080/v1", "model": "m", "root": "/tmp"}
+        path.write_text(json.dumps(v1))
+        code, out = self.daex("config", "migrate")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads((path.parent / "config.v1.json.bak").read_text()), v1)
+        self.assertEqual(json.loads(path.read_text())["version"], 2)
+        self.assertIn("already", self.daex("config", "migrate")[1])
+
+    def test_use_keeps_the_model_of_the_same_server(self):
+        self.daex("config", "provider", "add", "local", "--kind", "openai", "--url", "http://127.0.0.1:8080/v1",
+                  "--model", "qwen")
+        self.daex("config", "set", "models.main.context", "8192")
+        self.assertEqual(self.daex("config", "use", "local")[0], 0)
+        self.assertEqual(daexconfig.load()["models"]["main"], {"provider": "local", "model": "qwen", "context": 8192})
+
+
+class DoctorTest(Sandbox, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.model = FakeModel()
+        self.model.gets = {"/v1/models": {"data": [{"id": "m"}]},
+                           "/props": {"default_generation_settings": {"n_ctx": 4096}}}
+
+    def tearDown(self):
+        self.model.close()
+        super().tearDown()
+
+    def test_it_finds_what_is_wrong_and_asks_the_local_model(self):
+        cfg = daexconfig.complete({"version": 2, "you": "me", "root": str(self.base),
+                                   "providers": {"local": {"kind": "openai", "url": self.model.endpoint},
+                                                 "far": {"kind": "openai", "url": "https://x.invalid/v1", "key": "secret:far"}},
+                                   "models": {"main": {"provider": "local", "model": "m"},
+                                              "memory": {"provider": "far", "model": "small"}, "embed": None}})
+        daexconfig.save(cfg)
+        daexconfig.config_file().chmod(0o644)
+        self.model.script = [reply(calls=[("get_time", {})])]
+        with mock.patch.object(daexcli, "systemd", lambda: {"systemd": False, "installed": False, "active": False,
+                                                            "pid": None, "path": self.base / "unit"}):
+            code, out = self.daex("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("config.json can be read by others (644)", out)
+        self.assertIn("main: m on local answers (on this machine/network), context 4,096", out)
+        self.assertIn("answered and called a tool", out)  # local models are always asked
+        self.assertEqual(self.model.requests[-1]["tools"][0]["function"]["name"], "get_time")
+        self.assertIn("memory: small on far: its key (secret:far) is not there", out)
+        self.assertIn("the Portal is not running", out)
+        self.assertIn("no systemd here", out)
+        # --fix makes the file private (the Portal it would start is not wanted in a test)
+        with mock.patch.object(daexcli, "systemd", lambda: {"systemd": False, "installed": False, "active": False,
+                                                            "pid": None, "path": self.base / "unit"}), \
+                mock.patch.object(daexcli, "start_portal", lambda port: False):
+            self.model.script = [reply(calls=[("get_time", {})])]
+            self.daex("doctor", "--fix")
+        self.assertEqual(stat.S_IMODE(daexconfig.config_file().stat().st_mode), 0o600)
+
+
+class PortalControlTest(Sandbox, unittest.TestCase):
+    def test_the_code_hash_is_the_portal_s(self):
+        from portal.server import code_hash
+        self.assertEqual(daexcli.checkout_code(), code_hash())
+
+    def test_listener_pid_finds_who_holds_a_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            self.assertEqual(daexcli.listener_pid(s.getsockname()[1]), os.getpid())
+        self.assertIsNone(daexcli.listener_pid(free_port()))
+
+    def test_start_restart_and_status(self):
+        port = int(os.environ["DAEX_PORTAL_PORT"])
+        daexconfig.save(daexconfig.complete({"version": 2}))
+        with mock.patch.object(daexcli, "systemd", lambda: {"systemd": False, "installed": False, "active": False,
+                                                            "pid": None, "path": self.base / "unit"}):
+            try:
+                self.assertTrue(daexcli.start_portal(port))
+                first = daexcli.health(port)
+                self.assertEqual(first["code"], daexcli.checkout_code())
+                code, out = self.daex("restart")
+                self.assertEqual(code, 0, out)
+                second = daexcli.health(port)
+                self.assertNotEqual(second["pid"], first["pid"])
+                self.assertIn("this checkout", out)
+                code, out = self.daex("status")
+                self.assertEqual(code, 0, out)
+                self.assertIn("this checkout's", out)
+            finally:
+                h = daexcli.health(port)
+                if h:
+                    daexcli.stop_pid(h["pid"])
+
+
+if __name__ == "__main__":
+    unittest.main()

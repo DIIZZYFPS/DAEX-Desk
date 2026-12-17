@@ -124,8 +124,10 @@ def _around(text: str, words: list[str], limit: int) -> str:
 class Embedder:
     """An OpenAI-style /embeddings endpoint. Quiet when it is down: search goes on without it."""
 
-    def __init__(self, url: str | None):
+    def __init__(self, url: str | None, key: str | None = None, model: str | None = None):
         self.url = url.rstrip("/") + "/embeddings" if url else None
+        self.key = key  # a hosted embedder's
+        self.model = model or "embedding"  # llama.cpp serves the one it has, whatever is asked
         self._down_until = 0.0
 
     @property
@@ -136,8 +138,11 @@ class Embedder:
         """A unit-length float32 vector, or None."""
         if not self.available:
             return None
-        body = json.dumps({"input": text[:EMBED_CHARS], "model": "embedding"}).encode()
-        request = urllib.request.Request(self.url, body, {"Content-Type": "application/json"})
+        body = json.dumps({"input": text[:EMBED_CHARS], "model": self.model}).encode()
+        headers = {"Content-Type": "application/json"}
+        if self.key:
+            headers["Authorization"] = f"Bearer {self.key}"
+        request = urllib.request.Request(self.url, body, headers)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 vector = json.load(response)["data"][0]["embedding"]
@@ -170,14 +175,15 @@ def _similarities(query: bytes, rows: list[tuple[int, bytes]]) -> list[tuple[flo
 
 
 class Store:
-    def __init__(self, path: Path, embedder: str | None = None):
+    def __init__(self, path: Path, embedder: str | None = None, key: str | None = None,
+                 model: str | None = None):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = path
         self.db = _connect(path)
         self.db.executescript(SCHEMA)
         path.chmod(0o600)
-        self.embedder = Embedder(embedder)
+        self.embedder = Embedder(embedder, key, model)
         self._jobs: "queue.Queue[int | None]" = queue.Queue()
         self._thread: threading.Thread | None = None
 

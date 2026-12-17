@@ -1,0 +1,119 @@
+# Config, models and the `daex` command
+
+## The `daex` command
+
+One command for this machine, run from the checkout it lives in:
+
+A first install, from a clone: `./install.sh`. It checks for Python 3.10+, `websockets` and
+bun (and names the command for any that is missing: it installs nothing system-wide), links
+`daex` into `~/.local/bin`, then runs `daex update`. Flags pass through: `./install.sh --skip-tests`.
+
+```sh
+python3 daexcli.py install     # just the link: ~/.local/bin/daex → bin/daex
+daex                           # the TUI, from any folder (daex --setup, daex ~/Projects/x ...)
+daex ask "question"            # one answer in the terminal (daex.py)
+daex update                    # apply this checkout: tests, build, restart the Portal
+daex doctor [--fix] [--live]   # what is wrong, and how to fix it
+daex config ...                # the config, its providers and keys (below)
+daex status | restart          # the Portal
+daex portal ...                # the Portal's own commands (python -m portal ...)
+```
+
+**`daex update`** applies the checkout as it is (`--pull` does `git pull --ff-only` first, on a
+clean tree):
+
+1. migrates and validates the config
+2. installs the TUI's packages if `package.json` or `bun.lock` changed
+3. runs both test suites (`--skip-tests` skips them); a failure stops it before anything restarts
+4. builds `tui/dist/daex-tui` (`--no-build` skips it)
+5. installs the Portal's systemd user unit if there is none (`--no-unit` skips it)
+6. waits until no answer is running and no approval is waiting (`--wait N`, default 120 s;
+   `--force` cuts them short), then restarts the Portal, and checks that the new one reports
+   the checkout's code hash
+
+If the Portal already runs this code, it is left alone. A Portal started by hand or by the TUI
+is stopped and handed to the unit.
+
+**`daex doctor`** checks the code and what it needs, the config (version, validity, file modes,
+keys written in the clear), every model role (reachable, key accepted, model listed, a one-tool
+test on local models), the embedder, the Portal (running, on this code, config applied, unit),
+paired devices and Tailscale, and leftovers from older versions. It exits 1 if anything is wrong.
+`--fix` does what is safe: migrate the config, make files private, move keys into
+`secrets.json`, install the unit, restart a Portal on old code (when idle), remove the stale
+agent copy. `--live` also asks hosted models one tiny question, which costs a few tokens.
+
+## The config
+
+`~/.config/daex/config.json`, version 2. The schema is `schema/v1/config.json`, the reader
+`daexconfig.py` (Python) and `tui/src/config.ts` (TUI). A version 1 file (the flat one setup
+wrote before) is read as version 2 and rewritten as it on the next save, or with
+`daex config migrate`, which keeps `config.v1.json.bak`. Keys a program does not know are kept.
+
+```json
+{
+  "version": 2,
+  "you": "diizzy",
+  "root": "/home/me/Projects/DAEX-Desk",
+  "providers": {
+    "local":     {"kind": "openai", "url": "http://127.0.0.1:8080/v1"},
+    "embed":     {"kind": "openai", "url": "http://127.0.0.1:8090/v1"},
+    "anthropic": {"kind": "anthropic", "key": "secret:anthropic"}
+  },
+  "models": {
+    "main":   {"provider": "local", "model": "Qwen4-35B-A3B", "context": 0},
+    "memory": {"provider": "anthropic", "model": "claude-haiku-5-5"},
+    "embed":  {"provider": "embed"}
+  },
+  "agent":  {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"], "compaction": "extractive"},
+  "portal": {"port": 8795, "lendModel": "local", "localOnly": false},
+  "tui":    {"look": {"scheme": "ash", "space": "share", "fall": 2, "boxes": "focus"}}
+}
+```
+
+- **providers**: the servers. `kind` is `openai` (llama.cpp, Ollama, vLLM, LM Studio, OpenAI,
+  OpenRouter, Groq: anything that speaks `/v1/chat/completions`) or `anthropic` (the Messages
+  API, with prompt caching and thinking kept across tool calls). `url` is optional for
+  `anthropic`. `headers` adds request headers (OpenRouter's `HTTP-Referer`, for one).
+- **models**: which provider and model each role uses. `main` answers. `memory` writes the
+  summaries when the history is compacted (`null`: the main model). `embed` gives recall its
+  vectors (`null`: keyword search only). `context` (0: ask the server) and `maxOutput` are
+  optional.
+- **agent**: `budget` is the history's token budget (0: sized from the model), `maxTurns` the
+  steps per question, `hands` what it may do (`read`, `write`, `run`; the last two ask first),
+  `temperature` (not sent to Claude, which thinks), `compaction` (`extractive` or `model`).
+- **portal**: its port (the model it lends is on the next one); `lendModel` says which main
+  model paired devices may use: `local` (only one on this machine or network), `any` (a hosted
+  one too, on your key and bill) or `off`; `localOnly` listens on this machine only.
+
+The Portal checks the file every 2 seconds. When the model, limits or hands change, each
+session's agent restarts with them after any turn it is running. Turn numbers carry on.
+
+### Keys
+
+A provider's `key` is a reference, never the key:
+
+- `secret:NAME` reads `~/.config/daex/secrets.json` (mode 0600). `daex config key set NAME`
+  asks for it without echoing it, and setup in the TUI writes it there.
+- `env:VAR` reads an environment variable. The Portal runs as a systemd unit, which does not
+  see your shell's variables: `daex doctor` warns when a reference would come up empty there.
+
+A key written straight into `config.json` still works; `daex doctor --fix` moves it.
+
+### Hosted models
+
+What you ask, and what the agent reads from your projects, are sent to the provider. The TUI
+says so in setup, in settings and in the side panel, and `daex config show` marks each role
+"this machine/network" or "hosted". Tool approvals work the same on any model.
+
+```sh
+daex config provider add anthropic --model claude-sonnet-5-5   # asks for the key; becomes main
+daex config provider test anthropic --live                     # one tool call: a few tokens
+daex config use local --role main                              # back to the local model
+daex config use anthropic claude-haiku-5-5 --role memory       # summaries on a small model
+daex config provider add openrouter                            # added, used by nothing yet
+daex config set agent.maxTurns 20
+daex config show                                               # keys shown as references only
+```
+
+Presets for `provider add`: `anthropic`, `openai`, `openrouter`, `groq`, `ollama`, `llamacpp`,
+`lmstudio`. Any other name needs `--kind` and `--url`.

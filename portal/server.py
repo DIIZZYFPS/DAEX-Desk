@@ -5,7 +5,9 @@ A connection starts with the client's hello, which names a session to follow: a 
 or else the latest session of that surface kind, started with no project open if there is
 none. A session is a conversation, not a folder: any client that may chat opens one of the
 listed projects in it (project.open, projects.py). Only this machine may name a folder in its
-hello (`root`), which opens it as a project, or set the agent's settings. The Portal answers
+hello (`root`), which opens it as a project. The agent's settings are the config's
+(daexconfig.py): when the file changes, each session's agent restarts before its next turn,
+never during one. The Portal answers
 with its own hello (id 0), then the logged events after `since`, then everything live.
 
 Devices that are refused for having no record are kept as pairing requests (pairing.py) and
@@ -15,6 +17,7 @@ shown to this machine's clients, which answer with device.decision.
 import asyncio
 import json
 import logging
+import os
 import signal
 from http import HTTPStatus
 from pathlib import Path
@@ -23,11 +26,12 @@ from urllib.parse import parse_qs, urlsplit
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
+import daexconfig
 import events
 import projects
 
 from .auth import Caller, Gate, Refused, tailnet_addresses
-from .config import DEFAULT_PORT, Device, Settings, load_devices, local_token, save_devices, state_dir
+from .config import DEFAULT_PORT, REPO, Device, Settings, load_devices, local_token, save_devices, state_dir
 from .log import Log
 from .model import ModelProxy, describe
 from .pairing import Pairing
@@ -36,6 +40,7 @@ from .sessions import Connection, Session, new_row
 log = logging.getLogger("portal")
 HELLO_TIMEOUT = 10.0
 WATCH_EVERY = 5.0  # how often pairing requests are checked against the device records
+CONFIG_EVERY = 2.0  # how often the config file is looked at for changes
 # What each client event needs the caller to be allowed.
 NEEDS = {events.MESSAGE_USER: "chat", events.SESSION_NEW: "chat", events.TURN_CONTROL: "chat",
          events.PROJECT_OPEN: "chat", events.APPROVAL_DECISION: "approve"}
@@ -61,12 +66,15 @@ class Portal:
         self._callers: dict[int, Caller] = {}
         self.pairing = Pairing()
         self.model_port: int | None = None  # where the model is lent (model.py), once listening
+        self.started = events.now()
+        self.code = code_version()  # the checkout it runs, so `daex doctor` can tell it is stale
+        self._config_seen = _config_mtime()
 
     # ---- HTTP, and the check before a WebSocket opens ----
     async def process_request(self, connection: ServerConnection, request):
         url = urlsplit(request.path)
         if url.path == "/v1/health":
-            return _json(connection, HTTPStatus.OK, {"ok": True, "v": events.V})
+            return _json(connection, HTTPStatus.OK, self.health())
         if url.path not in ("/v1/stream", "/v1/sessions", "/v1/devices", "/v1/model"):
             return _json(connection, HTTPStatus.NOT_FOUND, {"error": "not found"})
         try:
@@ -96,12 +104,13 @@ class Portal:
         """Where a device reaches the desktop's model, and what it is (discovery)."""
         if "chat" not in caller.may:
             return _json(connection, HTTPStatus.FORBIDDEN, {"error": f"{caller.who} may not use the model"})
-        if not self.model_port:
+        upstream = self.settings().lent_upstream()
+        if not self.model_port or not upstream:
             return _json(connection, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "the model is not lent here"})
         # The address the device used to reach this port (a MagicDNS name, an IP) reaches the next.
         host = request.headers.get("Host", "127.0.0.1")
         host = host.rsplit(":", 1)[0] if host.count(":") == 1 or host.startswith("[") else host
-        info = await describe(self.settings().endpoint)
+        info = await describe(upstream, self.settings().lent_key)
         return _json(connection, HTTPStatus.OK, {
             "base": f"http://{host}:{self.model_port}/v1", "port": self.model_port, "path": "/v1",
             "api": "openai", **info})
@@ -118,6 +127,33 @@ class Portal:
             log.info("%s (%s) asks to connect", node, unknown["address"])
             self.tell_local(events.DEVICE_REQUEST, knock.data())
         return None
+
+    def health(self) -> dict:
+        """Open to anyone who can reach it: nothing private. `busy` is what a restart would cut."""
+        busy = sum(len(s.pending) for s in self.sessions.values())
+        waiting = sum(len(self.log.pending_approvals(s.row.id)) for s in self.sessions.values())
+        return {"ok": True, "v": events.V, **self.code, "started": self.started,
+                "pid": os.getpid(), "busy": busy, "approvals": waiting,
+                "config": self.settings().signature}
+
+    async def apply_config(self) -> None:
+        """The config changed: each session's agent restarts with it, after any turn running."""
+        settings = self.settings()
+        for session in list(self.sessions.values()):
+            if _differs(session.settings, settings):
+                log.info("%s: the settings changed; its agent restarts", session.row.id)
+                await session.restart(settings)
+
+    async def watch_config(self) -> None:
+        while True:
+            await asyncio.sleep(CONFIG_EVERY)
+            seen = _config_mtime()
+            if seen != self._config_seen:
+                self._config_seen = seen
+                try:
+                    await self.apply_config()
+                except Exception:  # a broken config must not stop the Portal
+                    log.exception("applying the changed config failed")
 
     def tell_local(self, kind: str, data: dict) -> None:
         """A notice for this machine's clients, whichever session they follow."""
@@ -207,7 +243,8 @@ class Portal:
             "surface": session.row.surface, "root": session.row.root or None,
             "project": _project_name(session.row.root, listed),
             "projects": [{"name": p.name, "root": p.root} for p in listed],
-            "restored": int(info.get("restored", 0)), "endpoint": session.settings.endpoint,
+            "restored": int(info.get("restored", 0)), "endpoint": str(info.get("endpoint") or ""),
+            **({"model": info["model"]} if isinstance(info.get("model"), dict) else {}),
             "budget": int(info.get("budget") or session.settings.budget),
             "max_turns": session.settings.max_turns,
             "hands": list(info.get("hands") or session.settings.hands),
@@ -263,16 +300,9 @@ class Portal:
         surface = str(hello.get("surface", "text"))
         caps = hello.get("caps") if isinstance(hello.get("caps"), dict) else {}
         local = caller.who == "local"
-        settings = self.settings()
-        wanted = hello.get("agent") if isinstance(hello.get("agent"), dict) else {}
-        if wanted and not local:
+        if hello.get("agent") and not local:  # older TUIs sent settings; they are the config's now
             raise ValueError("only this machine can set the agent's settings")
-        if wanted:
-            settings.endpoint = str(wanted.get("endpoint") or settings.endpoint)
-            settings.budget = int(wanted.get("budget") or settings.budget)
-            settings.max_turns = int(wanted.get("max_turns") or settings.max_turns)
-            if isinstance(wanted.get("hands"), list):
-                settings.hands = tuple(h for h in wanted["hands"] if h in ("read", "write", "run"))
+        settings = self.settings()
 
         row, open_root = None, None
         if hello.get("root"):
@@ -298,7 +328,7 @@ class Portal:
         if session is None:
             session = self.sessions[row.id] = Session(row, settings, caps, self.log)
             await session.start()
-        elif wanted and _differs(session.settings, settings):
+        elif _differs(session.settings, settings):
             await session.restart(settings)
         elif not session.running:
             await session.start()
@@ -319,7 +349,42 @@ def _project_name(root: str, listed: list) -> str | None:
 
 
 def _differs(a: Settings, b: Settings) -> bool:
-    return ((a.endpoint, a.budget, a.max_turns, a.hands) != (b.endpoint, b.budget, b.max_turns, b.hands))
+    return (a.signature, a.budget, a.max_turns, a.hands) != (b.signature, b.budget, b.max_turns, b.hands)
+
+
+def _config_mtime() -> float | None:
+    try:
+        return daexconfig.config_file().stat().st_mtime
+    except OSError:
+        return None
+
+
+def code_version() -> dict:
+    """The commit this checkout is at and whether it had changes, read once at start."""
+    import subprocess
+
+    def git(*args) -> str:
+        try:
+            return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
+                                  timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    commit = git("rev-parse", "HEAD")
+    return {"commit": commit or None, "dirty": bool(git("status", "--porcelain", "--untracked-files=no")) if commit else None,
+            "code": code_hash()}
+
+
+def code_hash() -> str:
+    """A hash of the agent's own source files, so uncommitted edits count as a new version."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for path in sorted([*REPO.glob("*.py"), *(REPO / "portal").glob("*.py"), REPO / "schema/v1/events.json"]):
+        try:
+            h.update(path.name.encode() + b"\0" + path.read_bytes())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
 
 
 def _json(connection: ServerConnection, status: HTTPStatus, body: dict):
@@ -342,6 +407,7 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
     portal = Portal(log_, gate or Gate(local_token()))
     done = loop.create_future()
     watcher = asyncio.create_task(portal.watch_pairing())
+    config_watcher = asyncio.create_task(portal.watch_config())
 
     def stop() -> None:
         loop.call_soon_threadsafe(lambda: done.done() or done.set_result(None))
@@ -353,7 +419,7 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
                      max_size=2**20, ping_interval=20, ping_timeout=20) as server:
         bound = sorted({s.getsockname()[1] for s in server.sockets})
         log.info("listening on %s, port %s", ", ".join(hosts), ", ".join(map(str, bound)))
-        proxy = ModelProxy(portal.gate, lambda: portal.settings().endpoint, portal.knocked)
+        proxy = ModelProxy(portal.gate, lambda: portal.settings(), portal.knocked)
         lent = await asyncio.start_server(
             proxy.handle, hosts, model_port if model_port is not None else (port + 1 if port else 0),
             limit=2**16)
@@ -364,4 +430,5 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
         await done
         lent.close()
     watcher.cancel()
+    config_watcher.cancel()
     await portal.close()
