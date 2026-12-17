@@ -1,10 +1,14 @@
 """python -m portal: serve, check, and manage which Tailscale devices may connect.
 
-    python -m portal serve [--port N] [--local-only]
+    python -m portal serve [--port N] [--local-only] [--model-port N]
     python -m portal status
     python -m portal devices                      # the records, and the tailnet's machines
     python -m portal devices add NODE [--name NAME] [--login USER] [--may chat,read,approve]
     python -m portal devices remove NAME
+    python -m portal devices pending              # devices asking to connect (the TUI asks too)
+    python -m portal projects                     # the projects a conversation can open
+    python -m portal projects add FOLDER [--name NAME]
+    python -m portal projects remove NAME
     python -m portal token                        # where the local token is kept
     python -m portal approvals [--limit N]        # who approved what, and the policy file
     python -m portal unit                         # a systemd user unit for this checkout
@@ -50,6 +54,8 @@ def main() -> int:
     serve = sub.add_parser("serve")
     serve.add_argument("--port", type=int, default=DEFAULT_PORT)
     serve.add_argument("--local-only", action="store_true", help="do not listen on Tailscale")
+    serve.add_argument("--model-port", type=int,
+                       help="where paired devices use the desktop's model (default: the port after --port)")
     serve.add_argument("-v", "--verbose", action="store_true")
     status = sub.add_parser("status")
     status.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -62,6 +68,15 @@ def main() -> int:
     add.add_argument("--may", default="chat,read", help="chat, read, approve (comma-separated)")
     remove = dsub.add_parser("remove")
     remove.add_argument("name")
+    pending = dsub.add_parser("pending")
+    pending.add_argument("--port", type=int, default=DEFAULT_PORT)
+    projects_ = sub.add_parser("projects")
+    psub = projects_.add_subparsers(dest="action")
+    padd = psub.add_parser("add")
+    padd.add_argument("folder")
+    padd.add_argument("--name")
+    premove = psub.add_parser("remove")
+    premove.add_argument("name")
     sub.add_parser("token")
     approvals = sub.add_parser("approvals")
     approvals.add_argument("--limit", type=int, default=30)
@@ -73,7 +88,7 @@ def main() -> int:
                             format="%(asctime)s %(levelname)s %(message)s")
         # It logs every plain HTTP request (health, sessions) as a rejected WebSocket.
         logging.getLogger("websockets.server").setLevel(logging.WARNING)
-        asyncio.run(server.run(args.port, args.local_only))
+        asyncio.run(server.run(args.port, args.local_only, model_port=args.model_port))
         return 0
     if args.cmd == "status":
         return status_(args.port)
@@ -81,6 +96,8 @@ def main() -> int:
         local_token()
         print(token_file())
         return 0
+    if args.cmd == "projects":
+        return projects_cmd(args)
     if args.cmd == "approvals":
         return approvals_(args.limit)
     if args.cmd == "unit":
@@ -122,7 +139,51 @@ def status_(port: int) -> int:
     return 0
 
 
+def projects_cmd(args) -> int:
+    import projects
+    if args.action == "add":
+        try:
+            p = projects.add(args.folder, args.name)
+        except ValueError as exc:
+            print(exc)
+            return 1
+        print(f"{p.name}: {p.root}")
+        return 0
+    if args.action == "remove":
+        if not projects.remove(args.name):
+            print(f"no project called {args.name} in {projects.projects_file()}"
+                  " (the setup's folder is always one: change it in the TUI's setup)")
+            return 1
+        print(f"{args.name} removed")
+        return 0
+    listed = projects.load()
+    print("projects a conversation can open:" if listed else "no projects yet")
+    for p in listed:
+        print(f"  {p.name:20} {p.root}")
+    return 0
+
+
+def pending_(port: int) -> int:
+    request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/devices",
+                                     headers={"Authorization": f"Bearer {local_token()}"})
+    try:
+        pending = json.load(urllib.request.urlopen(request, timeout=3))["pending"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
+        print(f"cannot ask the Portal on port {port}: {exc}")
+        return 1
+    if not pending:
+        print("no device is asking to connect")
+    for k in pending:
+        user = f", user {k['login']}" if k.get("login") else ""
+        print(f"  {k['node']} ({k['address']}{user}) since {k['first']}\n"
+              f"    let it in: python -m portal devices add {k['node']}"
+              + (f" --login {k['login']}" if k.get("login") else ""))
+    return 0
+
+
 def devices_(args) -> int:
+    if args.action == "pending":
+        return pending_(args.port)
     devices = load_devices()
     if args.action == "add":
         name = args.name or args.node

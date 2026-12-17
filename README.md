@@ -11,6 +11,9 @@ A small, provider-agnostic agent harness for a local OpenAI-compatible model.
 - `tools.py`: the agent's tools, all confined to the project folder: reading (`list_dir`,
   `find_files`, `search`, `read_file`), and if setup gives them, changing files (`write_file`,
   `edit_file`) and running commands (`run_command`)
+- `projects.py`: the projects a conversation can open (`~/.config/daex/projects.json`, and the
+  setup's folder). A conversation starts with none open and talks about anything; the user
+  (`/project` in the TUI, `project.open` from the phone) or the agent (`open_project`) opens one
 - `gate.py`: execution gating: every change or command is shown as a diff or command and waits
   for an approval from the TUI or the phone, unless the policy in `~/.config/daex/approvals.json`
   allows or forbids it; `python -m portal approvals` lists who approved what
@@ -18,7 +21,9 @@ A small, provider-agnostic agent harness for a local OpenAI-compatible model.
 - `tui/`: the terminal interface (Bun and OpenTUI); see `tui/README.md`
 - `portal/`: the agent as a service (ADR-0003) that the TUI and the phone connect to:
   `python -m portal serve`. Sessions several clients follow, an event log to catch up from,
-  a local token for this machine and Tailscale device records for others. `python -m portal unit`
+  a local token for this machine and Tailscale device records for others; a device that
+  asks to connect is shown in the TUI, which lets it in with a key. Paired devices can also use the
+  desktop's model for their own harness (`portal/model.py`, on the next port). `python -m portal unit`
   prints a systemd user unit. How a client connects: [docs/portal.md](docs/portal.md)
 - `agent_stdio.py`: one session's agent, run by the Portal; speaks the event protocol on stdin
   and stdout

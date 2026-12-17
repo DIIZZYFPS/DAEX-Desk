@@ -587,6 +587,13 @@ class Agent:
                 paged=True,  # bounds its own output
             )
 
+    def set_tools(self, tools: list[Tool], system: str) -> None:
+        """Give the agent other tools and another prompt, keeping its memory and the memory
+        tools. Takes effect at the next step, even within a question."""
+        kept = {n: t for n, t in self.tools.items() if n in ("save_note", "recall")}
+        self.tools = {tool.name: tool for tool in tools} | kept
+        self.system = system + (MEMORY_PROMPT if self.memory.archive else "")
+
     def run(self, task: str) -> Result:
         """Call the LLM, running its tool calls, until it answers or the budget is spent."""
         self._work = []
@@ -604,13 +611,14 @@ class Agent:
             memory.messages.append(recalled)
         task_message = {"role": "user", "content": task}
         memory.messages.append(task_message)
-        system = {"role": "system", "content": self.system}
-        schemas = [tool.schema() for tool in self.tools.values()]
-        overhead = len(json.dumps(system)) + len(json.dumps(schemas))
-        summarize = lambda: self._summarize(system, schemas)  # noqa: E731
         text = ""
 
         for turn in range(1, self.max_turns + 1):
+            # Read each step: a tool call (opening a project) may change the tools and prompt.
+            system = {"role": "system", "content": self.system}
+            schemas = [tool.schema() for tool in self.tools.values()]
+            overhead = len(json.dumps(system)) + len(json.dumps(schemas))
+            summarize = lambda: self._summarize(system, schemas)  # noqa: E731
             self._fit(task_message, overhead, summarize)
             if memory.estimate(overhead) > memory.max_tokens:
                 return Result(text, turn - 1, done=False, reason="over_budget")

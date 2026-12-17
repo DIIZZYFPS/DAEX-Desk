@@ -19,7 +19,8 @@ export interface Envelope<D = Record<string, any>> {
 
 export type Turn = number | null
 
-export interface CoreHello { session: string; conversation: string; surface: string; root: string; restored: number; connection?: string; last?: number; endpoint?: string; budget?: number; max_turns?: number; hands?: string[] }
+export interface Project { name: string; root: string }
+export interface CoreHello { session: string; conversation: string; surface: string; root: string | null; project?: string | null; projects?: Project[]; restored: number; connection?: string; last?: number; endpoint?: string; budget?: number; max_turns?: number; hands?: string[] }
 /** a question taken by the session, sent to everyone following it */
 export interface MessageUserEcho { turn: number; text: string; ref?: number | string | null; connection?: string | null }
 export interface Status {
@@ -34,6 +35,11 @@ export type ErrorCode = "stopped" | "model" | "internal" | "protocol" | "unsuppo
 /** an action waiting for a person; the first approval.decision from any client wins */
 export interface ApprovalRequest { id: string; turn: Turn; tool: string; summary: string; detail: string; risk: "write" | "execute" | "sensitive"; project: string; expires: string }
 /** how a request ended, sent to every follower */
+/** the project open in the conversation changed (null: none is open) */
+export interface SessionProject { project: string | null; root: string | null; by: string; projects?: Project[] }
+/** an unknown device on the tailnet asked to connect; this machine answers with device.decision */
+export interface DeviceRequest { node: string; login?: string | null; address: string; first?: string }
+export interface DeviceDecided { node: string; decision: "allowed" | "denied" | "gone"; by: string; may?: string[] }
 export interface ApprovalDecided { id: string; turn: Turn; decision: "approved" | "denied" | "expired" | "cancelled"; by: string; connection?: string | null; always?: boolean; reason?: string }
 export interface ErrorData { turn: Turn; code: ErrorCode; message: string }
 
@@ -59,6 +65,8 @@ export type ClientEvent =
   | { type: "turn.control"; data: { action: "stop" | "pause" | "resume"; turn?: number } }
   | { type: "session.new"; data: Record<string, never> }
   | { type: "approval.decision"; data: { id: string; decision: "approve" | "deny"; always?: boolean; reason?: string } }
+  | { type: "project.open"; data: { project: string | null } }
+  | { type: "device.decision"; data: { node: string; decision: "allow" | "deny"; approve?: boolean } }
 
 /** one line to send: the client's events carry no id, the core numbers only its own */
 export function encode(e: ClientEvent): string {
@@ -88,7 +96,8 @@ export function toAgentEvent(e: Envelope): Translated {
   const d = e.data as any
   switch (e.type) {
     case "hello":
-      return { event: { type: "ready", restored: Number((d as CoreHello).restored) || 0, budget: Number((d as CoreHello).budget) || undefined } }
+      return { event: { type: "ready", restored: Number((d as CoreHello).restored) || 0, budget: Number((d as CoreHello).budget) || undefined,
+        ...("project" in d && { project: (d as CoreHello).project ?? null, root: (d as CoreHello).root ?? null, projects: (d as CoreHello).projects ?? [] }) } }
     case "status": {
       const s = d as Status
       if (s.kind === "thinking") return { event: { type: "infer" } }
@@ -112,6 +121,18 @@ export function toAgentEvent(e: Envelope): Translated {
     }
     case "session.reset":
       return { event: { type: "reset" } }
+    case "session.project": {
+      const x = d as SessionProject
+      return { event: { type: "project", name: x.project, root: x.root, by: x.by, projects: x.projects } }
+    }
+    case "device.request": {
+      const x = d as DeviceRequest
+      return { event: { type: "device", node: x.node, login: x.login ?? null, address: x.address } }
+    }
+    case "device.decision": {
+      const x = d as DeviceDecided
+      return { event: { type: "deviceDecided", node: x.node, decision: x.decision, by: x.by } }
+    }
     case "approval.request": {
       const r = d as ApprovalRequest
       return { event: { type: "approval", id: r.id, tool: r.tool, summary: r.summary, detail: r.detail, risk: r.risk, expires: r.expires } }

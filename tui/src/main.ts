@@ -110,6 +110,8 @@ const app = createApp(
     stop: () => agent?.stop(),
     forget: () => agent?.forget(),
     decide: (id, approve, always) => agent?.decide(id, approve, always),
+    openProject: (name) => agent?.openProject(name),
+    decideDevice: (node, allow, approve) => agent?.decideDevice(node, allow, approve),
     // a request waits for you: the bell marks the tab or window in most terminals, even when another one is in front
     bell: () => {
       try {

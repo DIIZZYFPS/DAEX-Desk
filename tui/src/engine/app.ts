@@ -13,7 +13,10 @@ export type { Config, Machine, Key, Entry }
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
-  | { type: "ready"; restored: number; budget?: number }
+  | { type: "ready"; restored: number; budget?: number; project?: string | null; root?: string | null; projects?: { name: string; root: string }[] }
+  | { type: "project"; name: string | null; root: string | null; by: string; projects?: { name: string; root: string }[] } // opened or put away, by anyone
+  | { type: "device"; node: string; login: string | null; address: string } // an unknown device asks to connect
+  | { type: "deviceDecided"; node: string; decision: string; by: string }
   | { type: "asked"; text: string } // a question from another device following the session
   | { type: "infer" }
   | { type: "step"; name: string; args: string; phrase: string; output: string; chars: number }
@@ -40,6 +43,10 @@ export interface Env {
   stop(): void
   forget(): void
   decide(id: string, approve: boolean, always?: boolean): void
+  /** open a project in the conversation, by name, or none */
+  openProject?(name: string | null): void
+  /** let a device that asked connect, or turn it away */
+  decideDevice?(node: string, allow: boolean, approve?: boolean): void
   /** call for attention outside the window (the terminal bell); optional */
   bell?(): void
   quit(): void
@@ -63,6 +70,7 @@ export interface Remembered {
 /** the slash commands, as the prompt suggests and completes them */
 export const COMMANDS: { name: string; does: string; alias?: string }[] = [
   { name: "/new", does: "forget this conversation and start fresh" },
+  { name: "/project", does: "open one of your projects, or none: /project name" },
   { name: "/view", does: "switch between the chat and him  (Alt+F)" },
   { name: "/settings", does: "how he looks, the model, the folder, the limits" },
   { name: "/setup", does: "first-time setup again" },
@@ -85,15 +93,20 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   // during a conversation the chat has the screen and he keeps the side panel; `him` puts him back beside it
   let him = false
   let pick = 0, picked = "" // the suggested command under the arrow, for the line it was chosen on
-  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number } = {
-    state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8,
+  // project: the one open in the conversation (null: none); undefined until the agent says
+  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; project?: string | null; root?: string | null; projects: { name: string; root: string }[] } = {
+    state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8, projects: [],
   }
-  // approval requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first
-  let asking: { id: string; tool: string; summary: string; detail: string; risk: string; expires: number }[] = []
+  // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
+  // An approval (a change or a command), or a device asking to connect (id "device:<node>").
+  type Asking = { id: string; kind: "approval" | "device"; tool: string; summary: string; detail: string; risk: string; expires: number; node?: string }
+  let asking: Asking[] = []
   let hits: Hit[] = [], last = env.now(), RS: { x: number; w: number; k: number } | null = null
   const look = () => (setup ? setup.cfg.look : cfg?.look) ?? { scheme: "ash", space: "share" as const, fall: 2, boxes: "focus" as const }
   const say = (s: string) => (flash = [s, art.t])
-  const folder = () => (cfg?.root ? cfg.root.split("/").filter(Boolean).at(-1) ?? cfg.root : "")
+  // what the conversation can look at: the open project, or the setup's folder until the agent says
+  const folder = () =>
+    agent.project !== undefined ? agent.project ?? "" : cfg?.root ? cfg.root.split("/").filter(Boolean).at(-1) ?? cfg.root : ""
 
   function textFrame(): Cells {
     if (chat.wants) (him = false), (chat.wants = false)
@@ -133,7 +146,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   // ---------- what he says without a model: written by code from events, so it cannot invent anything ----------
   function greeting(): string {
     if (agent.state === "down" && agent.error) return agent.error
-    if ((first || !chat.log.length) && cfg) return `I have you, ${cfg.you}. I can read ${folder()}, and nothing else.`
+    if ((first || !chat.log.length) && cfg)
+      return folder() ? `I have you, ${cfg.you}. I can read ${folder()}, and nothing else.` : `I have you, ${cfg.you}. No project is open: ask about anything, or /project opens one.`
     const asked = chat.log.filter((m) => m.k === "say" && m.who === "you").length
     if (asked && !started) return `${numw(asked)} question${asked > 1 ? "s" : ""} so far. Enter on an empty line shows them.`
     return ""
@@ -141,13 +155,14 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function status(): string {
     if (!cfg) return ""
     const pct = agent.tokens ? `context ${Math.round((agent.tokens / agent.budget) * 100)}%` : ""
-    return [env.setup.tilde(cfg.root), cfg.model, pct, env.link].filter(Boolean).join(" · ")
+    const where = agent.project === undefined ? env.setup.tilde(cfg.root) : agent.root ? env.setup.tilde(agent.root) : "no project"
+    return [where, cfg.model, pct, env.link].filter(Boolean).join(" · ")
   }
 
   function drawHome() {
     const { w, h } = G, x = Math.max(4, (w >> 1) - 30), g = greeting(), accent = accentNow()
     if (g) wrap(g, 60).forEach((q, i, A) => G.str(x + 2, h - 4 - A.length - 1 + i, q, agent.state === "down" ? hex("#c9a06a") : WHITE))
-    editor.draw(G, x, h - 4, 62, true, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder()}` : "", "", commandMark(accent))
+    editor.draw(G, x, h - 4, 62, true, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder() || "anything"}` : "", "", commandMark(accent))
     G.str(x + 2, h - 2, status().slice(0, 58), FAINT)
     drawCommands(x, h - 6, accent)
     drawApproval(x, h - 6, 62, accent)
@@ -162,7 +177,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (!R.chat) return drawHome()
     chat.draw(G, R, {
       accent, t: art.t, busy, hits, editor, inputOn: true,
-      hint: asking.length ? approvalHint() : busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder()}`,
+      hint: asking.length ? approvalHint() : busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder() || "anything"}`,
       status: status(), model: cfg?.model, side: full && chat.side, lead: commandMark(accent),
       hands: !cfg || cfg.hands.length < 2 ? "reads only" : cfg.hands.includes("run") ? "changes, runs · asks first" : "changes files · asks first",
     })
@@ -195,25 +210,31 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     G.str(x, top, "╭" + "─".repeat(W - 2) + "╮", edge, bg)
     G.str(x, y1, "╰" + "─".repeat(W - 2) + "╯", edge, bg)
     for (let y = top + 1; y < y1; y++) (G.chr(x, y, "│", edge, bg), G.chr(x + W - 1, y, "│", edge, bg))
-    G.str(x + 2, top, q.risk === "sensitive" ? " ICARUS ASKS · SENSITIVE " : " ICARUS ASKS ", hot, bg)
+    G.str(x + 2, top, q.kind === "device" ? " A DEVICE ASKS " : q.risk === "sensitive" ? " ICARUS ASKS · SENSITIVE " : " ICARUS ASKS ", hot, bg)
     const left = Math.max(0, Math.round((q.expires - Date.now()) / 1000))
     const tail = ` ${asking.length > 1 ? `1 of ${asking.length} · ` : ""}${q.expires ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left` : ""} `
     if (tail.trim()) G.str(x + W - 2 - tail.length, top, tail, DIM, bg)
-    const verb = q.tool === "run_command" ? "Run" : q.tool === "edit_file" ? "Edit" : "Write"
-    const what = q.tool === "write_file" ? q.summary : q.summary.replace(/^(run|edit) /, "")
-    G.str(x + 2, top + 1, `${verb}: ${what}`.slice(0, inner), WHITE, bg)
+    const verb = q.tool === "run_command" ? "Run: " : q.tool === "edit_file" ? "Edit: " : q.tool === "write_file" ? "Write: " : ""
+    const what = q.tool === "write_file" || !verb ? q.summary : q.summary.replace(/^(run|edit) /, "")
+    G.str(x + 2, top + 1, `${verb}${what}`.slice(0, inner), WHITE, bg)
     let y = top + 3
     for (const l of shown) {
       const col = l.startsWith("+") ? ADDED : l.startsWith("-") ? REMOVED : l.startsWith("@@") ? FAINT : SOFT
       G.str(x + 3, y++, l.slice(0, inner - 1), mono ? SOFT : col, bg)
     }
-    if (more > 0) G.str(x + 3, y, `… ${more} more lines   Alt+T shows the whole change`, FAINT, bg)
+    if (more > 0 && q.kind === "approval") G.str(x + 3, y, `… ${more} more lines   Alt+T shows the whole change`, FAINT, bg)
     // the keys, as buttons
-    const keys: [string, string, () => void][] = [
-      ["Alt+Y", "do it", () => env.decide(q.id, true)],
-      ["Alt+N", "don't", () => env.decide(q.id, false)],
-      ...(q.risk === "sensitive" ? [] : [["Alt+A", "always allow this", () => env.decide(q.id, true, true)] as [string, string, () => void]]),
-    ]
+    const keys: [string, string, () => void][] = q.kind === "device"
+      ? [
+          ["Alt+Y", "let it in", () => env.decideDevice?.(q.node!, true)],
+          ["Alt+A", "and let it approve", () => env.decideDevice?.(q.node!, true, true)],
+          ["Alt+N", "turn it away", () => env.decideDevice?.(q.node!, false)],
+        ]
+      : [
+          ["Alt+Y", "do it", () => env.decide(q.id, true)],
+          ["Alt+N", "don't", () => env.decide(q.id, false)],
+          ...(q.risk === "sensitive" ? [] : [["Alt+A", "always allow this", () => env.decide(q.id, true, true)] as [string, string, () => void]]),
+        ]
     let kx = x + 2
     const ky = y1 - 1
     for (const [k, label, act] of keys) {
@@ -235,6 +256,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (cfg) {
       const pct = agent.budget ? Math.round((agent.tokens / agent.budget) * 100) : 0
       info.push(["Context", SOFT], [`${agent.tokens.toLocaleString("en-US")} tokens`, DIM], [`${pct}% used of ${agent.budget.toLocaleString("en-US")}`, DIM], ["", 0])
+      info.push(["Project", SOFT], [folder() || "none open", DIM], ["", 0])
       info.push(["Model", SOFT], [cfg.model, DIM], ["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
       if (cfg.hands.includes("write")) info.push(["changes files, asking first", DIM])
       if (cfg.hands.includes("run")) info.push(["runs commands, asking first", DIM])
@@ -245,7 +267,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     G.clearRect(x0, 0, w, 4)
     G.clearRect(x0, y0 - 1, w, h)
     text(1, "ICARUS", accent)
-    text(2, cfg ? env.setup.tilde(cfg.root) : "", FAINT)
+    text(2, !cfg ? "" : agent.project === undefined ? env.setup.tilde(cfg.root) : agent.root ? env.setup.tilde(agent.root) : "no project open", FAINT)
     info.forEach(([s, col], i) => text(y0 + i, s, col))
   }
 
@@ -378,6 +400,19 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         env.forget()
         return
       }
+      if (cmd === "/project") {
+        editor.take()
+        const arg = s.split(/\s+/).slice(1).join(" ").trim()
+        if (!arg) {
+          const names = agent.projects.map((p) => p.name).join(", ") || "none yet: pick a folder in /settings"
+          return say(`Open: ${folder() || "nothing"}. Projects: ${names}. /project name opens one, /project none puts it away.`)
+        }
+        if (!env.openProject) return say("Projects come with the Portal.")
+        const known = arg === "none" || agent.projects.some((p) => p.name.toLowerCase() === arg.toLowerCase()) || arg.includes("/")
+        if (!known) return say(`No project called ${arg}. /project shows them.`)
+        env.openProject(arg === "none" ? null : arg)
+        return
+      }
       if (cmd === "/settings") return editor.take(), openSettings()
       if (cmd === "/setup") return editor.take(), openSetup()
       if (cmd === "/exit") return env.quit()
@@ -416,7 +451,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       const c = k.toLowerCase()
       const q = asking[0]
       if (q && (c === "y" || c === "n" || (c === "a" && q.risk !== "sensitive"))) {
-        env.decide(q.id, c !== "n", c === "a")
+        if (q.kind === "device") env.decideDevice?.(q.node!, c !== "n", c === "a")
+        else env.decide(q.id, c !== "n", c === "a")
         return true
       }
       if (c === "t") chat.trace ? (chat.trace = false) : chat.openTrace()
@@ -451,7 +487,9 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
 
   function approvalHint() {
-    return asking[0]?.risk === "sensitive" ? "Alt+Y do it · Alt+N don't" : "Alt+Y do it · Alt+N don't · Alt+A always"
+    const q = asking[0]
+    if (q?.kind === "device") return "Alt+Y let it in · Alt+N turn it away"
+    return q?.risk === "sensitive" ? "Alt+Y do it · Alt+N don't" : "Alt+Y do it · Alt+N don't · Alt+A always"
   }
 
   /** the chat, or him with the conversation beside him */
@@ -461,8 +499,17 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
 
   /** commands matching a line that is only a command being typed */
-  function suggestions() {
+  function suggestions(): { name: string; does: string }[] {
     const s = editor.text
+    const arg = s.match(/^\/project\s+(\S*)$/i)
+    if (arg) {
+      if (picked !== s) pick = 0
+      const q = arg[1]!.toLowerCase()
+      const all = [...agent.projects.map((p) => ({ name: `/project ${p.name}`, does: env.setup.tilde(p.root) })), { name: "/project none", does: "put the open project away" }]
+        .filter((c) => c.name.slice(9).toLowerCase().startsWith(q))
+      pick = Math.min(pick, Math.max(0, all.length - 1))
+      return all
+    }
     if (!/^\/\S*$/.test(s)) return []
     if (picked !== s) pick = 0
     const q = s.toLowerCase(), all = COMMANDS.filter((c) => c.name.startsWith(q) || c.alias?.startsWith(q))
@@ -475,12 +522,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const sug = suggestions()
     if (!sug.length) return
     const W = Math.min(G.w - x - 2, 64), top = bottom - sug.length + 1
+    const col = Math.max(14, ...sug.map((c) => c.name.length + 4))
     G.clearRect(x, top, x + W, bottom + 1)
     sug.forEach((c, i) => {
       const y = top + i, on = i === pick, bg = on ? shade(accent, 0.32) : RAISED
       G.fill(x, x + W, y, bg)
       G.str(x + 2, y, c.name, on ? WHITE : accent, bg)
-      G.str(x + 14, y, c.does.slice(0, W - 16), on ? WHITE : DIM, bg)
+      G.str(x + col, y, c.does.slice(0, Math.max(0, W - col - 2)), on ? WHITE : DIM, bg)
       hits.push([x, y, W, () => (editor.set(c.name), send())])
     })
   }
@@ -497,6 +545,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         agent.state = "ready"
         agent.error = ""
         if (ev.budget) agent.budget = ev.budget // sized by the agent when the setup leaves it to the model
+        if (ev.project !== undefined) (agent.project = ev.project), (agent.root = ev.root ?? null), (agent.projects = ev.projects ?? [])
         // the agent remembers nothing: do not show a conversation it cannot continue
         if (!ev.restored && chat.log.length && !busy) chat.clear()
         break
@@ -532,11 +581,43 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "approval":
         if (asking.some((q) => q.id === ev.id)) break // sent again on reconnecting
         started = true
-        asking.push({ id: ev.id, tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0 })
+        asking.push({ id: ev.id, kind: "approval", tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0 })
         // the change itself is the step's output: Alt+T shows it whole; the card above the prompt asks
         chat.add({ k: "tool", who: "ICARUS", text: `asks to ${ev.summary}`, raw: `${ev.tool} (${ev.risk})`, out: ev.detail, chars: ev.detail.length })
         env.bell?.()
         break
+      case "project": {
+        const was = agent.project
+        agent.project = ev.name
+        agent.root = ev.root
+        if (ev.projects) agent.projects = ev.projects
+        if (ev.name === was) break
+        const who = ev.by === "agent" ? "" : ev.by === "local" ? "You " : `${ev.by} `
+        const text = ev.name
+          ? `${who || "Icarus "}opened ${ev.name}${was ? `, putting ${was} away` : ""}.`
+          : `${who || "Icarus "}put ${was ?? "the project"} away. No project is open.`
+        chat.add({ k: "sys", who: "ICARUS", text: text[0]!.toUpperCase() + text.slice(1) })
+        break
+      }
+      case "device": {
+        const id = `device:${ev.node}`
+        if (asking.some((q) => q.id === id)) break
+        asking.push({
+          id, kind: "device", node: ev.node, tool: "", risk: "device", expires: 0,
+          summary: `${ev.node} wants to connect`,
+          detail: [`from ${ev.address}${ev.login ? ` · Tailscale user ${ev.login}` : ""}`, "", "It could ask Icarus things and follow this conversation."].join("\n"),
+        })
+        env.bell?.()
+        break
+      }
+      case "deviceDecided": {
+        const id = `device:${ev.node}`
+        if (!asking.some((q) => q.id === id)) break
+        asking = asking.filter((q) => q.id !== id)
+        const said = ev.decision === "allowed" ? `${ev.node} may connect now.` : ev.decision === "denied" ? `${ev.node} was turned away.` : `${ev.node} stopped asking.`
+        chat.add({ k: "sys", who: "ICARUS", text: said })
+        break
+      }
       case "decided": {
         const was = asking.find((q) => q.id === ev.id)
         asking = asking.filter((q) => q.id !== ev.id)
@@ -551,7 +632,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         break
       }
       case "reset":
-        asking = []
+        asking = asking.filter((q) => q.kind === "device") // a new conversation; devices still wait
         chat.clear()
         first = true
         agent.tokens = 0

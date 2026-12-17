@@ -26,10 +26,11 @@ class Caller:
 
 
 class Refused(Exception):
-    def __init__(self, status: int, reason: str):
+    def __init__(self, status: int, reason: str, unknown: dict | None = None):
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.unknown = unknown  # a tailnet device with no record: {node, login, address}
 
 
 def kind_of(address: str) -> str:
@@ -65,9 +66,12 @@ class Gate:
             identity = await self._whois(address)
             device = match(identity, load_devices())
             if device is None:
-                node = identity.get("node") or "this device"
-                raise Refused(403, f"{node} is not a known device: on the desktop run "
-                                   f"`python -m portal devices add {node}`")
+                node = identity.get("node")
+                if not node:
+                    raise Refused(403, "Tailscale does not know this device")
+                raise Refused(403, f"{node} is asking to connect: accept it in the DAEX TUI on the "
+                                   f"desktop, or there run `python -m portal devices add {node}`",
+                              {"node": node, "login": identity.get("login"), "address": address})
             return Caller(device.name, set(device.may))
         raise Refused(403, "only localhost and Tailscale addresses may connect")
 

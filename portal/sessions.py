@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass, field
 
 import events
+import projects
 
 from .config import REPO, Settings, approvals_file, state_dir
 from .log import Log, SessionRow
@@ -62,7 +63,8 @@ class Session:
             s = self.settings
             self._proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-u", str(REPO / "agent_stdio.py"),
-                "--root", self.row.root, "--endpoint", s.endpoint, "--budget", str(s.budget),
+                *(["--root", self.row.root] if self.row.root else []),  # none: no project open
+                "--endpoint", s.endpoint, "--budget", str(s.budget),
                 "--max-turns", str(s.max_turns), "--memory", self.row.memory,
                 "--session", self.row.id, "--conversation", self.row.conversation,
                 "--store", str(state_dir() / "memory.db"), "--embedder", s.embedder,
@@ -147,6 +149,9 @@ class Session:
             return self.broadcast({**self._envelope(event), "id": 0})
         if kind == events.SESSION_RESET:
             self.row.conversation = data.get("conversation", self.row.conversation)
+        if kind == events.SESSION_PROJECT:  # a worker started again opens it at once
+            self.row.root = data.get("root") or ""
+            self.log.set_root(self.row.id, self.row.root)
         self.log.touch(self.row.id, self.row.conversation)
         logged = self.log.append(self._envelope(event))
         if kind == events.APPROVAL_REQUEST:
@@ -185,6 +190,10 @@ class Session:
     def detach(self, connection: Connection) -> None:
         self.connections.pop(connection.id, None)
 
+    def open(self, root: str | None, by: str) -> None:
+        """Open a project in the conversation (the worker queues it behind any running turn)."""
+        self._write({"type": events.PROJECT_OPEN, "data": {"project": root, "by": by}})
+
     async def send(self, connection: Connection, event: dict) -> None:
         """An event from a client, for the worker. Questions carry who asked."""
         data = dict(event.get("data") or {})
@@ -193,9 +202,27 @@ class Session:
             data["connection"] = connection.id
         if event["type"] == events.APPROVAL_DECISION:  # the audit trail: who answered, from where
             data["by"], data["connection"] = connection.who, connection.id
+        if event["type"] == events.PROJECT_OPEN:
+            data = {"project": resolve_project(data.get("project"), connection.who == "local"),
+                    "by": connection.who}
         if not self.running:
             await self.start()
         self._write({"type": event["type"], "data": data})
+
+
+def resolve_project(wanted, local: bool) -> str | None:
+    """The folder a project.open names: a listed project by name (or folder); None for none.
+    This machine may also name any folder, which then joins the list."""
+    if wanted in (None, "", "none"):
+        return None
+    wanted = str(wanted)
+    found = projects.find(wanted)
+    if found:
+        return found.root
+    if local and ("/" in wanted or wanted.startswith("~")):
+        return projects.add(wanted).root  # raises ValueError if it is not a folder
+    names = ", ".join(p.name for p in projects.load()) or "none yet"
+    raise ValueError(f"no project called {wanted} (projects: {names})")
 
 
 def _error(session: Session, turn, code: str, message: str) -> dict:

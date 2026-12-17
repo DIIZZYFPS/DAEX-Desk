@@ -31,7 +31,7 @@ from test_protocol import CORE, FakeModel, of, reply  # noqa: E402
 class PortalProcess:
     """The Portal in a thread of this process, on a free port."""
 
-    def __init__(self, db: Path):
+    def __init__(self, db: Path, gate=None):
         from portal import server
         self.port = None
         self._stop = None
@@ -43,7 +43,7 @@ class PortalProcess:
 
         self.thread = threading.Thread(
             target=lambda: asyncio.run(server.run(0, local_only=True, db=db, ready=ready,
-                                                  handle_signals=False)), daemon=True)
+                                                  handle_signals=False, gate=gate)), daemon=True)
         self.thread.start()
         if not started.wait(10):
             raise RuntimeError("the Portal did not start")

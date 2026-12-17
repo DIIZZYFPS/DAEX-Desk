@@ -222,6 +222,54 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "session.project"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/session_project"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "device.request"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/device_request"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "device.decision"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/device_decided"
+              }
+            }
+          }
         }
       ]
     },
@@ -246,8 +294,11 @@
           "type": "string"
         },
         "root": {
-          "type": "string",
-          "description": "the folder the agent may read"
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "the folder of the project open in the conversation; null when none is"
         },
         "endpoint": {
           "type": "string"
@@ -280,6 +331,20 @@
             ]
           },
           "description": "what the agent may do; write and run are gated by approvals"
+        },
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "the open project's name"
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          },
+          "description": "the projects that may be opened (project.open)"
         }
       }
     },
@@ -454,7 +519,9 @@
             "message.user",
             "turn.control",
             "approval.decision",
-            "session.new"
+            "session.new",
+            "project.open",
+            "device.decision"
           ]
         },
         "data": {
@@ -522,6 +589,38 @@
             "properties": {
               "data": {
                 "$ref": "#/$defs/approval_decision"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "project.open"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/project_open"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "device.decision"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/device_decision"
               }
             }
           }
@@ -792,6 +891,150 @@
         },
         "reason": {
           "type": "string"
+        }
+      }
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "name",
+        "root"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      }
+    },
+    "session_project": {
+      "description": "The project open in the conversation changed: opened by a client or by the agent, or closed (null).",
+      "type": "object",
+      "required": [
+        "project",
+        "root",
+        "by"
+      ],
+      "properties": {
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "by": {
+          "type": "string",
+          "description": "the device or local, or agent when the agent opened it"
+        },
+        "turn": {
+          "$ref": "#/$defs/turn"
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/project"
+          }
+        }
+      }
+    },
+    "project_open": {
+      "description": "Open one of the projects the hello listed, by name, or close the open one (null). Waits for the turn before it.",
+      "type": "object",
+      "required": [
+        "project"
+      ],
+      "properties": {
+        "project": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "device_request": {
+      "description": "An unknown device on the tailnet asked to connect. Sent to this machine's clients only.",
+      "type": "object",
+      "required": [
+        "node",
+        "address"
+      ],
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "login": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "address": {
+          "type": "string"
+        },
+        "first": {
+          "type": "string"
+        }
+      }
+    },
+    "device_decision": {
+      "description": "Let a device that asked connect, or turn it away. Only this machine may send it.",
+      "type": "object",
+      "required": [
+        "node",
+        "decision"
+      ],
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "deny"
+          ]
+        },
+        "approve": {
+          "type": "boolean",
+          "description": "also let it answer approvals"
+        }
+      }
+    },
+    "device_decided": {
+      "description": "How a device's request ended, sent to this machine's clients.",
+      "type": "object",
+      "required": [
+        "node",
+        "decision",
+        "by"
+      ],
+      "properties": {
+        "node": {
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "allowed",
+            "denied",
+            "gone"
+          ]
+        },
+        "by": {
+          "type": "string"
+        },
+        "may": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     }

@@ -1,10 +1,15 @@
-"""The Portal's endpoints: /v1/stream (WebSocket), /v1/health and /v1/sessions (HTTP).
+"""The Portal's endpoints: /v1/stream (WebSocket), /v1/health, /v1/sessions and /v1/model (HTTP),
+and on the next port the desktop's model for paired devices (model.py).
 
 A connection starts with the client's hello, which names a session to follow: a session id,
-or a folder (`root`) whose session of that surface kind is followed or started, or, with
-neither, the latest session of that surface kind. A remote device cannot choose a folder or
-the agent's settings: it follows what the desktop set up. The Portal answers with its own
-hello (id 0), then the logged events after `since`, then everything live.
+or else the latest session of that surface kind, started with no project open if there is
+none. A session is a conversation, not a folder: any client that may chat opens one of the
+listed projects in it (project.open, projects.py). Only this machine may name a folder in its
+hello (`root`), which opens it as a project, or set the agent's settings. The Portal answers
+with its own hello (id 0), then the logged events after `since`, then everything live.
+
+Devices that are refused for having no record are kept as pairing requests (pairing.py) and
+shown to this machine's clients, which answer with device.decision.
 """
 
 import asyncio
@@ -19,17 +24,21 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 import events
+import projects
 
 from .auth import Caller, Gate, Refused, tailnet_addresses
-from .config import DEFAULT_PORT, Settings, local_token, state_dir
+from .config import DEFAULT_PORT, Device, Settings, load_devices, local_token, save_devices, state_dir
 from .log import Log
+from .model import ModelProxy, describe
+from .pairing import Pairing
 from .sessions import Connection, Session, new_row
 
 log = logging.getLogger("portal")
 HELLO_TIMEOUT = 10.0
+WATCH_EVERY = 5.0  # how often pairing requests are checked against the device records
 # What each client event needs the caller to be allowed.
 NEEDS = {events.MESSAGE_USER: "chat", events.SESSION_NEW: "chat", events.TURN_CONTROL: "chat",
-         events.APPROVAL_DECISION: "approve"}
+         events.PROJECT_OPEN: "chat", events.APPROVAL_DECISION: "approve"}
 
 
 def notice(kind: str, data: dict, stream: str = "session:none") -> dict:
@@ -50,24 +59,113 @@ class Portal:
         self.settings = settings  # read each time a session starts, so setup changes apply
         self.sessions: dict[str, Session] = {}
         self._callers: dict[int, Caller] = {}
+        self.pairing = Pairing()
+        self.model_port: int | None = None  # where the model is lent (model.py), once listening
 
     # ---- HTTP, and the check before a WebSocket opens ----
     async def process_request(self, connection: ServerConnection, request):
         url = urlsplit(request.path)
         if url.path == "/v1/health":
             return _json(connection, HTTPStatus.OK, {"ok": True, "v": events.V})
-        if url.path not in ("/v1/stream", "/v1/sessions"):
+        if url.path not in ("/v1/stream", "/v1/sessions", "/v1/devices", "/v1/model"):
             return _json(connection, HTTPStatus.NOT_FOUND, {"error": "not found"})
         try:
             caller = await self.gate.check(connection.remote_address[0], request.headers,
                                            parse_qs(url.query))
         except Refused as exc:
-            log.info("refused %s: %s", connection.remote_address[0], exc.reason)
-            return _json(connection, HTTPStatus(exc.status), {"error": exc.reason})
+            reason = exc.reason
+            if exc.unknown:
+                reason = self.knocked(exc.unknown) or reason
+            log.info("refused %s: %s", connection.remote_address[0], reason)
+            return _json(connection, HTTPStatus(exc.status), {"error": reason})
         if url.path == "/v1/sessions":
             return _json(connection, HTTPStatus.OK, {"sessions": self.listing()})
+        if url.path == "/v1/model":
+            return await self.model_info(connection, request, caller)
+        if url.path == "/v1/devices":
+            if caller.who != "local":
+                return _json(connection, HTTPStatus.FORBIDDEN, {"error": "only this machine"})
+            return _json(connection, HTTPStatus.OK, {
+                "pending": [k.data() for k in self.pairing.pending()],
+                "devices": [d.__dict__ for d in load_devices()]})
         self._callers[id(connection)] = caller
         return None  # go on and open the WebSocket
+
+    # ---- the model, lent to devices ----
+    async def model_info(self, connection, request, caller: Caller):
+        """Where a device reaches the desktop's model, and what it is (discovery)."""
+        if "chat" not in caller.may:
+            return _json(connection, HTTPStatus.FORBIDDEN, {"error": f"{caller.who} may not use the model"})
+        if not self.model_port:
+            return _json(connection, HTTPStatus.SERVICE_UNAVAILABLE, {"error": "the model is not lent here"})
+        # The address the device used to reach this port (a MagicDNS name, an IP) reaches the next.
+        host = request.headers.get("Host", "127.0.0.1")
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 or host.startswith("[") else host
+        info = await describe(self.settings().endpoint)
+        return _json(connection, HTTPStatus.OK, {
+            "base": f"http://{host}:{self.model_port}/v1", "port": self.model_port, "path": "/v1",
+            "api": "openai", **info})
+
+    # ---- devices asking to connect ----
+    def knocked(self, unknown: dict) -> str | None:
+        """An unknown tailnet device was refused: keep its request and show it here.
+        Returns the refusal to give it instead, if the user already turned it away."""
+        node = unknown["node"]
+        if self.pairing.is_denied(node):
+            return f"{node} was turned away on the desktop"
+        knock = self.pairing.knock(node, unknown.get("login"), unknown["address"])
+        if knock:
+            log.info("%s (%s) asks to connect", node, unknown["address"])
+            self.tell_local(events.DEVICE_REQUEST, knock.data())
+        return None
+
+    def tell_local(self, kind: str, data: dict) -> None:
+        """A notice for this machine's clients, whichever session they follow."""
+        for session in self.sessions.values():
+            for c in list(session.connections.values()):
+                if c.who == "local":
+                    c.put(notice(kind, data, session.stream))
+
+    def decide_device(self, connection: Connection, data: dict) -> dict | None:
+        """This machine lets a device in, or turns it away. A refusal to send back, or None."""
+        if connection.who != "local":
+            return refusal("protocol", "only this machine may let devices connect")
+        node, decision = str(data.get("node") or ""), data.get("decision")
+        if decision not in ("allow", "deny") or not node:
+            return refusal("protocol", "device.decision needs a node and allow or deny")
+        if decision == "deny":
+            if self.pairing.deny(node) is None:
+                return refusal("conflict", f"{node} is not asking to connect")
+            log.info("%s turned away", node)
+            self.tell_local(events.DEVICE_DECISION, {"node": node, "decision": "denied", "by": "local"})
+            return None
+        knock = self.pairing.take(node)
+        if knock is None:
+            return refusal("conflict", f"{node} is not asking to connect")
+        may = ["chat", "read"] + (["approve"] if data.get("approve") else [])
+        # The record names the Tailscale user too, so another tailnet's machine of the same
+        # name is not let in by it.
+        devices = [d for d in load_devices() if d.name.lower() != knock.node.lower()]
+        devices.append(Device(name=knock.node, node=knock.node, login=knock.login, may=may))
+        save_devices(devices)
+        log.info("%s may now connect: %s", knock.node, ", ".join(may))
+        self.tell_local(events.DEVICE_DECISION,
+                        {"node": knock.node, "decision": "allowed", "by": "local", "may": may})
+        return None
+
+    async def watch_pairing(self) -> None:
+        """Settle requests that were answered from the command line, or that went quiet."""
+        while True:
+            await asyncio.sleep(WATCH_EVERY)
+            known = {d.node.lower() for d in load_devices()}
+            for knock in self.pairing.pending():
+                if knock.node.lower() in known:
+                    self.pairing.take(knock.node)
+                    self.tell_local(events.DEVICE_DECISION,
+                                    {"node": knock.node, "decision": "allowed", "by": "cli"})
+            for knock in self.pairing.stale():
+                self.tell_local(events.DEVICE_DECISION,
+                                {"node": knock.node, "decision": "gone", "by": "core"})
 
     def listing(self) -> list[dict]:
         out = []
@@ -103,15 +201,21 @@ class Portal:
         since = hello.get("since")
         info = session.info
         last = self.log.last(session.stream)
+        listed = projects.load()
         connection.put(notice(events.HELLO, {
             "session": session.row.id, "conversation": session.row.conversation,
-            "surface": session.row.surface, "root": session.row.root,
+            "surface": session.row.surface, "root": session.row.root or None,
+            "project": _project_name(session.row.root, listed),
+            "projects": [{"name": p.name, "root": p.root} for p in listed],
             "restored": int(info.get("restored", 0)), "endpoint": session.settings.endpoint,
             "budget": int(info.get("budget") or session.settings.budget),
             "max_turns": session.settings.max_turns,
             "hands": list(info.get("hands") or session.settings.hands),
             "connection": connection.id, "last": last}, session.stream))
         session.attach(connection, since if isinstance(since, int) else None)
+        if caller.who == "local":  # devices still waiting for an answer
+            for knock in self.pairing.pending():
+                connection.put(notice(events.DEVICE_REQUEST, knock.data(), session.stream))
         log.info("%s follows %s (%s)", caller.who, session.row.id, connection.id)
         writer = asyncio.create_task(self._write(ws, connection))
         try:
@@ -144,8 +248,13 @@ class Portal:
         if need and need not in connection.may:
             return connection.put(refusal("protocol", f"{connection.who} may not {need}",
                                           session.stream))
+        if event["type"] == events.DEVICE_DECISION:  # the Portal's own business, not the agent's
+            refused = self.decide_device(connection, event["data"])
+            return connection.put(refused) if refused else None
         try:
             await session.send(connection, event)
+        except ValueError as exc:  # a project that is not one of the user's
+            connection.put(refusal("protocol", str(exc), session.stream))
         except RuntimeError as exc:
             connection.put(refusal("internal", str(exc), session.stream))
 
@@ -165,24 +274,25 @@ class Portal:
             if isinstance(wanted.get("hands"), list):
                 settings.hands = tuple(h for h in wanted["hands"] if h in ("read", "write", "run"))
 
-        row = None
+        row, open_root = None, None
+        if hello.get("root"):
+            # This machine names a folder: it becomes a project, opened in the conversation.
+            if not local:
+                raise ValueError("only this machine can choose the folder")
+            folder = Path(str(hello["root"])).expanduser().resolve()
+            if not folder.is_dir():
+                raise ValueError(f"{folder} is not a folder")
+            open_root = (projects.find(str(folder)) or projects.add(folder)).root
         if hello.get("session"):
             row = self.log.session(str(hello["session"]))
             if row is None:
                 raise LookupError(f"no session {hello['session']}")
-        elif hello.get("root"):
-            if not local:
-                raise ValueError("only this machine can choose the folder")
-            root = Path(str(hello["root"])).expanduser().resolve()
-            if not root.is_dir():
-                raise ValueError(f"{root} is not a folder")
-            row = self.log.find(surface, str(root)) or new_row(self.log, surface, str(root))
         else:
             row = self.log.find(surface)
-            if row is None:
-                if not local:
-                    raise LookupError("no session to follow yet: start one on the desktop")
-                row = new_row(self.log, surface, str(Path(settings.root).expanduser().resolve()))
+            if row is None:  # the first conversation: with the named folder open, or none
+                row = new_row(self.log, surface, open_root or "")
+        if open_root and Path(row.root or "/nonexistent").resolve() == Path(open_root):
+            open_root = None  # already open
 
         session = self.sessions.get(row.id)
         if session is None:
@@ -192,11 +302,20 @@ class Portal:
             await session.restart(settings)
         elif not session.running:
             await session.start()
+        if open_root:  # after any turn already running, as a question would be
+            session.open(open_root, caller.who)
         return session
 
     async def close(self) -> None:
         await asyncio.gather(*(s.stop() for s in self.sessions.values()), return_exceptions=True)
         self.log.close()
+
+
+def _project_name(root: str, listed: list) -> str | None:
+    if not root:
+        return None
+    found = projects.find(root, listed)
+    return found.name if found else projects.name_for(root)
 
 
 def _differs(a: Settings, b: Settings) -> bool:
@@ -210,17 +329,19 @@ def _json(connection: ServerConnection, status: HTTPStatus, body: dict):
 
 
 async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | None = None,
-              ready=None, handle_signals: bool = True) -> None:
+              ready=None, handle_signals: bool = True, gate=None, model_port: int | None = None) -> None:
     """Serve until SIGTERM or SIGINT. Listens on localhost and the Tailscale addresses only.
 
     `ready(port, stop)` is called once listening; calling `stop()` from any thread ends it.
+    The model is lent on `model_port`, the port after `port` by default (0: any free port).
     """
     loop = asyncio.get_running_loop()
     hosts = ["127.0.0.1"] + ([] if local_only else await tailnet_addresses())
     log_ = Log(db or state_dir() / "portal.db")
     log_.close_open_approvals()
-    portal = Portal(log_, Gate(local_token()))
+    portal = Portal(log_, gate or Gate(local_token()))
     done = loop.create_future()
+    watcher = asyncio.create_task(portal.watch_pairing())
 
     def stop() -> None:
         loop.call_soon_threadsafe(lambda: done.done() or done.set_result(None))
@@ -232,7 +353,15 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
                      max_size=2**20, ping_interval=20, ping_timeout=20) as server:
         bound = sorted({s.getsockname()[1] for s in server.sockets})
         log.info("listening on %s, port %s", ", ".join(hosts), ", ".join(map(str, bound)))
+        proxy = ModelProxy(portal.gate, lambda: portal.settings().endpoint, portal.knocked)
+        lent = await asyncio.start_server(
+            proxy.handle, hosts, model_port if model_port is not None else (port + 1 if port else 0),
+            limit=2**16)
+        portal.model_port = lent.sockets[0].getsockname()[1]
+        log.info("lending the model on port %s", portal.model_port)
         if ready:
             ready(bound[0], stop)
         await done
+        lent.close()
+    watcher.cancel()
     await portal.close()

@@ -51,14 +51,35 @@ class FakeModel:
     def __init__(self):
         self.script: list = []
         self.requests: list = []
+        self.gets: dict[str, dict] = {}  # GET path -> JSON answer; none by default (404)
         model = self
 
         class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                answer = model.gets.get(self.path)
+                data = json.dumps(answer or {"error": "not found"}).encode()
+                self.send_response(200 if answer is not None else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 model.requests.append(body)
                 delay, answer = model.script.pop(0) if model.script else reply("(no script)")
                 time.sleep(delay)
+                if body.get("stream"):  # the reply's text as server-sent events, a word at a time
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for word in answer["choices"][0]["message"]["content"].split(" "):
+                        chunk = {"choices": [{"delta": {"content": word + " "}}]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                        time.sleep(0.05)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
                 data = json.dumps(answer).encode()
                 try:
                     self.send_response(200)
@@ -82,9 +103,13 @@ class FakeModel:
 
 
 class Bridge:
-    def __init__(self, endpoint: str, root: Path, memory: Path | None = None, extra=()):
-        args = [sys.executable, "-u", str(REPO / "agent_stdio.py"), "--root", str(root),
-                "--endpoint", endpoint, *extra]
+    def __init__(self, endpoint: str, root: Path | None, memory: Path | None = None, extra=(),
+                 projects: Path | None = None):
+        # The projects list of the test's own folder, never the user's. root None: no project.
+        projects = projects or Path(root).parent / "projects.json"
+        args = [sys.executable, "-u", str(REPO / "agent_stdio.py"),
+                *(["--root", str(root)] if root else []),
+                "--endpoint", endpoint, "--projects", str(projects), *extra]
         if memory:
             args += ["--memory", str(memory)]
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

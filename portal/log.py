@@ -70,6 +70,9 @@ class Log:
     def sessions(self) -> list[SessionRow]:
         return [SessionRow(*r) for r in self.db.execute("SELECT * FROM sessions ORDER BY active DESC")]
 
+    def set_root(self, session_id: str, root: str) -> None:
+        self.db.execute("UPDATE sessions SET root = ? WHERE id = ?", (root, session_id))
+
     def touch(self, session_id: str, conversation: str | None = None) -> None:
         if conversation:
             self.db.execute("UPDATE sessions SET active = ?, conversation = ? WHERE id = ?",

@@ -1,9 +1,9 @@
 """Serve the agent to one client over stdin and stdout, in the DAEX event protocol (ADR-0003).
 
-    python agent_stdio.py --root <folder> [--endpoint URL] [--budget N] [--max-turns N]
+    python agent_stdio.py [--root <folder>] [--endpoint URL] [--budget N] [--max-turns N]
                           [--memory FILE] [--session ID] [--conversation ID]
                           [--store DB] [--embedder URL] [--compaction extractive|summary]
-                          [--hands read,write,run] [--approvals FILE]
+                          [--hands read,write,run] [--approvals FILE] [--projects FILE]
 
 One JSON event per line each way; schema/v1/events.json defines them, events.py builds them.
 
@@ -16,10 +16,16 @@ In:   hello          first: the client's surface and caps (they choose the promp
                      answers a waiting approval.request; the first answer wins.
                      Control events skip the queue. SIGINT stops the running turn too.
       session.new    forget the conversation
+      project.open   {"project": name or folder | null, "by"?} open that one of --projects, or
+                     none; after the turns before it, like a question
 Out:  hello (the session is ready), status (thinking, tool, context, memory, approval),
       approval.request, approval.decision (how a request ended, and who said so),
-      message.final, error, session.reset. A turn ends with message.final or an error that
-      names it.
+      session.project (the open project changed), message.final, error, session.reset.
+      A turn ends with message.final or an error that names it.
+
+The conversation is not tied to a folder. Without --root it starts with no project open: the
+agent talks, recalls and takes notes. It opens one of the user's projects (projects.py) when
+asked, or on its own with open_project, and the file tools then work in that folder.
 
 --hands gives the agent more than reading: write (write_file, edit_file) and run
 (run_command). Each such call is gated (gate.py): the --approvals policy file may allow or
@@ -72,6 +78,8 @@ try:
     from memory_store import Store
     import gate
     from tools import HANDS, agent_tools
+    import projects
+    from harness import Tool
 except Exception as exc:  # a missing or broken agent checkout: say so instead of a traceback
     # events.py may be what is missing, so this one envelope is written by hand.
     write({"v": 1, "id": 1, "ts": "", "stream": "session:none",
@@ -119,6 +127,9 @@ def phrase(call: ToolCall, args: dict) -> str:
         return f"editing {path or 'a file'}"
     if call.name == "run_command":
         return f"running `{str(args.get('command', ''))[:80]}`"
+    if call.name == "open_project":
+        name = str(args.get("name") or "")
+        return "putting the project away" if name in ("", "none") else f"opening {name}"
     return call.name.replace("_", " ")
 
 
@@ -218,7 +229,8 @@ class Session:
     def __init__(self, args: argparse.Namespace, surface: str, caps: dict,
                  store: "Store | None" = None, n_ctx: int | None = None):
         self.args = args
-        self.root = args.root.resolve()
+        self.root: Path | None = args.root.resolve() if args.root else None
+        self.projects_file: Path | None = args.projects
         self.memory_file: Path | None = args.memory
         self.surface = surface
         self.stream = events.Stream(args.session or events.new_id("s"),
@@ -227,7 +239,7 @@ class Session:
         self.n_ctx = n_ctx  # the model's context, if the server says
         self.prefill_tps: float | None = None  # measured; sizes an automatic budget
         self.hands = {h for h in (args.hands or "read").split(",") if h in HANDS} | {"read"}
-        self.system = system_prompt(self.root, self.hands) + fragment(surface, caps)
+        self.fragment = fragment(surface, caps)
         self.approvals = Approvals(self, gate.Policy(args.approvals))
         self.agent = self._make_agent()
         self.turn: int | None = None  # the client's number for the question being answered
@@ -251,6 +263,80 @@ class Session:
 
     def error(self, code: str, message: str, turn: int | None = None) -> None:
         self.emit(events.ERROR, events.SYSTEM, turn=turn, code=code, message=message)
+
+    # ---- the open project ----
+    def projects(self) -> list["projects.Project"]:
+        return projects.load(self.projects_file)
+
+    @property
+    def project(self) -> str | None:
+        """The open project's name; a folder opened with --root that is not listed keeps its own."""
+        if self.root is None:
+            return None
+        found = projects.find(str(self.root), self.projects())
+        return found.name if found else projects.name_for(self.root)
+
+    def _system(self) -> str:
+        names = [p.name for p in self.projects()]
+        return system_prompt(self.root, self.hands, names or None) + self.fragment
+
+    def _tools(self, page) -> list:
+        tools = agent_tools(self.root, self.hands, page=page) if self.root else []
+        listed = self.projects()
+        if listed:
+            names = [p.name for p in listed]
+            tools.append(Tool(
+                "open_project",
+                "Open one of the user's projects, so its files can be looked at"
+                + (" and changed" if {"write", "run"} & self.hands else "")
+                + ". The project open before is put away. \"none\" puts the open one away, "
+                "for talk about other things.",
+                {"type": "object", "properties": {"name": {"type": "string", "enum": names + ["none"]}},
+                 "required": ["name"]},
+                self._open_project_tool,
+            ))
+        return tools
+
+    def _open_project_tool(self, name: str) -> str:
+        if name == "none":
+            if self.root is None:
+                return "No project is open."
+            self.switch(None, "agent")
+            return "The project is put away. No files are open now."
+        found = projects.find(name, self.projects())
+        if found is None:
+            return f"There is no project called {name}."
+        if self.root is not None and projects._same(found.root, str(self.root)):
+            return f"{found.name} is already open."
+        self.switch(Path(found.root), "agent")
+        return (f"Opened {found.name} ({found.root}). Its files are yours to look at now; "
+                "paths are relative to its folder.")
+
+    def switch(self, root: Path | None, by: str) -> None:
+        """Open another project, or none, keeping the conversation; tell everyone following."""
+        self.root = root.resolve() if root else None
+        page = lambda: page_chars(self.agent.memory.max_tokens)  # noqa: E731
+        self.agent.set_tools(self._tools(page), self._system())
+        self.save()
+        self.emit(events.SESSION_PROJECT, events.SYSTEM if by == "agent" else events.USER,
+                  project=self.project, root=str(self.root) if self.root else None, by=by,
+                  turn=self.turn,
+                  projects=[{"name": p.name, "root": p.root} for p in self.projects()])
+
+    def open_request(self, data: dict) -> None:
+        """A client's project.open (the Portal checked it may): a listed folder, or none."""
+        by = str(data.get("by") or "local")
+        wanted = data.get("project")
+        if not wanted:
+            if self.root is not None:
+                self.switch(None, by)
+            return
+        found = projects.find(str(wanted), self.projects())
+        if found is None:
+            self.error("protocol", f"{wanted} is not one of your projects")
+            return
+        if self.root is None or not projects._same(found.root, str(self.root)):
+            self.switch(Path(found.root), by)
 
     def _make_agent(self) -> Agent:
         def send(messages, tools):
@@ -282,14 +368,14 @@ class Session:
         archive = None
         if self.store is not None:
             archive = self.store.conversation(self.stream.conversation, self.stream.session,
-                                              self.surface, str(self.root))
+                                              self.surface, str(self.root) if self.root else None)
         memory = Memory(max_tokens=self.budget, archive=archive,
                         compaction=self.args.compaction if archive else None)
         return Agent(
             send,
-            tools=agent_tools(self.root, self.hands, page=lambda: page_chars(memory.max_tokens)),
+            tools=self._tools(lambda: page_chars(memory.max_tokens)),
             max_turns=self.args.max_turns,
-            system=self.system,
+            system=self._system(),
             memory=memory,
             on_tool=on_tool,
             on_memory=on_memory,
@@ -302,8 +388,10 @@ class Session:
             return 0
         try:
             saved = json.loads(self.memory_file.read_text())
-            if saved.get("root") != str(self.root):
-                return 0  # another project's conversation
+            # A file of its own (the Portal's sessions) belongs to this conversation, whichever
+            # project was open; a shared one may hold another folder's conversation.
+            if not self.args.session and saved.get("root") != (str(self.root) if self.root else ""):
+                return 0
             speed = saved.get("prefill") or {}  # measured on this model only
             if speed.get("endpoint") == client.ENDPOINT and speed.get("n_ctx") == self.n_ctx:
                 self.prefill_tps = float(speed.get("tps") or 0) or None
@@ -325,7 +413,7 @@ class Session:
         if not self.memory_file:
             return
         memory = self.agent.memory
-        data = {"root": str(self.root), "conversation": self.stream.conversation,
+        data = {"root": str(self.root) if self.root else "", "conversation": self.stream.conversation,
                 "messages": memory.messages, "notes": memory.notes,
                 "tokens_per_char": memory.tokens_per_char, "prefill": {"endpoint": client.ENDPOINT, "n_ctx": self.n_ctx, "tps": self.prefill_tps}}
         try:
@@ -459,7 +547,7 @@ class Inbox:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--root", type=Path, help="the project open at the start; none if left out")
     parser.add_argument("--endpoint", default=client.ENDPOINT)
     parser.add_argument("--budget", type=int, default=0,
                         help="context budget in tokens; 0 sizes it from the model")
@@ -475,11 +563,12 @@ def main() -> int:
     parser.add_argument("--hands", default="read",
                         help="what the agent may do: read, write, run (comma-separated)")
     parser.add_argument("--approvals", type=Path, help="the approvals policy (gate.py)")
+    parser.add_argument("--projects", type=Path, help="the projects list (default: projects.py's)")
     args = parser.parse_args()
 
     signal.signal(signal.SIGINT, signal.default_int_handler)
     inbox = Inbox()
-    if not args.root.is_dir():
+    if args.root and not args.root.is_dir():
         inbox._reject("fatal", f"{args.root} is not a folder")
         return 1
     client.ENDPOINT = args.endpoint.rstrip("/")
@@ -506,7 +595,9 @@ def main() -> int:
     restored = session.load()
     session.emit(events.HELLO, events.SYSTEM, session=session.stream.session,
                  conversation=session.stream.conversation, surface=session.surface,
-                 root=str(session.root), endpoint=client.ENDPOINT,
+                 root=str(session.root) if session.root else None, project=session.project,
+                 projects=[{"name": p.name, "root": p.root} for p in session.projects()],
+                 endpoint=client.ENDPOINT,
                  budget=session.agent.memory.max_tokens, hands=sorted(session.hands),
                  max_turns=args.max_turns, restored=restored)
 
@@ -529,6 +620,8 @@ def main() -> int:
                     inbox.busy.clear()
             elif event["type"] == events.SESSION_NEW:
                 session.forget()
+            elif event["type"] == events.PROJECT_OPEN:
+                session.open_request(event["data"])
             elif event["type"] == events.HELLO:
                 session.error("protocol", "this session has already started")
         except KeyboardInterrupt:  # a stop that landed between the answer and its event

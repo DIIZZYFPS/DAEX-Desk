@@ -18,6 +18,8 @@ function harness(cfg: Config | null, size: [number, number] = [160, 48], link = 
     map, size: () => size, aspect: () => 2, now: () => clock, reduced: false, user: "someone", quant: 0xfc, link,
     ask: (t) => asked.push(t), stop: () => calls.push("stop"), forget: () => calls.push("forget"), quit: () => calls.push("quit"),
     decide: (id, approve, always) => calls.push(`decide ${id} ${approve ? "yes" : "no"}${always ? " always" : ""}`),
+    openProject: (name) => calls.push(`open ${name}`),
+    decideDevice: (node, allow, approve) => calls.push(`device ${node} ${allow ? "in" : "out"}${approve ? " approve" : ""}`),
     save: () => calls.push("save"),
     setup: {
       machine: () => ({ minds: [{ name: "m1", where: "llama.cpp on :8080", endpoint: "http://127.0.0.1:8080/v1" }], dirs: [{ path: "/tmp/project", shown: "/tmp/project", kind: "git" }], found: [["model", "m1", 1], ["agent", "ok", 1], ["terminal", "kitty", 1], ["link", "local", 1]], configPath: "~/.config/daex/config.json" }),
@@ -96,6 +98,69 @@ describe("approvals", () => {
     expect(s).not.toContain("always allow")
     h.key("a", { altKey: true })
     expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual([])
+  })
+})
+
+describe("projects", () => {
+  const PROJECTS = [{ name: "daex-desk", root: "/tmp/project" }, { name: "icarus", root: "/tmp/icarus" }]
+
+  test("with none open it says so, and /project completes names and opens one", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.app.onAgent({ type: "ready", restored: 0, project: null, root: null, projects: PROJECTS })
+    h.key("x")
+    let s = h.text(h.step(0.5))
+    expect(s).toContain("No project is open: ask about anything,")
+    expect(s).toContain("or /project opens one.")
+    h.type("/project ic")
+    s = h.text(h.step(0.2))
+    expect(s).toContain("/project icarus")
+    expect(s).not.toContain("/project daex-desk")
+    h.key("Enter") // takes the suggestion and runs it
+    expect(h.calls).toContain("open icarus")
+    h.type("/project nope")
+    h.key("Enter")
+    expect(h.text(h.step(0.2))).toContain("No project called nope")
+  })
+
+  test("a project opened elsewhere is said in the chat and named in the status", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.type("hello")
+    h.key("Enter")
+    h.app.onAgent({ type: "ready", restored: 0, project: "daex-desk", root: "/tmp/project", projects: PROJECTS })
+    h.app.onAgent({ type: "project", name: "icarus", root: "/tmp/icarus", by: "pixel-8" })
+    let s = h.text(h.step(0.5))
+    expect(s).toContain("Pixel-8 opened icarus, putting daex-desk away.")
+    expect(s).toContain("/tmp/icarus")
+    h.app.onAgent({ type: "project", name: null, root: null, by: "agent" })
+    s = h.text(h.step(0.5))
+    expect(s).toContain("Icarus put icarus away. No project is open.")
+    expect(s).toContain("no project open")
+  })
+})
+
+describe("devices", () => {
+  test("a device asking to connect is a card; Alt keys let it in or turn it away", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.type("hi")
+    h.key("Enter")
+    h.app.onAgent({ type: "ready", restored: 0 })
+    h.app.onAgent({ type: "device", node: "pixel-8", login: "me@github", address: "100.1.2.3" })
+    h.app.onAgent({ type: "device", node: "pixel-8", login: "me@github", address: "100.1.2.3" }) // replayed: one card
+    let s = h.text(h.step(0.5))
+    expect(s).toContain("A DEVICE ASKS")
+    expect(s).toContain("pixel-8 wants to connect")
+    expect(s).toContain("Tailscale user me@github")
+    h.key("a", { altKey: true })
+    expect(h.calls).toContain("device pixel-8 in approve")
+    h.app.onAgent({ type: "deviceDecided", node: "pixel-8", decision: "allowed", by: "local" })
+    s = h.text(h.step(0.5))
+    expect(s).not.toContain("A DEVICE ASKS")
+    expect(s).toContain("pixel-8 may connect now.")
   })
 })
 

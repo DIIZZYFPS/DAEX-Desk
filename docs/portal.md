@@ -19,24 +19,32 @@ The Portal listens on localhost and the desktop's Tailscale addresses only, so t
 be on the tailnet. Plain `ws://` is fine there: Tailscale encrypts the link.
 
 **Auth from the phone is the Tailscale identity**: no token, no login. The Portal asks the
-desktop's Tailscale daemon who owns the connecting address and looks for a device record. Add
-the phone once, on the desktop:
+desktop's Tailscale daemon who owns the connecting address and looks for a device record.
+
+**Pairing.** The first time, just connect. The Portal refuses with HTTP 403 and a JSON body
+(`{"error": "pixel-8 is asking to connect: accept it in the DAEX TUI on the desktop, ..."}`),
+and keeps the request: the TUI shows a card, "pixel-8 wants to connect", with its address and
+Tailscale user. Alt+Y lets it chat and read, Alt+A also lets it answer approvals, Alt+N turns it
+away (it is then refused with "was turned away" for an hour). Keep retrying every 15 seconds or
+so while showing the 403's message: the next attempt after the user accepts gets in. A request
+nobody repeats for 10 minutes is dropped. From the desktop's command line instead:
 
 ```sh
-python -m portal devices                  # lists the tailnet's machines
+python -m portal devices pending          # who is asking, and the command to let each in
 python -m portal devices add pixel-8      # its machine name; --may chat,read,approve
+python -m portal devices                  # the records, and the tailnet's machines
 ```
 
-An unknown device gets HTTP 403 with a JSON body saying the command to run. Local clients
-(the TUI) use the token in `~/.config/daex/portal-token` instead, as `Authorization: Bearer`
-or `?token=`.
+A record accepted from the TUI names the Tailscale user too, so a machine of the same name on
+someone else's shared tailnet is not let in by it. Local clients (the TUI) use the token in
+`~/.config/daex/portal-token` instead, as `Authorization: Bearer` or `?token=`.
 
 ## A connection
 
 Every message is one JSON object per WebSocket text frame.
 
-1. **Send `hello` first.** The phone follows the desktop's session; it cannot choose a folder
-   or the agent's settings.
+1. **Send `hello` first.** The phone follows the desktop's conversation; it cannot name a
+   folder or the agent's settings, but it can open any of the user's projects in it (below).
 
    ```json
    {"v": 1, "type": "hello", "data": {
@@ -49,11 +57,13 @@ Every message is one JSON object per WebSocket text frame.
      kinds get different sessions (ADR-0003, section 2).
    - `since`: the last event id you stored. Omit on first connect.
    - `session`: a session id from `/v1/sessions`, to follow that one. Without it: the latest
-     session of this surface kind.
+     session of this surface kind, or a new one with no project open if there is none yet.
 
 2. **The Portal answers with its own `hello`** (envelope `id` 0):
-   `{"session", "conversation", "root", "connection", "last", ...}`. Keep `connection`: it is how
-   you recognise your own questions. `last` is the latest event id.
+   `{"session", "conversation", "root", "project", "projects", "connection", "last", ...}`.
+   Keep `connection`: it is how you recognise your own questions. `last` is the latest event id.
+   `project` is the open project's name and `root` its folder, both `null` when none is open;
+   `projects` is the list that may be opened, `[{"name", "root"}]`.
 
 3. **Then the events after `since`, then everything live**, in id order. Every event is an
    envelope:
@@ -95,6 +105,31 @@ forgotten, as if never asked):
 `{"v": 1, "type": "session.new", "data": {}}` forgets the conversation for everyone following.
 Unknown event types and fields must be ignored: the schema grows within v1.
 
+## Projects
+
+A conversation is not tied to a folder. With no project open the agent talks about anything,
+recalls and takes notes, but has no files. It opens one of the user's projects when asked, or
+on its own when the talk turns to one, and its file tools then work in that folder; another
+project, or none, can be opened at any time, and the conversation carries on.
+
+```json
+{"v": 1, "type": "project.open", "data": {"project": "daex-desk"}}
+{"v": 1, "type": "project.open", "data": {"project": null}}
+```
+
+`project` is a name from the hello's `projects`, or `null` to put the open one away. It needs
+the `chat` permission and waits for the turn before it, like a question. A name that is not
+listed is refused with an `error` (code `protocol`, no turn). Whoever opens it, every follower
+gets:
+
+| Event | Data | Meaning |
+|---|---|---|
+| `session.project` | `project, root, by, turn, projects` | The open project changed. `by` is the device, `local`, or `agent` when the agent opened it mid-answer (then `turn` is that answer's). `projects` is the list as it is now. Show a line in the chat and update the header. |
+
+The list is kept on the desktop (`python -m portal projects`, `projects add FOLDER`, `projects
+remove NAME`; the folder chosen in the TUI's setup is always on it). A device can open listed
+projects only, never a folder by its path.
+
 ## Approvals
 
 When the desktop's setup gives the agent more than reading (the core `hello` lists them in
@@ -132,6 +167,34 @@ forbids it.
 - Every request and answer is kept on the desktop: `python -m portal approvals` lists them.
 
 Declare `"approvals": true` in your `hello` caps when the app can answer them.
+
+## The desktop's model, for the phone's own harness
+
+Besides following the desktop's agent, a paired device can run its own conversation (its
+tools, memory and documents) on the desktop's model. The Portal lends it on the port after its
+own (8796), behind the same pairing: a device that may `chat` may use it. Ask where first:
+
+```
+GET http://<address>:8795/v1/model
+→ {"base": "http://<address>:8796/v1", "port": 8796, "path": "/v1", "api": "openai",
+   "ready": true, "model": "/home/…/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+   "name": "Qwen4-35B-A3B-UD-Q4_K_XL", "n_ctx": 131072}
+```
+
+`base` uses the host name you asked with. `ready` false (with `error`) means the model server
+is down. Then, at `base`, the OpenAI API as llama-server speaks it:
+
+| | |
+|---|---|
+| `GET /v1/models` | the model |
+| `POST /v1/chat/completions` | a completion; `"stream": true` streams server-sent events as they come; llama-server's own fields (`chat_template_kwargs`, `top_k`) pass through |
+| `GET /props` | `{"default_generation_settings": {"n_ctx": …}}`, nothing else |
+
+Nothing else of the model server is reachable. Requests are stateless (send the history each
+time), need a `Content-Length` body, and are not logged beyond who used the model. Closing the
+connection stops the generation. The desktop's model has one slot: a phone's request waits
+for the agent's turn and takes over its cache, which the agent then recomputes. A refused
+device gets the same 401/403 JSON as the stream, and an unknown one becomes a pairing request.
 
 ## Dropped connections
 

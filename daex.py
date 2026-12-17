@@ -30,9 +30,31 @@ READ_ONLY = ("You can read it but not change it: list folders, find files, searc
              "contents, read files.")
 
 
-def system_prompt(root, hands=("read",)) -> str:
+HOME_PROMPT = (
+    "You are Icarus, the user's assistant on their own computer. No project is open, so there "
+    "are no files to look at: talk about whatever they bring up. {projects}Never state a value "
+    "you cannot see in a result, a note or one of your own earlier answers. Save facts worth "
+    "keeping with save_note."
+)
+
+
+def system_prompt(root, hands=("read",), projects: list[str] | None = None) -> str:
     """The prompt for an agent with these hands (tools.HANDS): what it can do is said plainly,
-    so a model given write or run tools does not believe it is read-only, and the reverse."""
+    so a model given write or run tools does not believe it is read-only, and the reverse.
+
+    With `projects` (their names) the agent can open another one, or none: `root` None is a
+    conversation with no project open. Without, the prompt is the single-folder one it was."""
+    if root is None:
+        listed = (f"Their projects are {', '.join(projects)}: when they ask about one, open it "
+                  "with open_project first, then look things up instead of assuming. "
+                  if projects else "")
+        return HOME_PROMPT.format(projects=listed)
+    switch = (" If the talk moves to another of the user's projects, open it with open_project; "
+              "if it moves away from projects altogether, answer anyway." if projects else "")
+    return _project_prompt(root, hands) + switch
+
+
+def _project_prompt(root, hands) -> str:
     if not {"write", "run"} & set(hands):
         return SYSTEM_PROMPT.format(root=root, can=READ_ONLY)
     can = ["You can list folders, find files, search their contents and read files"]

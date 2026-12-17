@@ -132,7 +132,9 @@ export class AgentConnector {
         : saved && saved.root === this.cfg.root ? { session: saved.session, since: saved.last } : {}
       const c = this.cfg
       this.since = "since" in resume ? resume.since : undefined
-      ws.send(encode({ type: "hello", data: { ...TUI_HELLO, root: c.root, ...resume,
+      // Resuming follows the conversation as it is, with whatever project is open in it now; a
+      // new start names the setup's folder, which the Portal opens in the conversation.
+      ws.send(encode({ type: "hello", data: { ...TUI_HELLO, ...("session" in resume ? resume : { root: c.root }),
         agent: { endpoint: c.endpoint, budget: c.budget, max_turns: c.maxTurns, hands: c.hands } } }))
     }
     ws.onmessage = (m) => this.line(String(m.data))
@@ -227,6 +229,15 @@ export class AgentConnector {
   decide(id: string, approve: boolean, always = false) {
     if (this.ready && this.ws?.readyState === WebSocket.OPEN)
       this.ws.send(encode({ type: "approval.decision", data: { id, decision: approve ? "approve" : "deny", ...(always && { always }) } }))
+  }
+  /** open one of the projects (by name; a folder from this machine), or none */
+  openProject(name: string | null) {
+    if (this.alive) this.send({ type: "project.open", data: { project: name } })
+  }
+  /** let a device that asked connect, or turn it away. A Portal matter: sent at once */
+  decideDevice(node: string, allow: boolean, approve = false) {
+    if (this.ready && this.ws?.readyState === WebSocket.OPEN)
+      this.ws.send(encode({ type: "device.decision", data: { node, decision: allow ? "allow" : "deny", ...(approve && { approve }) } }))
   }
   forget() {
     if (this.alive) this.send({ type: "session.new", data: {} })
