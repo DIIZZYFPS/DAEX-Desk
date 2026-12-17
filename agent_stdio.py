@@ -256,7 +256,7 @@ class Session:
     def temperature(self, model) -> float | None:
         """The configured temperature, for a model that takes one. Claude thinks by default,
         and a request that changes the temperature then can be refused: it is left out."""
-        if model.kind == "anthropic":
+        if model.kind in ("anthropic", "chatgpt"):  # the plan's API refuses one
             return None
         return self.args.temperature
 

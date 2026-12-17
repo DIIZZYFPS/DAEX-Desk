@@ -11,7 +11,9 @@ const CFG: Config = {
   budget: 16_000, maxTurns: 15, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" },
 }
 
-function harness(cfg: Config | null, size: [number, number] = [160, 48], link = "", keys: Record<string, boolean> = {}, secrets: string[] = []) {
+function harness(cfg: Config | null, size: [number, number] = [160, 48], link = "", keys: Record<string, boolean> = {}, secrets: string[] = [],
+  signIn?: (provider: string) => Promise<{ ok: boolean; email?: string; models?: string[]; problem?: string }>,
+  extra: Partial<Env["setup"]> = {}) {
   let clock = 0
   const asked: string[] = [], calls: string[] = []
   const env: Env = {
@@ -23,7 +25,7 @@ function harness(cfg: Config | null, size: [number, number] = [160, 48], link = 
     save: () => calls.push("save"),
     setup: {
       machine: () => ({ minds: [{ name: "m1", where: "llama.cpp on :8080", endpoint: "http://127.0.0.1:8080/v1" }], dirs: [{ path: "/tmp/project", shown: "/tmp/project", kind: "git" }], found: [["model", "m1", 1], ["agent", "ok", 1], ["terminal", "kitty", 1], ["link", "local", 1]], configPath: "~/.config/daex/config.json", keys }),
-      detect: () => {}, folder: (p) => p, tilde: (p) => p, hasKey: (ref) => secrets.includes(ref),
+      detect: () => {}, folder: (p) => p, tilde: (p) => p, hasKey: (ref) => secrets.includes(ref), signIn, ...extra,
       check: async (i) => ({ ok: true, text: `check ${i}` }),
     },
   }
@@ -489,6 +491,120 @@ describe("setup", () => {
   })
 })
 
+describe("settings › config", () => {
+  /** a config file and daexconfig's checks, in memory */
+  function fakeConfig(view: Config) {
+    const file: any = {
+      version: 2, you: view.you, root: view.root,
+      providers: { local: { kind: "openai", url: view.endpoint } },
+      models: { main: { provider: "local", model: view.model, context: 0 }, memory: null },
+      agent: { budget: view.budget, maxTurns: view.maxTurns, hands: view.hands, temperature: 0.7 },
+      portal: { port: 8795, lendModel: "local" },
+    }
+    const sets: [string, string | null][] = []
+    const at = (path: string) => { const parts = path.split("."), last = parts.pop()!; let o = file; for (const p of parts) o = o[p] ??= {}; return [o, last] as const }
+    const host = {
+      read: async () => ({ ok: true, cfg: structuredClone(file), path: "~/.config/daex/config.json" }),
+      set: async (path: string, value: string | null) => {
+        sets.push([path, value])
+        const [o, k] = at(path)
+        let v: any = value
+        try { v = value === null ? undefined : JSON.parse(value) } catch {}
+        if (path === "agent.maxTurns" && !(v >= 1)) return { ok: false, problems: ["agent.maxTurns must be 1 or more"] }
+        if (v === undefined) delete o[k]
+        else o[k] = v
+        return { ok: true, problems: [] }
+      },
+    }
+    const reload = (): Config => ({ ...view, maxTurns: file.agent.maxTurns, model: file.models.main.model })
+    return { file, sets, host, reload }
+  }
+  const settle = async (h: ReturnType<typeof harness>) => {
+    await Bun.sleep(2)
+    return h.text(h.step(0.2))
+  }
+
+  test("every setting by name; a bad value is refused with the reason, a good one saved and kept", async () => {
+    const f = fakeConfig(CFG)
+    const h = harness(CFG, [160, 48], "", {}, [], undefined, { config: f.host, reload: f.reload })
+    h.app.recall(null)
+    h.step(5)
+    h.type("/settings")
+    h.key("Enter")
+    let s = h.text(h.step(0.5))
+    expect(s).toContain("every setting, by name")
+    for (let i = 0; i < 6; i++) h.key("ArrowDown")
+    h.key("Enter")
+    s = await settle(h)
+    expect(s).toContain("› settings › config")
+    expect(s).toContain("providers.local.url")
+    expect(s).toContain("portal.lendModel")
+    expect(s).not.toContain("version")
+    // to agent.maxTurns
+    const rows = s.split("\n"), want = rows.findIndex((r) => r.includes("agent.maxTurns")), first = rows.findIndex((r) => r.includes("you "))
+    for (let i = 0; i < want - first; i++) h.key("ArrowDown")
+    s = h.text(h.step(0.2))
+    expect(s).toContain("Steps it may take for one question.")
+    h.key("Enter")
+    h.key("Backspace")
+    h.key("Backspace")
+    h.type("0")
+    h.key("Enter")
+    s = await settle(h)
+    expect(s).toContain("agent.maxTurns must be 1 or more")
+    expect(f.file.agent.maxTurns).toBe(15)
+    h.key("Backspace")
+    h.type("20")
+    h.key("Enter")
+    s = await settle(h)
+    expect(s).toContain("saved agent.maxTurns")
+    expect(f.file.agent.maxTurns).toBe(20)
+    expect(h.app.config?.maxTurns).toBe(20) // read again: the side panel and the next save use it
+    // leaving through another page saves that page's view: it must not put 15 back
+    h.key("Escape") // the menu
+    h.step(0.2)
+    for (let i = 0; i < 6; i++) h.key("ArrowUp") // you
+    h.key("Enter")
+    h.step(0.2)
+    h.key("Enter") // keeps the name: this page saves its whole view
+    expect(h.calls.filter((c) => c === "save").length).toBe(1)
+    expect(h.app.config?.maxTurns).toBe(20)
+  })
+
+  test("n adds a setting by path, d removes one", async () => {
+    const f = fakeConfig(CFG)
+    const h = harness(CFG, [160, 48], "", {}, [], undefined, { config: f.host, reload: f.reload })
+    h.app.recall(null)
+    h.step(5)
+    h.type("/settings")
+    h.key("Enter")
+    for (let i = 0; i < 6; i++) h.key("ArrowDown")
+    h.key("Enter")
+    await settle(h)
+    h.key("n")
+    h.type("agent.compaction model")
+    h.key("Enter")
+    expect(await settle(h)).toContain("write it as path = value")
+    for (let i = 0; i < 6; i++) h.key("Backspace")
+    h.type("= model")
+    h.key("Enter")
+    expect(await settle(h)).toContain("saved agent.compaction")
+    expect(f.file.agent.compaction).toBe("model")
+    h.key("d") // the new one is selected
+    expect(await settle(h)).toContain("removed agent.compaction")
+    expect(f.sets).toEqual([["agent.compaction", "model"], ["agent.compaction", null]])
+  })
+
+  test("without the config host the menu has no config row", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.type("/settings")
+    h.key("Enter")
+    expect(h.text(h.step(0.5))).not.toContain("every setting, by name")
+  })
+})
+
 describe("hosted models", () => {
   /** through setup to the mind step, with the first steps answered */
   const toMind = (h: ReturnType<typeof harness>) => {
@@ -565,6 +681,7 @@ describe("hosted models", () => {
     toMind(h)
     h.key("ArrowDown")
     h.key("ArrowDown")
+    h.key("ArrowDown")
     h.key("ArrowDown") // OpenRouter
     h.key("Enter")
     let s = h.text(h.step(0.6))
@@ -576,6 +693,54 @@ describe("hosted models", () => {
     h.key("Escape")
     s = h.text(h.step(0.6))
     expect(s).toContain("moonshotai/kimi-k3, hosted")
+  })
+
+  test("a ChatGPT plan signs in in the browser, offers the plan's models, and keeps no key", async () => {
+    let tries = 0
+    const h = harness(null, [160, 48], "", {}, [], async (provider) => {
+      tries++
+      await Bun.sleep(5)
+      return tries === 1 ? { ok: false, problem: "the sign-in was cancelled" } : { ok: true, email: "me@example.com", models: ["gpt-6.2-sol", "gpt-6.1-sol"] }
+    })
+    toMind(h)
+    let s = h.text(h.step(0.6))
+    expect(s).toContain("ChatGPT plan")
+    expect(s).toContain("sign in, on your plan")
+    h.key("ArrowDown")
+    h.key("ArrowDown") // ChatGPT plan
+    h.key("Enter")
+    s = h.text(h.step(0.6))
+    expect(s).toContain("Sign in with ChatGPT.")
+    expect(s).toContain("Finish in the browser that opened")
+    expect(s).toContain("Usage counts against your ChatGPT plan.")
+    await Bun.sleep(20)
+    s = h.text(h.step(0.3))
+    expect(s).toContain("the sign-in was cancelled")
+    h.key("r")
+    await Bun.sleep(20)
+    s = h.text(h.step(0.6))
+    expect(s).toContain("Which ChatGPT plan model?")
+    expect(s).toContain("gpt-6.1-sol")
+    expect(s).not.toContain("a good start") // the plan's own list, not a guess
+    h.key("ArrowDown")
+    h.key("Enter") // gpt-6.1-sol
+    expect(h.app.config ?? null).toBeNull() // nothing is written yet
+    h.key("Enter") // hands
+    h.key("Enter") // limits
+    h.key(" ")
+    h.key("Enter") // work
+    h.key("Enter") // look
+    s = h.text(h.step(1))
+    expect(s).toContain("to OpenAI: questions, and what it reads")
+    expect(s).not.toContain("keeps") // no key to keep
+    h.key("Enter")
+    for (let i = 0; i < 4; i++) {
+      h.step(0.7)
+      await Bun.sleep(1)
+    }
+    expect(h.app.config).toMatchObject({ provider: "chatgpt", kind: "chatgpt", model: "gpt-6.1-sol", endpoint: "https://api.openai.com/v1" })
+    expect(h.app.config!.key).toBeUndefined()
+    expect(h.app.config!.newKey).toBeUndefined()
   })
 
   test("in settings, going back to a local server drops the hosted key", () => {

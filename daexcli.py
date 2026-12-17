@@ -59,6 +59,7 @@ def die(text: str, code: int = 1) -> int:
 # ---------- daex config ----------
 PRESETS = {  # what `provider add` fills in when only a kind or a well-known name is given
     "anthropic": {"kind": "anthropic"},
+    "chatgpt": {"kind": "chatgpt"},  # a ChatGPT plan: no key, `daex login chatgpt` signs in
     "openai": {"kind": "openai", "url": "https://api.openai.com/v1"},
     "openrouter": {"kind": "openai", "url": "https://openrouter.ai/api/v1"},
     "groq": {"kind": "openai", "url": "https://api.groq.com/openai/v1"},
@@ -91,12 +92,33 @@ def config_cmd(args) -> int:
         print(value if isinstance(value, str) else json.dumps(value, indent=1))
         return 0
     if action in ("set", "unset"):
-        if args.key.split(".")[0] == "version":
-            return die("the version is the program's to change (daex config migrate)")
+        as_json = getattr(args, "json", False)
+        parts = args.key.split(".")
+        if parts[0] == "version" or not all(parts):
+            message = "the version is the program's to change (daex config migrate)" if parts[0] == "version" else f"{args.key} is not a setting's path"
+            if as_json:
+                print(json.dumps({"ok": False, "problems": [message]}))
+                return 1
+            return die(message)
+        moved = None
         if action == "set":
-            daexconfig.set_path(cfg, args.key, daexconfig.parse_value(args.value))
+            value = daexconfig.parse_value(args.value)
+            # a key typed where a provider's key goes: into secrets.json, the config names it
+            if len(parts) == 3 and parts[0] == "providers" and parts[2] == "key" and isinstance(value, str) \
+                    and value and not daexconfig.is_reference(value):
+                daexconfig.set_secret(parts[1], value)
+                value = moved = f"secret:{parts[1]}"
+            daexconfig.set_path(cfg, args.key, value)
         else:
             daexconfig.unset_path(cfg, args.key)
+        if as_json:
+            problems = daexconfig.validate(cfg)
+            if not problems:
+                daexconfig.save(cfg)
+            print(json.dumps({"ok": not problems, "problems": problems, "moved": moved}))
+            return 1 if problems else 0
+        if moved:
+            ok(f"the key is kept in secrets.json; the config names it {moved}")
         return _save_checked(cfg)
     if action == "migrate":
         return migrate_config(verbose=True)
@@ -240,6 +262,10 @@ def provider_cmd(cfg: dict, args) -> int:
                 daexconfig.set_secret(name, value)
                 entry["key"] = f"secret:{name}"
         providers[name] = entry
+        if entry["kind"] == "chatgpt":
+            import chatgpt_auth
+            if not chatgpt_auth.status()["signedIn"]:
+                warn("not signed in to ChatGPT yet", "daex login chatgpt")
         if args.use:
             cfg["models"][args.use] = {"provider": name, **({"model": args.model} if args.model else {})}
         elif args.model:
@@ -331,7 +357,7 @@ def _test_one(prov, name: str, spec: dict, live: bool) -> int:
     try:
         reply = provider.chat([{"role": "system", "content": "Call get_time, then say the time."},
                                {"role": "user", "content": "What time is it?"}], [tool],
-                              temperature=None if provider.kind == "anthropic" else 0.2, max_tokens=256)
+                              temperature=None if provider.kind in ("anthropic", "chatgpt") else 0.2, max_tokens=256)
     except prov.ProviderError as exc:
         bad(f"{name}: a question failed: {exc}")
         return 1
@@ -364,8 +390,10 @@ def parser() -> argparse.ArgumentParser:
     st = csub.add_parser("set")
     st.add_argument("key")
     st.add_argument("value", help="JSON (3, true, null, [..], {..}) or text")
+    st.add_argument("--json", action="store_true", help="answer in JSON (for the TUI)")
     un = csub.add_parser("unset")
     un.add_argument("key")
+    un.add_argument("--json", action="store_true", help="answer in JSON (for the TUI)")
     csub.add_parser("edit", help="open it in $EDITOR, and check it")
     csub.add_parser("migrate", help="write an older config as version 2 (a backup is kept)")
     use = csub.add_parser("use", help="run a role on a provider's model")
@@ -412,6 +440,15 @@ def parser() -> argparse.ArgumentParser:
     doc.add_argument("--fix", action="store_true", help="fix what is safe to fix")
     doc.add_argument("--live", action="store_true",
                      help="ask hosted models one tiny question too (costs tokens); local ones are always asked")
+
+    li = sub.add_parser("login", help="sign in to a provider that uses accounts, not keys (chatgpt)")
+    li.add_argument("provider", choices=["chatgpt"])
+    li.add_argument("--no-browser", action="store_true", help="print the address instead of opening it")
+    li.add_argument("--status", action="store_true", help="say whether signed in, and change nothing")
+    li.add_argument("--json", action="store_true", help="for programs (the TUI): one JSON object per line")
+    li.add_argument("--port", type=int, default=0, help="the callback's port on 127.0.0.1 (default 1455)")
+    lo = sub.add_parser("logout", help="sign out, and revoke the sign-in at the provider")
+    lo.add_argument("provider", choices=["chatgpt"])
 
     sub.add_parser("install", help="put daex on your PATH (~/.local/bin/daex)")
     sub.add_parser("restart", help="restart the Portal (after any running answer)")
@@ -892,7 +929,7 @@ class Doctor:
                 listed = provider.models()
             except prov.ProviderError as exc:
                 (self.bad_ if exc.kind == "auth" or provider.local else self.warn)(f"{label}: {exc}",
-                    "is the server running?" if provider.local else "check the key: daex config provider test")
+                    "is the server running?" if provider.local else "daex login chatgpt" if provider.kind == "chatgpt" else "check the key: daex config provider test")
                 continue
             if provider.model and listed and provider.model not in listed and not provider.local:
                 self.warn(f"{label}: {provider.model} is not among its models", f"daex config provider test {spec['name']}")
@@ -1023,6 +1060,68 @@ def doctor_cmd(args) -> int:
     return Doctor(args.fix, args.live).run()
 
 
+# ---------- daex login ----------
+def login_cmd(args) -> int:
+    """Sign in with ChatGPT: the browser signs in, the plan's usage runs the models. The
+    provider is added to the config if it is not there (not made the main model: `daex config
+    use chatgpt MODEL` does that, or the TUI's settings)."""
+    import chatgpt_auth
+    import providers as prov
+
+    emit = (lambda **kw: print(json.dumps(kw), flush=True)) if args.json else None
+    if args.status:
+        s = chatgpt_auth.status()
+        models: list[str] = []
+        if s["signedIn"] and args.json:
+            try:
+                models = prov.ChatGPTProvider(url="").models()
+            except prov.ProviderError as exc:
+                s["problem"] = str(exc)
+        if emit:
+            emit(**s, models=models)
+        else:
+            (ok if s["signedIn"] else warn)(f"ChatGPT: signed in as {s['email']}" if s["signedIn"] else "ChatGPT: not signed in",
+                                            "" if s["signedIn"] else "daex login chatgpt")
+        return 0 if s["signedIn"] else 1
+
+    def show(url: str) -> None:
+        if emit:
+            emit(url=url)
+        else:
+            print(f"Sign in with ChatGPT{'' if args.no_browser else ' (a browser opens)'}:\n  {url}\n")
+            if os.environ.get("SSH_CONNECTION"):
+                print(_c("2", f"  Over SSH, the browser's machine must reach this one's port {args.port or chatgpt_auth.PORT}:\n"
+                              f"  ssh -L {args.port or chatgpt_auth.PORT}:127.0.0.1:{args.port or chatgpt_auth.PORT} THIS-HOST, then open it there."))
+            print("Waiting for the sign-in…", flush=True)
+
+    try:
+        s = chatgpt_auth.login(open_browser=not args.no_browser and not os.environ.get("SSH_CONNECTION"),
+                               port=args.port or chatgpt_auth.PORT, on_url=show)
+    except chatgpt_auth.AuthError as exc:
+        if emit:
+            emit(ok=False, problem=str(exc))
+            return 1
+        return die(str(exc))
+    cfg, problems = daexconfig.read()
+    if not problems and "chatgpt" not in (cfg.get("providers") or {}):
+        cfg.setdefault("providers", {})["chatgpt"] = {"kind": "chatgpt"}
+        daexconfig.save(cfg)
+    models = []
+    try:
+        models = prov.ChatGPTProvider(url="").models()
+    except prov.ProviderError as exc:
+        if not emit:
+            warn(f"signed in, but its models could not be listed: {exc}")
+    if emit:
+        emit(ok=True, email=s.get("email"), models=models)
+        return 0
+    ok(f"signed in to ChatGPT as {s.get('email') or 'you'}; usage counts against that plan")
+    if models:
+        print(f"  models: {', '.join(models[:8])}{' …' if len(models) > 8 else ''}")
+        print(_c("2", f"  use one: daex config use chatgpt {models[0]}   (or pick it in the TUI's settings)"))
+    return 0
+
+
 # ---------- daex install, daex (the TUI), daex ask, daex portal ----------
 def install_cmd() -> int:
     bindir = Path.home() / ".local/bin"
@@ -1058,7 +1157,7 @@ def tui_cmd(argv: list[str]) -> int:
     return die("the TUI needs bun (https://bun.sh), or a built tui/dist/daex-tui")
 
 
-COMMANDS = {"config", "update", "doctor", "install", "restart", "status", "ask", "portal", "tui", "help"}
+COMMANDS = {"login", "logout", "config", "update", "doctor", "install", "restart", "status", "ask", "portal", "tui", "help"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1089,6 +1188,13 @@ def main(argv: list[str] | None = None) -> int:
         return doctor_cmd(args)
     if args.cmd == "install":
         return install_cmd()
+    if args.cmd == "login":
+        return login_cmd(args)
+    if args.cmd == "logout":
+        import chatgpt_auth
+        revoked = chatgpt_auth.logout()
+        ok("signed out of ChatGPT" + (", and the sign-in revoked at OpenAI" if revoked else " here (OpenAI could not be told)"))
+        return 0
     if args.cmd == "restart":
         return restart_portal(portal_port())
     if args.cmd == "status":

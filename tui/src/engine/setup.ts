@@ -6,6 +6,7 @@ import { BODY, DIM, HINT, META, SOFT, WHITE } from "./chat"
 import type { Grid } from "./grid"
 import type { Key } from "./input"
 import { clamp, hex, wrap } from "./util"
+import { ConfigPage, type ConfigHost } from "./configpage"
 
 export interface Look {
   scheme: string
@@ -19,7 +20,7 @@ export interface Config {
   endpoint: string // the main model's server: an OpenAI-compatible /v1 URL, or Anthropic's
   model: string // the model asked for; a server on this machine answers with the one it has
   provider: string // its name in the config's providers (local, anthropic, openrouter...)
-  kind: "openai" | "anthropic"
+  kind: "openai" | "anthropic" | "chatgpt"
   key?: string // a reference to its key (secret:NAME, env:VAR), never the key itself
   newKey?: string // a key typed in setup: written to secrets.json with the config, then dropped
   root: string // the one folder the agent may read
@@ -52,6 +53,12 @@ export interface SetupHost {
   tilde(path: string): string
   /** whether a key reference (secret:NAME, env:VAR) has a key behind it; the key is not read out */
   hasKey?(ref: string): boolean
+  /** sign in to a provider that uses accounts (chatgpt): signed in already, or in the browser */
+  signIn?(provider: string): Promise<{ ok: boolean; email?: string; models?: string[]; problem?: string }>
+  /** the whole config, setting by setting (settings › config) */
+  config?: ConfigHost
+  /** the config file changed under the pages: their view of it, read again */
+  reload?(): Config | null
   done(cfg: Config): void
   close(): void
 }
@@ -68,10 +75,11 @@ const HANDS: [string, string, string][] = [
   ["run commands", "asks you before each command", "run"],
 ]
 /** models run by someone else: what you ask, and what it reads, are sent to them */
-export interface Hosted { name: string; label: string; kind: "openai" | "anthropic"; url: string; env: string; models: string[]; where: string }
+export interface Hosted { name: string; label: string; kind: "openai" | "anthropic" | "chatgpt"; url: string; env: string; models: string[]; where: string; signIn?: boolean }
 export const HOSTED: Hosted[] = [
   { name: "anthropic", label: "Claude", kind: "anthropic", url: "https://api.anthropic.com", env: "ANTHROPIC_API_KEY", where: "Anthropic",
     models: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"] },
+  { name: "chatgpt", label: "ChatGPT plan", kind: "chatgpt", url: "https://api.openai.com/v1", env: "", where: "OpenAI", models: [], signIn: true },
   { name: "openai", label: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", env: "OPENAI_API_KEY", where: "OpenAI", models: [] },
   { name: "openrouter", label: "OpenRouter", kind: "openai", url: "https://openrouter.ai/api/v1", env: "OPENROUTER_API_KEY", where: "OpenRouter and the model's maker", models: [] },
 ]
@@ -115,8 +123,10 @@ export class Setup {
   readonly settings: boolean
   private seen = 0
   private menuSel = 1
+  /** settings › config, when open */
+  page: ConfigPage | null = null
   /** a hosted model being chosen: its key first, if it has none yet, then which model */
-  sub: { p: Hosted; phase: "key" | "model" } | null = null
+  sub: { p: Hosted; phase: "signin" | "key" | "model"; models?: string[]; problem?: string; email?: string } | null = null
 
   constructor(
     public cfg: Config,
@@ -154,14 +164,16 @@ export class Setup {
   private minds() {
     const m = this.host.machine(), c = this.cfg
     if (this.sub?.phase === "model") {
-      const p = this.sub.p
-      return [...p.models.map((q) => [q, q === p.models[0] ? "a good start" : "", `model:${q}`] as [string, string, string]),
-        [p.models.length ? "another model" : "name the model", p.name === "openrouter" ? "vendor/model, as OpenRouter names it" : "as the provider names it", "model:"] as [string, string, string]]
+      const p = this.sub.p, models = this.sub.models ?? p.models
+      return [...models.map((q) => [q, q === models[0] && !this.sub!.models ? "a good start" : "", `model:${q}`] as [string, string, string]),
+        [models.length ? "another model" : "name the model", p.name === "openrouter" ? "vendor/model, as OpenRouter names it" : "as the provider names it", "model:"] as [string, string, string]]
     }
     const L = (m?.minds ?? []).map((q) => [q.name, q.where, q.endpoint] as [string, string, string])
     if (c.endpoint && !hosted(c.provider) && !L.some((q) => q[2] === c.endpoint)) L.push([c.model || "configured", c.endpoint, c.endpoint])
     for (const p of HOSTED) {
-      const has = c.provider === p.name ? `${c.model}, hosted` : m?.keys?.[p.env] ? `hosted, $${p.env} is set` : "hosted, needs a key"
+      const has = c.provider === p.name ? `${c.model}, hosted`
+        : p.signIn ? "sign in, on your plan"
+        : m?.keys?.[p.env] ? `hosted, $${p.env} is set` : "hosted, needs a key"
       L.push([p.label, has, `hosted:${p.name}`])
     }
     return [...L, ["another address", "any OpenAI-compatible server", ""] as [string, string, string]]
@@ -175,6 +187,13 @@ export class Setup {
   /** a hosted provider was picked: the key it has, else ask for one; then which model */
   private pickHosted(p: Hosted) {
     const c = this.cfg, m = this.host.machine()
+    if (p.signIn) {
+      this.sub = { p, phase: "signin" }
+      this.text = null
+      this.sel = 0
+      this.signIn()
+      return
+    }
     const known = c.provider === p.name && c.key ? c.key
       : this.host.hasKey?.(`secret:${p.name}`) ? `secret:${p.name}`
       : m?.keys?.[p.env] ? `env:${p.env}` : null
@@ -188,6 +207,34 @@ export class Setup {
       this.text = ""
     }
   }
+  /** signed in already, or the browser signs in; then the plan's own models are offered */
+  private signIn() {
+    const sub = this.sub
+    if (!sub) return
+    sub.problem = ""
+    if (!this.host.signIn) {
+      sub.problem = `sign in from a shell: daex login ${sub.p.name}`
+      return
+    }
+    this.host.signIn(sub.p.name).then(
+      (res) => {
+        if (this.sub !== sub) return
+        if (!res.ok) {
+          sub.problem = res.problem || "the sign-in did not finish"
+          return
+        }
+        sub.phase = "model"
+        sub.models = res.models ?? []
+        sub.email = res.email
+        const at = sub.models.indexOf(this.cfg.model)
+        this.sel = Math.max(0, at)
+        this.text = sub.models.length ? null : this.cfg.provider === sub.p.name ? this.cfg.model : ""
+      },
+      (e) => {
+        if (this.sub === sub) sub.problem = String(e?.message ?? e)
+      },
+    )
+  }
   private pendingKey: string | null = null
   private typedKey: string | null = null
   private useHosted(model: string) {
@@ -196,8 +243,8 @@ export class Setup {
     c.kind = p.kind
     c.endpoint = p.url
     c.model = model
-    c.key = this.typedKey ? `secret:${p.name}` : this.pendingKey ?? `secret:${p.name}`
-    c.newKey = this.typedKey ?? undefined
+    c.key = p.signIn ? undefined : this.typedKey ? `secret:${p.name}` : this.pendingKey ?? `secret:${p.name}`
+    c.newKey = p.signIn ? undefined : this.typedKey ?? undefined
     this.sub = null
     this.text = null
     this.typedKey = this.pendingKey = null
@@ -240,7 +287,7 @@ export class Setup {
   private rows(): Row[] {
     const id = this.step?.id, c = this.cfg
     if (id === "mind") {
-      if (this.sub?.phase === "key") return []
+      if (this.sub?.phase === "key" || this.sub?.phase === "signin") return []
       return this.minds().map((m) => [m[0], m[1], this.isOn(m[2]) ? "on" : "off"])
     }
     if (id === "hands") return HANDS.map((q) => [q[0], q[1], q[2] === "read" ? "yes" : c.hands.includes(q[2]) ? "on" : "off"])
@@ -304,15 +351,28 @@ export class Setup {
   }
 
   get live() {
-    return !!this.run || !this.settings
+    return !!this.run || !this.settings || !!this.page?.busy || this.sub?.phase === "signin"
+  }
+
+  /** the menu's last row: every setting, by name */
+  private openConfig() {
+    if (!this.host.config) return
+    this.page = new ConfigPage(this.host.config, () => {
+      const fresh = this.host.reload?.()
+      if (fresh) this.cfg = structuredClone(fresh) // the other pages save from this: keep it current
+    }, () => (this.page = null))
   }
 
   draw(G: Grid, R: Layout, t: number, hits: Hit[]) {
     const { w, h } = G, s = this.step, x = R.chat!.x, cw = R.chat!.w, c = hex("#ffcf6e"), age = t - this.at, SETT = this.settings
     G.str(4, 1, SETT ? "ICARUS" : "SETUP", SETT ? c : DIM)
-    if (SETT) G.str(13, 1, "› settings", DIM)
+    if (SETT) G.str(13, 1, this.page ? "› settings › config" : "› settings", DIM)
+    if (SETT && this.page) {
+      this.page.draw(G, x, cw, h, t, c, hits)
+      return
+    }
     if (SETT && this.i < 0) {
-      let r = Math.max(4, h - 8 - (STEP.length - 2) * 2)
+      let r = Math.max(4, h - 8 - (STEP.length - 2 + (this.host.config ? 1 : 0)) * 2)
       STEP.slice(1, 7).forEach((q, i) => {
         const on = this.menuSel === i + 1
         if (on) G.chr(x - 2, r, "▎", c)
@@ -321,6 +381,13 @@ export class Setup {
         hits.push([x, r, cw, () => this.enter(i + 1, t)])
         r += 2
       })
+      if (this.host.config) {
+        const on = this.menuSel === 7
+        if (on) G.chr(x - 2, r, "▎", c)
+        G.str(x, r, "config", on ? WHITE : DIM)
+        G.str(x + 14, r, "every setting, by name: providers, roles, the Portal".slice(0, cw - 16), on ? WHITE : SOFT)
+        hits.push([x, r, cw, () => this.openConfig()])
+      }
       G.str(x, h - 3, "↑↓ move   Enter open   Esc done", DIM)
       return
     }
@@ -330,7 +397,7 @@ export class Setup {
       s.id === "found" ? (m?.found.length ?? 1)
       : s.id === "check" ? (this.run ? this.checks().length + 4 : 6 + (hosted(this.cfg.provider) ? 1 : 0) + (this.cfg.newKey ? 1 : 0))
       : s.id === "you" ? 1
-      : Math.max(1, opts.length) + (s.id === "look" || s.id === "limits" ? 2 : 0) + (this.text !== null ? 2 : 0)
+      : Math.max(1, opts.length) + (s.id === "look" || s.id === "limits" ? 2 : 0) + (this.text !== null ? 2 : 0) + (s.id === "mind" && this.sub?.phase === "signin" ? 2 : 0)
     const top = h - 8 - kids
     // what has been answered stays above, one line each, and can be gone back to
     if (!SETT && this.i) {
@@ -346,7 +413,7 @@ export class Setup {
     }
     const sub = s.id === "mind" ? this.sub : null
     const ask = s.id === "check" && this.run ? (this.run.done ? "" : this.run.bad ? this.run.bad : "Starting.")
-      : sub ? (sub.phase === "key" ? `Your ${sub.p.label} API key?` : `Which ${sub.p.label} model?`)
+      : sub ? (sub.phase === "signin" ? "Sign in with ChatGPT." : sub.phase === "key" ? `Your ${sub.p.label} API key?` : `Which ${sub.p.label} model?`)
       : s.ask
     G.str(x, top - 2, ask.slice(0, Math.floor(age * 60)).slice(0, cw), WHITE)
     let r = top
@@ -413,6 +480,18 @@ export class Setup {
       }
     } else {
       if (!opts.length && !sub) G.str(x, r, "Nothing found.", DIM)
+      if (sub?.phase === "signin") {
+        if (sub.problem) {
+          G.str(x, r, "×", hex("#ff6a5a"))
+          G.str(x + 2, r, sub.problem.slice(0, cw - 2), WHITE)
+          G.str(x, r + 2, "r", c)
+          G.str(x + 2, r + 2, "try again", DIM)
+          hits.push([x, r + 2, 11, () => this.press({ key: "r" }, t)])
+        } else {
+          G.str(x, r, ("Finish in the browser that opened" + ".".repeat(((t * 3) | 0) % 4)).slice(0, cw), BODY)
+          G.str(x, r + 1, "No browser here? In a shell: daex login chatgpt, then pick it again.".slice(0, cw), DIM)
+        }
+      }
       const lw = Math.max(22, ...opts.map((q) => q[0].length + 5))
       opts.forEach(([a, b, st], i) => {
         const on = this.sel === i && this.text === null, mk = { on: "●", off: "○", yes: "■", not: "□", no: " ", turn: "" }[st]
@@ -441,8 +520,10 @@ export class Setup {
         this.drawText(G, x, (r += 2) - (opts.length ? 1 : 2), t, c,
           sub?.phase === "key" ? "paste it here" : sub ? "model name" : s.id === "mind" ? "http://" : "~/", sub?.phase === "key")
     }
-    const note = sub?.phase === "key" ? `Kept in secrets.json, which only you can read; never in config.json. Or set $${sub.p.env}.`
+    const note = sub?.p.signIn ? `Usage counts against your ChatGPT plan. What you ask, and what it reads, are sent to OpenAI.`
+      : sub?.phase === "key" ? `Kept in secrets.json, which only you can read; never in config.json. Or set $${sub.p.env}.`
       : sub ? `Hosted: what you ask, and what it reads, are sent to ${sub.p.where}.`
+      : s.id === "mind" && hosted(this.cfg.provider)?.signIn ? "Hosted: on your ChatGPT plan; what you ask, and what it reads, are sent to OpenAI."
       : s.id === "mind" && hosted(this.cfg.provider) ? `Hosted: what you ask, and what it reads, are sent to ${hosted(this.cfg.provider)!.where}.`
       : s.note
     if (this.msg) G.str(x, h - 5, this.msg.slice(0, cw), c)
@@ -477,11 +558,12 @@ export class Setup {
   press(e: Key, t: number): boolean {
     const k = e.key, s = this.step, S = this.settings, opts = this.rows()
     this.msg = ""
+    if (S && this.page) return this.page.press(e)
     if (S && this.i < 0) {
       if (k === "Escape") this.host.close()
-      else if (k === "ArrowDown") this.menuSel = Math.min(6, this.menuSel + 1)
+      else if (k === "ArrowDown") this.menuSel = Math.min(this.host.config ? 7 : 6, this.menuSel + 1)
       else if (k === "ArrowUp") this.menuSel = Math.max(1, this.menuSel - 1)
-      else if (k === "Enter") this.enter(this.menuSel, t)
+      else if (k === "Enter") this.menuSel === 7 ? this.openConfig() : this.enter(this.menuSel, t)
       return true
     }
     if (!s) return true
@@ -521,6 +603,10 @@ export class Setup {
       } else if (this.text !== null && s.id !== "you") this.text = null
       else back()
       return true
+    }
+    if (s.id === "mind" && this.sub?.phase === "signin") {
+      if (k === "r" && this.sub.problem) this.signIn()
+      return true // the browser is where this happens
     }
     if (this.text !== null) {
       if (k === "Enter") {

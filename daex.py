@@ -83,7 +83,7 @@ def show_tool(call: ToolCall, output: str) -> None:
 
 def make_agent(root: Path, args: argparse.Namespace) -> Agent:
     model = args.model_provider
-    temperature = None if model.kind == "anthropic" else args.temperature
+    temperature = None if model.kind in ("anthropic", "chatgpt") else args.temperature
 
     def send(messages, tools):
         return model.chat(messages, tools, temperature=temperature, max_tokens=4096)

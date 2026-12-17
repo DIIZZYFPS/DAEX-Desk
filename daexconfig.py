@@ -42,12 +42,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 VERSION = 2
-KINDS = ("openai", "anthropic")
+KINDS = ("openai", "anthropic", "chatgpt")  # chatgpt: a ChatGPT plan, signed in (chatgpt_auth.py)
 ROLES = ("main", "memory", "embed")
 HANDS = ("read", "write", "run")
 LEND = ("local", "any", "off")
 COMPACTION = ("extractive", "summary")
 ANTHROPIC_URL = "https://api.anthropic.com"
+CHATGPT_URL = "https://api.openai.com/v1"
 
 DEFAULTS: dict = {
     "version": VERSION,
@@ -272,6 +273,8 @@ def model_for(cfg: dict, role: str = "main") -> dict | None:
     out = {**p, **{k: v for k, v in m.items() if k != "provider"}, "name": m.get("provider")}
     if out.get("kind") == "anthropic":
         out["url"] = str(out.get("url") or ANTHROPIC_URL).rstrip("/")
+    if out.get("kind") == "chatgpt":
+        out["url"] = str(out.get("url") or CHATGPT_URL).rstrip("/")
     out["key"] = resolve(p.get("key"))
     out["keyRef"] = p.get("key")
     return out

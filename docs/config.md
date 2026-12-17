@@ -73,7 +73,7 @@ wrote before) is read as version 2 and rewritten as it on the next save, or with
 - **providers**: the servers. `kind` is `openai` (llama.cpp, Ollama, vLLM, LM Studio, OpenAI,
   OpenRouter, Groq: anything that speaks `/v1/chat/completions`) or `anthropic` (the Messages
   API, with prompt caching and thinking kept across tool calls). `url` is optional for
-  `anthropic`. `headers` adds request headers (OpenRouter's `HTTP-Referer`, for one).
+  `anthropic`; or `chatgpt` (a ChatGPT plan, signed in: below). `headers` adds request headers (OpenRouter's `HTTP-Referer`, for one).
 - **models**: which provider and model each role uses. `main` answers. `memory` writes the
   summaries when the history is compacted (`null`: the main model). `embed` gives recall its
   vectors (`null`: keyword search only). `context` (0: ask the server) and `maxOutput` are
@@ -88,12 +88,22 @@ wrote before) is read as version 2 and rewritten as it on the next save, or with
 The Portal checks the file every 2 seconds. When the model, limits or hands change, each
 session's agent restarts with them after any turn it is running. Turn numbers carry on.
 
+### In the TUI
+
+`/settings` › config lists every setting by its dotted path, with a line on what the selected
+one does. Enter changes one, `n` adds one (`models.memory = null`), `d` removes one. Each change
+goes through `daex config set`, so the same checks apply: a value the Portal could not run with
+is refused with the reason, and nothing is written. A key typed into a provider's `key` is
+moved to `secrets.json`, and the config names it. The Portal applies a saved change within
+seconds.
+
 ### Keys
 
 A provider's `key` is a reference, never the key:
 
 - `secret:NAME` reads `~/.config/daex/secrets.json` (mode 0600). `daex config key set NAME`
-  asks for it without echoing it, and setup in the TUI writes it there.
+  asks for it without echoing it, and setup in the TUI writes it there. `daex config set
+  providers.NAME.key VALUE` with a key, not a reference, moves it there too.
 - `env:VAR` reads an environment variable. The Portal runs as a systemd unit, which does not
   see your shell's variables: `daex doctor` warns when a reference would come up empty there.
 
@@ -115,5 +125,34 @@ daex config set agent.maxTurns 20
 daex config show                                               # keys shown as references only
 ```
 
-Presets for `provider add`: `anthropic`, `openai`, `openrouter`, `groq`, `ollama`, `llamacpp`,
-`lmstudio`. Any other name needs `--kind` and `--url`.
+Presets for `provider add`: `anthropic`, `chatgpt`, `openai`, `openrouter`, `groq`, `ollama`,
+`llamacpp`, `lmstudio`. Any other name needs `--kind` and `--url`.
+
+### A ChatGPT plan (Sign in with ChatGPT)
+
+A ChatGPT Plus or Pro plan can run the agent with no API key: OpenAI offers its plan usage to
+open-source apps run locally ([developers.openai.com/siwc](https://developers.openai.com/siwc/token-sharing-open-source)).
+Usage counts against that plan and its limits; what is asked and read is sent to OpenAI.
+
+```sh
+daex login chatgpt                  # a browser signs in; the provider `chatgpt` is added
+daex config use chatgpt gpt-6.2-sol # run the main model on it (daex login lists the plan's models)
+daex login chatgpt --status
+daex logout chatgpt                 # revokes the sign-in at OpenAI
+```
+
+Or in the TUI: setup or `/settings` → "thinks with" → ChatGPT plan.
+
+- The first sign-in registers DAEX with OpenAI and keeps the client id it is given
+  (`oaiapp_…`), with a random id for this machine. Both, and the tokens, are kept in
+  `~/.config/daex/chatgpt-auth.json` and `chatgpt-host.json` (0600). Signing out keeps the
+  registration, as OpenAI asks.
+- The browser signs in at auth.openai.com and comes back to `127.0.0.1:1455` (another port if
+  that one is taken). Over SSH the browser is on another machine: forward the port first
+  (`ssh -L 1455:127.0.0.1:1455 HOST`), then open the address `daex login chatgpt` prints.
+- Access tokens last an hour and are refreshed as needed; each refresh replaces the refresh
+  token, one process at a time. If the sign-in ends (30 days unused, revoked, signed out),
+  the agent says so, and `daex login chatgpt` signs in again.
+- It speaks the Responses API, streamed and not stored, as the plan requires; it sends no
+  temperature or output limit, which the plan refuses. The Portal never lends this model to
+  paired devices: the plan is yours alone.

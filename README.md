@@ -1,7 +1,8 @@
 # DAEX-Desk
 
 A small agent harness for any model: a local OpenAI-compatible server (llama.cpp, Ollama, vLLM,
-LM Studio), a hosted one (OpenAI, OpenRouter, Groq), or Claude through Anthropic's own API.
+LM Studio), a hosted one (OpenAI, OpenRouter, Groq), Claude through Anthropic's own API, or a
+ChatGPT plan signed in with `daex login chatgpt`.
 
 ```sh
 ./install.sh                 # once: checks what it needs, puts `daex` on your PATH, runs daex update
@@ -30,9 +31,12 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
   allows or forbids it; `python -m portal approvals` lists who approved what
 - `daexconfig.py`, `schema/v1/config.json`: the one config, read by everything (the TUI reads
   the same file); version 1 configs are migrated
-- `providers.py`: the model clients: `openai` (any OpenAI-compatible server) and `anthropic`
-  (the Messages API, with prompt caching and thinking kept across tool calls), with retries,
+- `providers.py`: the model clients: `openai` (any OpenAI-compatible server), `anthropic`
+  (the Messages API, with prompt caching and thinking kept across tool calls) and `chatgpt`
+  (a ChatGPT plan, on the Responses API), with retries,
   usage counting and errors that say what to fix
+- `chatgpt_auth.py`: Sign in with ChatGPT (a plan's usage, no API key): the browser sign-in,
+  and tokens kept fresh across the Portal's agents
 - `daexcli.py`, `bin/daex`: the `daex` command (`update`, `doctor`, `config`, the TUI)
 - `client.py`: the old single-endpoint client, kept for scripts; it uses `providers.py`
 - `tui/`: the terminal interface (Bun and OpenTUI); see `tui/README.md`

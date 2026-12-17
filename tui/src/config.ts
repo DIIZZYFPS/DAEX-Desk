@@ -19,6 +19,7 @@ export const WINDOW_FILE = join(STATE_DIR, "window.json")
 export const TRANSCRIPT_FILE = join(STATE_DIR, "transcript.json")
 export const MEMORY_FILE = join(STATE_DIR, "agent-memory.json")
 export const ANTHROPIC_URL = "https://api.anthropic.com"
+export const CHATGPT_URL = "https://api.openai.com/v1" // a ChatGPT plan, signed in: no key
 
 export const tilde = (p: string) => (p === home || p.startsWith(home + "/") ? "~" + p.slice(home.length) : p)
 
@@ -70,8 +71,8 @@ export function viewOf(raw: Raw): Config | null {
   const main = c.models?.main
   const p = main ? c.providers?.[main.provider] : null
   if (!c.root || !c.you || !p || !main) return null
-  const kind = p.kind === "anthropic" ? "anthropic" : "openai"
-  const endpoint = kind === "anthropic" ? String(p.url || ANTHROPIC_URL) : String(p.url || "")
+  const kind = p.kind === "anthropic" || p.kind === "chatgpt" ? p.kind : "openai"
+  const endpoint = kind === "anthropic" ? String(p.url || ANTHROPIC_URL) : kind === "chatgpt" ? String(p.url || CHATGPT_URL) : String(p.url || "")
   if (!endpoint) return null
   const agent = c.agent ?? {}
   return {
@@ -100,7 +101,8 @@ export function merged(raw: Raw | null, c: Config): Raw {
   const name = c.provider || (c.kind === "anthropic" ? "anthropic" : "local")
   const was = out.providers?.[name] ?? {}
   const provider: Raw =
-    c.kind === "anthropic"
+    c.kind === "chatgpt" ? { ...was, kind: "chatgpt" } // its address is OpenAI's; the sign-in is its key
+    : c.kind === "anthropic"
       ? { ...was, kind: "anthropic", ...(c.endpoint && c.endpoint !== ANTHROPIC_URL ? { url: c.endpoint } : {}) }
       : { ...was, kind: "openai", url: c.endpoint.replace(/\/+$/, "") }
   if (c.kind === "anthropic" && (!c.endpoint || c.endpoint === ANTHROPIC_URL)) delete provider.url

@@ -546,6 +546,205 @@ def _without_thinking(converted: list[dict]) -> list[dict]:
             for m in converted]
 
 
+# ---------- ChatGPT plan (Sign in with ChatGPT) ----------
+CHATGPT_URL = "https://api.openai.com/v1"
+# fields the plan's Responses API refuses (developers.openai.com/siwc/.../preview-limitations)
+CHATGPT_REFUSED = ("temperature", "top_p", "max_output_tokens", "previous_response_id", "metadata",
+                   "user", "truncation", "background", "conversation")
+
+
+class ChatGPTProvider(Provider):
+    """A ChatGPT plan's models, signed in with chatgpt_auth: the Responses API, streamed and not
+    stored (as the plan requires), the history sent whole each time like any other provider."""
+
+    kind = "chatgpt"
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.url = (self.url or CHATGPT_URL).rstrip("/")
+
+    @property
+    def local(self) -> bool:
+        return False
+
+    def _auth(self, force: bool = False) -> dict:
+        import chatgpt_auth
+
+        try:
+            return {"Authorization": f"Bearer {chatgpt_auth.token(force)}"}
+        except chatgpt_auth.AuthError as exc:
+            raise ProviderError(str(exc), None, not exc.signed_out, "auth") from None
+
+    def _where(self) -> str:
+        return self.name or "ChatGPT"
+
+    def chat(self, messages, tools=None, temperature=None, max_tokens=4096) -> Reply:
+        # temperature and max_tokens are not accepted by the plan's API: left out
+        instructions, items = to_responses(messages)
+        body: dict = {"model": self.model, "input": items, "store": False, "stream": True}
+        if instructions:
+            body["instructions"] = instructions
+        if tools:
+            body["tools"] = [{"type": "function", "name": t["function"]["name"],
+                              "description": t["function"].get("description", ""),
+                              "parameters": t["function"].get("parameters") or {"type": "object", "properties": {}}}
+                             for t in tools]
+        try:
+            response = self._stream(f"{self.url}/responses", body, self._auth())
+        except ProviderError as exc:
+            if exc.status != 401:
+                raise
+            response = self._stream(f"{self.url}/responses", body, self._auth(force=True))
+        return self._reply(response)
+
+    def _stream(self, url: str, body: dict, headers: dict) -> dict:
+        """POST, then read server-sent events until the response is complete. Only
+        response.completed (or .incomplete) counts: an answer cut short is an error."""
+        data = json.dumps(body).encode()
+        for attempt in range(RETRIES + 1):
+            request = urllib.request.Request(url, data=data, method="POST", headers={
+                "Content-Type": "application/json", "Accept": "text/event-stream",
+                "User-Agent": USER_AGENT, **self.headers, **headers})
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                    return self._events(response)
+            except ProviderError as exc:  # said by the stream itself: a limit or a failure is final
+                if exc.kind != "unreachable":
+                    raise
+                error, wait = exc, 1.0 * (attempt + 1)  # it was cut off: try once more
+            except urllib.error.HTTPError as exc:
+                error = self._http_error(exc)
+                wait = _retry_after(exc.headers, attempt)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                error = ProviderError(f"{self._where()} unreachable: {getattr(exc, 'reason', exc)}",
+                                      None, True, "unreachable")
+                wait = 1.0 * (attempt + 1)
+            if not error.retryable or attempt == RETRIES:
+                raise error
+            time.sleep(wait)
+        raise AssertionError("unreachable")
+
+    def _events(self, response) -> dict:
+        lines: list[str] = []
+        for raw in response:
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            if line:
+                if line.startswith("data:"):
+                    lines.append(line[5:].lstrip())
+                continue
+            if not lines:
+                continue
+            payload, lines = "\n".join(lines), []
+            if payload == "[DONE]":
+                break
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                continue
+            kind = event.get("type", "")
+            if kind in ("response.completed", "response.incomplete"):
+                return event.get("response") or {}
+            if kind in ("response.failed", "error"):
+                err = (event.get("response") or {}).get("error") or event.get("error") or event
+                code = str(err.get("code") or err.get("type") or "")
+                message = str(err.get("message") or code or "the answer failed")
+                if code in ("subscription_sharing_usage_limit_exceeded", "subscription_sharing_usage_unavailable"):
+                    raise ProviderError(f"{self._where()}: the ChatGPT plan's usage limit is reached ({message})",
+                                        429, False, "limit")
+                raise ProviderError(f"{self._where()}: {message}", None,
+                                    code in ("server_error", "rate_limit_exceeded"), "bad_request")
+        raise ProviderError(f"{self._where()} ended the answer before it was complete", None, True,
+                            "unreachable")
+
+    def _reply(self, response: dict) -> Reply:
+        text, reasoning, calls = [], [], []
+        for item in response.get("output") or []:
+            kind = item.get("type")
+            if kind == "message":
+                text += [c.get("text", "") for c in item.get("content") or [] if c.get("type") == "output_text"]
+            elif kind == "function_call":
+                calls.append(ToolCall(str(item.get("call_id") or item.get("id")), item["name"],
+                                      item.get("arguments") or "{}"))
+            elif kind == "reasoning":
+                reasoning += [s.get("text", "") for s in item.get("summary") or []]
+        usage = response.get("usage") or {}
+        prompt = int(usage.get("input_tokens") or 0)
+        cached = int((usage.get("input_tokens_details") or {}).get("cached_tokens") or 0)
+        output = int(usage.get("output_tokens") or 0)
+        self.usage.add(prompt, cached, output)
+        finish = "tool_calls" if calls else "length" if response.get("status") == "incomplete" else "stop"
+        content = "".join(text)
+        if not content and not calls and response.get("status") == "incomplete":
+            reason = (response.get("incomplete_details") or {}).get("reason") or "it stopped early"
+            content = f"(the answer was cut short: {reason})"
+        return Reply(content=content, reasoning="\n".join(r for r in reasoning if r), tool_calls=calls,
+                     finish_reason=finish, prompt_tokens=prompt, completion_tokens=output)
+
+    def context_size(self) -> int | None:
+        if self.context:
+            return self.context
+        try:
+            for m in self._listed():
+                if m.get("slug") == self.model:
+                    n = m.get("context_window") or m.get("context_length") or m.get("max_context_window")
+                    return int(n) if n else None
+        except (ProviderError, TypeError, ValueError):
+            pass
+        return None
+
+    def _listed(self) -> list[dict]:
+        body = self._request("GET", f"{self.url}/models", None, self._auth(), timeout=15, retries=0)
+        listed = body.get("models") or body.get("data") or []
+        return [m for m in listed if isinstance(m, dict) and m.get("visibility", "list") == "list"]
+
+    def models(self) -> list[str]:
+        return [str(m.get("slug") or m.get("id")) for m in self._listed()]
+
+
+def to_responses(messages: list[dict]) -> tuple[str, list[dict]]:
+    """Chat messages as Responses API input: leading system messages become `instructions` (the
+    plan refuses system-role items), later ones developer messages; tool calls and their results
+    become function_call and function_call_output items, each call answered exactly once."""
+    instructions: list[str] = []
+    items: list[dict] = []
+    i = 0
+    while i < len(messages) and messages[i].get("role") == "system":
+        instructions.append(str(messages[i].get("content") or ""))
+        i += 1
+    called: set[str] = set()
+    answered: set[str] = set()
+    for m in messages[i:]:
+        role, content = m.get("role"), m.get("content")
+        text = content if isinstance(content, str) else json.dumps(content) if content else ""
+        if role == "system":
+            items.append({"role": "developer", "content": text})
+        elif role == "user":
+            items.append({"role": "user", "content": text})
+        elif role == "assistant":
+            if text:
+                items.append({"role": "assistant", "content": text})
+            for c in m.get("tool_calls") or []:
+                call_id = str(c.get("id"))
+                called.add(call_id)
+                items.append({"type": "function_call", "call_id": call_id, "name": c["function"]["name"],
+                              "arguments": c["function"].get("arguments") or "{}"})
+        elif role == "tool":
+            call_id = str(m.get("tool_call_id"))
+            if call_id in called and call_id not in answered:
+                answered.add(call_id)
+                items.append({"type": "function_call_output", "call_id": call_id, "output": text})
+            else:  # a result whose call was trimmed away: kept as words, not as a dangling item
+                items.append({"role": "user", "content": f"[tool result]\n{text}"})
+    # a call with no result (stopped mid-turn) would be refused: say it had none
+    out: list[dict] = []
+    for item in items:
+        out.append(item)
+        if item.get("type") == "function_call" and item["call_id"] not in answered:
+            out.append({"type": "function_call_output", "call_id": item["call_id"], "output": "(no result)"})
+            answered.add(item["call_id"])
+    return "\n\n".join(x for x in instructions if x), out
+
+
 # ---------- choosing one ----------
 def make(spec: dict | None) -> Provider:
     """A provider from daexconfig.model_for(...) (kind, url, key, model, context, name...)."""
@@ -558,6 +757,8 @@ def make(spec: dict | None) -> Provider:
                   headers=dict(spec.get("headers") or {}))
     if spec.get("kind") == "anthropic":
         return AnthropicProvider(**common)
+    if spec.get("kind") == "chatgpt":
+        return ChatGPTProvider(**common)
     if spec.get("kind") in (None, "", "openai"):
         return OpenAIProvider(**common, send_reasoning=spec.get("sendReasoning"))
     raise ProviderError(f"unknown provider kind {spec.get('kind')!r}", None, False, "config")

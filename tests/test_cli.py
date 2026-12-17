@@ -88,6 +88,20 @@ class ConfigCommandTest(Sandbox, unittest.TestCase):
         self.assertEqual(self.daex("config", "get", "agent.maxTurns"), (0, "4\n"))
         self.assertEqual(self.daex("config", "set", "version", "3")[0], 1)
 
+    def test_set_for_programs_answers_in_json_and_never_writes_a_key(self):
+        code, out = self.daex("config", "set", "agent.maxTurns", "0", "--json")
+        self.assertEqual((code, json.loads(out)), (1, {"ok": False, "problems": ["agent.maxTurns must be 1 or more"], "moved": None}))
+        self.assertFalse(daexconfig.config_file().exists())  # nothing written
+        self.daex("config", "set", "providers.far", '{"kind": "openai", "url": "https://x.invalid/v1"}', "--json")
+        code, out = self.daex("config", "set", "providers.far.key", "sk-typed-in-the-tui", "--json")
+        self.assertEqual(json.loads(out)["moved"], "secret:far")
+        self.assertNotIn("sk-typed", daexconfig.config_file().read_text())
+        self.assertEqual(daexconfig.secrets(), {"far": "sk-typed-in-the-tui"})
+        self.assertEqual(daexconfig.load()["providers"]["far"]["key"], "secret:far")
+        code, out = self.daex("config", "unset", "providers.far.key", "--json")
+        self.assertTrue(json.loads(out)["ok"])
+        self.assertEqual(json.loads(self.daex("config", "set", "version", "9", "--json")[1])["ok"], False)
+
     def test_migrate_keeps_a_backup(self):
         path = daexconfig.config_file()
         path.parent.mkdir(parents=True)

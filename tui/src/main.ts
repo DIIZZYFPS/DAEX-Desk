@@ -9,9 +9,9 @@ import { FrameBufferRenderable, RGBA, createCliRenderer } from "@opentui/core"
 import { LinkProbe } from "./probe"
 import { appendFileSync, readFileSync, statSync } from "node:fs"
 import { userInfo } from "node:os"
-import { resolve } from "node:path"
+import { join, resolve } from "node:path"
 import MAPS from "../assets/maps.png" with { type: "file" }
-import { AgentConnector, tryAgent } from "./agent"
+import { AgentConnector, locateAgent, tryAgent } from "./agent"
 import { CONFIG_FILE, TRANSCRIPT_FILE, WINDOW_FILE, hasSecret, loadConfig, persist, readJson, resolveKey, tilde, writeJson } from "./config"
 import { detect, listModels } from "./detect"
 import { createApp, type Config, type Entry, type Machine, type Remembered } from "./engine/app"
@@ -153,14 +153,49 @@ const app = createApp(
       },
       tilde,
       hasKey: (ref) => hasSecret(ref),
+      config: {
+        read: async () => {
+          const out = await daexText(["config", "show", "--json"])
+          try {
+            return { ok: true, cfg: JSON.parse(out), path: tilde(CONFIG_FILE) }
+          } catch {
+            return { ok: false, problem: out.trim().split("\n").at(-1) || "daex config show gave nothing" }
+          }
+        },
+        set: async (path, value) => {
+          const r = (await daexLines(["config", value === null ? "unset" : "set", path, ...(value === null ? [] : [value]), "--json"])).at(-1)
+          return { ok: !!r?.ok, problems: r?.problems ?? (r?.problem ? [r.problem] : []), moved: r?.moved }
+        },
+      },
+      reload: () => {
+        const c = loadConfig()
+        if (c && cfg && c.root !== cfg.root) startAgent(c) // the folder is this window's own to send
+        if (c) cfg = c
+        return c
+      },
+      signIn: async (provider) => {
+        // already signed in: its models; otherwise the browser signs in (daexcli.py login)
+        const now = await daexLines(["login", provider, "--status", "--json"])
+        const s = now.at(-1)
+        if (s?.signedIn) return { ok: !s.problem, email: s.email, models: s.models ?? [], problem: s.problem }
+        const done = (await daexLines(["login", provider, "--json"], 660_000)).find((j) => "ok" in j)
+        return done ? { ok: !!done.ok, email: done.email, models: done.models ?? [], problem: done.problem } : { ok: false, problem: "the sign-in ended without an answer" }
+      },
       check: async (i, c) => {
+        if (i === 0 && c.kind === "chatgpt") {
+          const s = (await daexLines(["login", "chatgpt", "--status", "--json"])).at(-1)
+          if (!s?.signedIn) return { ok: false, text: "Not signed in to ChatGPT.", detail: "choose it again to sign in, or: daex login chatgpt" }
+          if (s.problem) return { ok: false, text: "ChatGPT did not answer.", detail: s.problem }
+          if (s.models?.length && !s.models.includes(c.model)) return { ok: false, text: `${c.model} is not on this plan.`, detail: `it has ${s.models.slice(0, 4).join(", ")}` }
+          return { ok: true, text: `signed in as ${s.email ?? "you"}, and ${c.model} is there` }
+        }
         if (i === 0) {
           const local = c.kind === "openai" && !c.key
           const key = c.newKey ?? resolveKey(c.key)
           if (!local && !key) return { ok: false, text: "There is no key for it.", detail: `${c.key ?? "no key"} is empty: choose it again and paste the key` }
           try {
             // listing the models costs nothing, and says the key is accepted
-            const models = await listModels(c.endpoint, local ? 4000 : 10000, local ? undefined : { kind: c.kind, key })
+            const models = await listModels(c.endpoint, local ? 4000 : 10000, local ? undefined : { kind: c.kind as "openai" | "anthropic", key })
             if (!local && models.length && !models.includes(c.model))
               return { ok: false, text: `${c.model} is not one this key can use.`, detail: `it can use ${models.slice(0, 4).join(", ")}${models.length > 4 ? "…" : ""}` }
             return { ok: true, text: local ? `the model answers${models[0] ? `: ${models[0]}` : ""}` : `the key works, and ${c.model} is there` }
@@ -192,6 +227,30 @@ const app = createApp(
 if (cfg) {
   app.recall(remembered)
   startAgent(cfg)
+}
+
+/** run daexcli.py with --json, and its JSON lines (signing in waits for the browser) */
+async function daexText(args: string[], ms = 30_000): Promise<string> {
+  const home = await locateAgent()
+  if (!home.python || !home.dir) return JSON.stringify({ ok: false, problem: home.problem || "the agent's code was not found" })
+  const p = Bun.spawn([home.python, join(home.dir, "daexcli.py"), ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore" })
+  const timer = setTimeout(() => p.kill(), ms)
+  const out = await new Response(p.stdout).text()
+  clearTimeout(timer)
+  await p.exited
+  return out
+}
+
+async function daexLines(args: string[], ms = 30_000): Promise<any[]> {
+  const out = await daexText(args, ms)
+  const lines = out.split("\n").flatMap((l) => {
+    try {
+      return l.trim() ? [JSON.parse(l)] : []
+    } catch {
+      return []
+    }
+  })
+  return lines.length ? lines : [{ ok: false, problem: "no answer from daex login" }]
 }
 
 // ---------- drawing ----------

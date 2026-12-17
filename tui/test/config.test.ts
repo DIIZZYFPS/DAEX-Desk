@@ -115,6 +115,22 @@ print(json.dumps({"problems": problems, "kind": spec["kind"], "model": spec["mod
     expect(JSON.parse(out.stdout.toString())).toEqual({ problems: [], kind: "anthropic", model: "claude-haiku-5-5", url: "https://api.anthropic.com", found: true })
   })
 
+  test("a ChatGPT plan is saved with no key and no address, and Python reads it the same", () => {
+    const xdg = join(dir, "xdg-chatgpt"), file = join(xdg, "daex/config.json")
+    const c: Config = { you: "me", endpoint: "https://api.openai.com/v1", model: "gpt-6.2-sol", provider: "chatgpt", kind: "chatgpt",
+      root: dir, budget: 0, maxTurns: 15, hands: ["read"], look: { scheme: "ash", space: "share", fall: 2, boxes: "focus" } }
+    persist(c, file, join(xdg, "daex/secrets.json"))
+    const raw = JSON.parse(readFileSync(file, "utf8"))
+    expect(raw.providers.chatgpt).toEqual({ kind: "chatgpt" })
+    expect(viewOf(raw)).toMatchObject({ provider: "chatgpt", kind: "chatgpt", endpoint: "https://api.openai.com/v1", model: "gpt-6.2-sol" })
+    const code = `import json,sys; sys.path.insert(0, ${JSON.stringify(REPO)}); import daexconfig
+cfg, problems = daexconfig.read(); spec = daexconfig.model_for(cfg, "main")
+print(json.dumps({"problems": problems, "kind": spec["kind"], "url": spec["url"], "key": spec.get("key")}))`
+    const out = Bun.spawnSync(["python3", "-c", code], { env: { ...process.env, XDG_CONFIG_HOME: xdg } })
+    if (out.exitCode !== 0) throw new Error(out.stderr.toString())
+    expect(JSON.parse(out.stdout.toString())).toEqual({ problems: [], kind: "chatgpt", url: "https://api.openai.com/v1", key: null })
+  })
+
   test("an unfinished setup is no config", () => {
     expect(viewOf({ you: "me" })).toBeNull()
     expect(viewOf({ version: 2, you: "me", root: "/x", providers: {}, models: { main: null } })).toBeNull()

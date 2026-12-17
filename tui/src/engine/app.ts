@@ -53,7 +53,7 @@ export interface Env {
   quit(): void
   /** settings were kept: write them and apply */
   save(cfg: Config): void
-  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey"> & { detect(): void }
+  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey" | "signIn" | "config" | "reload"> & { detect(): void }
   link: string // "", or "over ssh" and the like, said in the status line
 }
 
@@ -359,6 +359,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   // ---------- setup and settings ----------
   const setupHost = (settings: boolean): SetupHost => ({
     ...env.setup,
+    reload: () => {
+      const c = env.setup.reload?.() ?? null
+      if (c && settings) cfg = structuredClone(c) // what the panel and the next save use
+      return c
+    },
     done: (c) => {
       if (settings) {
         cfg = structuredClone(c)

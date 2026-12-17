@@ -92,6 +92,6 @@ export async function detect(): Promise<Machine> {
     ["link", L.remote ? `over ${L.remote}, so it draws less often` : L.mux ? `local, inside ${L.mux}` : "local", L.remote ? 2 : 1],
   ]
   // which hosted providers' keys are already in the environment: set or not, never what they are
-  const keys = Object.fromEntries(HOSTED.map((p) => [p.env, !!process.env[p.env]]))
+  const keys = Object.fromEntries(HOSTED.filter((p) => p.env).map((p) => [p.env, !!process.env[p.env]]))
   return { minds, dirs: sorted.map(([path, kind]) => ({ path, shown: tilde(path), kind })), found, configPath: tilde(CONFIG_FILE), keys }
 }

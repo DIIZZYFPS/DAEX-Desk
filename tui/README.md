@@ -95,12 +95,14 @@ A compiled binary finds the Portal and the agent there too.
 ## Models
 
 Setup's "What should it think with?" lists the servers found on this machine, then Claude,
-OpenAI and OpenRouter, then any address. A hosted one asks for its key (unless
+a ChatGPT plan (signed in in the browser, by `daex login chatgpt`: the plan's own models are
+then listed), OpenAI and OpenRouter, then any address. A hosted one asks for its key (unless
 `$ANTHROPIC_API_KEY` and the like are set, or `secrets.json` has one), then which model. The
 last step checks the key by listing the provider's models, which costs nothing. Setup, settings
 and the side panel all say when the model is hosted, and so who sees what is asked and read.
 The side panel also counts the tokens this session has used (cached input apart). More roles
-(a smaller model for summaries, the embedder) are set with `daex config`.
+(a smaller model for summaries, the embedder), and everything else in the config, are set in
+`/settings` › config: every setting by name, each change checked as `daex config set` checks it.
 
 ## Over SSH
 

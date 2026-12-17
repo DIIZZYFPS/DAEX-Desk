@@ -47,7 +47,7 @@
       "type": "object",
       "required": ["kind"],
       "properties": {
-        "kind": { "enum": ["openai", "anthropic"] },
+        "kind": { "enum": ["openai", "anthropic", "chatgpt"], "description": "chatgpt: a ChatGPT plan, signed in with `daex login chatgpt`; it has no key" },
         "url": { "type": "string", "pattern": "^https?://", "description": "the /v1 base for openai; https://api.anthropic.com by default for anthropic" },
         "key": { "type": "string", "description": "secret:NAME (secrets.json), env:VAR, or the key itself (not advised)" },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
