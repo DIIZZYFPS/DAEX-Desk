@@ -44,6 +44,7 @@ toggles it).
 | drag over text | chooses it and copies it when you let go; Ctrl+C copies it again. Shift+drag leaves it to your terminal |
 | Ctrl+V, middle click | pastes, in the prompt and in settings; your terminal's own keys (Ctrl+Shift+V, Cmd+V) do too, and are the ones to use over SSH |
 | click a link | opens it in your browser; over SSH it goes to the clipboard, if your terminal allows that |
+| Alt+R | on a card that lists others like it: allow all that are listed |
 | Shift+Tab | the permission mode: read only, asks first, auto. The prompt's box says which |
 | `/` | the commands, as you type: ↑ ↓ choose, Tab completes, Enter runs. A known command is shown in his colour |
 

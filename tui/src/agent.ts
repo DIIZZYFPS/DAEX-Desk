@@ -96,6 +96,7 @@ export async function listSessions(start = false): Promise<SessionInfo[]> {
   return sessions
     .filter((s) => ((s.surface === TUI_HELLO.surface || s.agent) && s.title) || parents.has(s.session))
     .map((s) => ({ id: s.session, title: s.title || "untitled chat", project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? ""),
+      ...(s.used && { used: String(s.used), budget: String(s.budget ?? "") }), ...(s.role && { role: String(s.role) }),
       ...(s.agent && { agent: String(s.agent), parent: String(s.parent ?? ""), name: String(s.name ?? ""), root: String(s.root ?? "") }) }))
 }
 
@@ -319,6 +320,14 @@ export class AgentConnector {
   /** hand a task to another agent, in a session of its own; worker.status says how it went */
   startWorker(name: string, task: string) {
     if (this.alive) this.send({ type: "worker.start", data: { agent: name, task } })
+  }
+  /** give a feature to a lead, who hands out the parts; worker.status says how it went */
+  startLead(lead: string, task: string) {
+    if (this.alive) this.send({ type: "worker.start", data: { lead, task } })
+  }
+  /** how much this chat's agents may use from now on; without a limit: ask how much they did */
+  setBudget(limit?: string) {
+    if (this.alive) this.send({ type: "budget.set", data: limit ? { limit } : {} })
   }
   /** follow what is said between the agents on the project that is open, or no longer */
   openTeam(open: boolean) {

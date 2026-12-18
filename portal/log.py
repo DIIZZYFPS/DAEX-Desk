@@ -27,11 +27,14 @@ class SessionRow:
     mode: str = "ask"  # the permission mode (gate.MODES)
     agent: str = ""  # who answers: "" is Icarus, else one of agents.py's (a worker)
     parent: str = ""  # the session it was started from
-    role: str = ""  # what it is for; every one is a "worker" until there are leads (ADR-0002)
+    role: str = ""  # worker, or lead: it splits up a feature and hands out the parts (ADR-0002)
     worktree: str = ""  # a worker's copy of the project, and the branch it is on
     branch: str = ""
     own_mode: str = ""  # "1": an agent's, switched by hand, so it does not follow its chat's
     grants: str = ""  # kinds of request the user allowed (gate.KINDS), comma-separated; "team:KIND" for its agents
+    name: str = ""  # a lead's; the others are called as their copies are
+    spent: str = ""  # what it used (budget.py), as JSON; of a chat: what its agents that are gone did
+    budget: str = ""  # a chat's: {"limit": ..., "step": ...} as JSON; "": the config's
 
 
 class Log:
@@ -60,7 +63,7 @@ class Log:
                                 (self._first_question(session_id), session_id))
         if "mode" not in have:
             self.db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'ask'")
-        for column in ("agent", "parent", "role", "worktree", "branch", "own_mode", "grants"):
+        for column in ("agent", "parent", "role", "worktree", "branch", "own_mode", "grants", "name", "spent", "budget"):
             if column not in have:
                 self.db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         path.chmod(0o600)
@@ -70,10 +73,11 @@ class Log:
 
     # ---- sessions ----
     def add_session(self, row: SessionRow) -> None:
-        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        self.db.execute("INSERT INTO sessions VALUES (" + ", ".join("?" * 19) + ")",
                         (row.id, row.conversation, row.surface, row.root, row.memory,
                          row.created, row.active, row.title, row.mode,
-                         row.agent, row.parent, row.role, row.worktree, row.branch, row.own_mode, row.grants))
+                         row.agent, row.parent, row.role, row.worktree, row.branch, row.own_mode, row.grants,
+                         row.name, row.spent, row.budget))
 
     def remove_session(self, session_id: str) -> None:
         self.db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
@@ -103,6 +107,12 @@ class Log:
         """How it asks: its mode, whether that is its own, and the kinds that need no asking."""
         self.db.execute("UPDATE sessions SET mode = ?, own_mode = ?, grants = ? WHERE id = ?",
                         (row.mode, row.own_mode, row.grants, row.id))
+
+    def set_spending(self, row: SessionRow) -> None:
+        self.db.execute("UPDATE sessions SET spent = ?, budget = ? WHERE id = ?", (row.spent, row.budget, row.id))
+
+    def set_parent(self, session_id: str, parent: str) -> None:
+        self.db.execute("UPDATE sessions SET parent = ? WHERE id = ?", (parent, session_id))
 
     def session(self, session_id: str) -> SessionRow | None:
         found = self.db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()

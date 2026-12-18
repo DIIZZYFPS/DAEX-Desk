@@ -19,7 +19,8 @@ Modes, switched at any moment, one per session (mode.set)
     ask    reading goes ahead; every change and command asks (the default)
     auto   changes in the project, commands that look harmless and reading public web pages go
            ahead; what `assess` finds risky asks. It reads the command's text, so it is a seat belt, not a sandbox: a script
-           the project holds can do anything once it runs.
+           the project holds can do anything once it runs. Where the agent has a sandbox (sandbox.py)
+           what goes ahead runs in it, so scripts may go ahead too.
 Deny rules and a "deny" default hold in every mode, and the hands given in setup are the limit:
 no mode gives the agent a tool it was not given.
 
@@ -100,6 +101,7 @@ RISKY = [(re.compile(pattern), kind, why) for pattern, kind, why in [
 # `curl ADDRESS | head` only reads a page, if curl is given nothing else and these are all that follows.
 CURL_FLAG = re.compile(r"-[sSLfI]+|--(silent|show-error|location|fail|head|compressed)")
 READERS = {"head", "tail", "grep", "wc", "cat", "cut", "tr", "jq", "echo"}
+VARIABLE = "it may reach outside the project, by a variable"
 MOST_ADDRESS = 300  # characters: a longer web address could be carrying something out
 # What an agent's request to open a page or to search may hold, for it to be told that it is no more.
 PAGE_KEYS = {"url", "prompt", "format", "timeout", "offset"}
@@ -114,6 +116,7 @@ class Request:
     detail: str  # the diff, the new file, or the command in full
     risk: str  # write, execute or sensitive
     found: dict = field(default_factory=dict, repr=False, compare=False)  # reasons(), per folder
+    outside: bool = False  # a command that is to run outside the agent's sandbox
 
 
 def diff(path: str, old: str, new: str) -> str:
@@ -132,12 +135,17 @@ def describe(tool: str, args: dict, root: Path) -> Request:
     if tool == "run_command":
         command = str(args.get("command", "")).strip()
         risk = "sensitive" if DANGEROUS.search(command) else "execute"
-        return Request(tool, command, f"run `{_one_line(command, 120)}` in {root.name}",
-                       f"$ {command}\n(in {root})", risk)
+        outside = bool(args.get("outside"))
+        return Request(tool, command, f"run `{_one_line(command, 120)}` in {root.name}" + (", outside its sandbox" if outside else ""),
+                       f"$ {command}\n(in {root})", risk, outside=outside)
     if tool == "delegate":  # a rule allows an agent, whatever the task
         agent, task = str(args.get("agent", "")), str(args.get("task", ""))
         return Request(tool, agent, f"hand a task to {agent}: {_one_line(task, 100)}",
                        f"{task[:DETAIL_CHARS]}\n(in its own copy of the project)", "execute")
+    if tool == "assign_lead":
+        lead, task = str(args.get("lead", "")), str(args.get("task", ""))
+        return Request(tool, lead, f"give a feature to the lead {lead}: {_one_line(task, 100)}",
+                       f"{task[:DETAIL_CHARS]}\n(it hands out the parts to agents, each in its own copy of the project)", "execute")
     if tool == "land_worker":  # work nobody has looked at yet: always asked
         worker = str(args.get("worker", ""))
         return Request(tool, worker, f"bring {worker}'s work into {root.name if root else 'the project'}", "", "sensitive")
@@ -288,7 +296,7 @@ def _reasons(request: Request, root: str):
     if request.risk == "sensitive":
         yield "", "it is sensitive"
         return
-    if request.tool == "delegate":
+    if request.tool in ("delegate", "assign_lead"):
         return
     if request.tool == "web_search":
         if len(request.subject) > MOST_ADDRESS:
@@ -306,18 +314,22 @@ def _reasons(request: Request, root: str):
     if read := _web_reads(command):
         urls, command = read
         yield from filter(None, map(_address, urls))
+    if request.outside:
+        yield "outside", "it is to run outside the sandbox"
     for pattern, kind, why in RISKY:
         if pattern.search(command):
             yield kind, why
     base = Path(root).resolve()
     secret = any(_sensitive_path(w) for w in re.split(r"[\s=:;|&<>()'\",]+", command))
-    outside = False
+    outside = variable = False
     for word in re.split(r"[\s=:;|&<>()'\",]+", re.sub(r"https?://[^\s'\"]+", "", command)):
         if _sensitive_path(word) or word.rstrip("/").endswith(".git"):
             secret = True
         elif word in ("", "/dev/null"):
             continue
-        elif word.startswith("~") or "$" in word or (
+        elif "$" in word:
+            variable = True
+        elif word.startswith("~") or (
                 (word.startswith("/") or ".." in word.split("/"))
                 and not (base / word).resolve().is_relative_to(base)):
             outside = True
@@ -325,16 +337,20 @@ def _reasons(request: Request, root: str):
         yield "", "it touches something that may be secret"
     if outside:
         yield "outside", "it may reach outside the project"
+    elif variable:  # in a sandbox, where it leads matters less
+        yield "outside", VARIABLE
 
 
-def assess(request: Request, root: str) -> str:
-    """Why auto mode asks before this, or "" when it goes ahead."""
-    return next((why for _, why in reasons(request, root)), "")
+def assess(request: Request, root: str, boxed: bool = False) -> str:
+    """Why auto mode asks before this, or "" when it goes ahead. `boxed`: it would run in a sandbox,
+    which answers for what a script in it does."""
+    return next((why for kind, why in reasons(request, root)
+                 if not (boxed and request.tool == "run_command" and (kind == "scripts" or why == VARIABLE))), "")
 
 
 def kinds(request: Request, root: str) -> list[str]:
     """The kinds an answer must cover for requests like this one to go ahead; none if they always ask."""
-    plain = {"delegate": "agents", "run_command": "commands", "web_read": "web", "web_search": "web"}
+    plain = {"delegate": "agents", "assign_lead": "agents", "run_command": "commands", "web_read": "web", "web_search": "web"}
     if request.tool == "run_command" and _web_reads(request.subject):
         plain["run_command"] = "web"
     found = [kind for kind, _ in reasons(request, root)] or [plain.get(request.tool, "edits")]
@@ -399,9 +415,10 @@ class Policy:
         self.deny = [r for r in saved.get("deny", []) if isinstance(r, dict)]
 
     def decide(self, request: Request, root: str, mode: str = "ask",
-               project: str | None = None, grants=()) -> tuple[str, dict | None]:
+               project: str | None = None, grants=(), boxed: bool = False) -> tuple[str, dict | None]:
         """("deny" | "allow" | "ask", what decided: the rule, {"mode": mode}, {"kinds": [...]}, or None).
-        `grants`: the kinds the user allowed this agent until the mode is switched.
+        `grants`: the kinds the user allowed this agent until the mode is switched. `boxed`: what
+        goes ahead by the mode or a kind runs in a sandbox.
         `root` is where it happens; `project` the folder rules name, when that is another
         (an agent works in a copy of the project: worktree.py)."""
         self.load()  # edited by hand, or by another session's "always"
@@ -416,7 +433,7 @@ class Policy:
                     return "allow", rule
         if self.default == "deny":
             return "deny", None
-        if mode == "auto" and not assess(request, root):
+        if mode == "auto" and not assess(request, root, boxed):
             return "allow", {"mode": mode}
         if grants and (found := kinds(request, root)) and set(found) <= set(grants):
             return "allow", {"kinds": found}

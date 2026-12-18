@@ -123,7 +123,8 @@ def prompt(id_, text):
         elif word == "recall":
             reply = f"{len(seen) + 1} prompts in mode {mode}; env {os.environ.get('FAKE_KEY')}."
     update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": reply})
-    send(id=id_, result={"stopReason": "end_turn"})
+    update(sessionUpdate="usage_update", used=600, size=2000, cost={"amount": 0.5 * (len(seen) + 1), "currency": "USD"})
+    send(id=id_, result={"stopReason": "end_turn", "usage": {"totalTokens": 1500, "inputTokens": 300, "outputTokens": 200, "cachedReadTokens": 1000}})
 
 
 if "--broken" in sys.argv:

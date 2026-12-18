@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 
 import agents
+import budget
 import daexconfig
 import events
 import projects
@@ -27,6 +28,7 @@ from .log import Log, SessionRow, title_of
 log = logging.getLogger("portal")
 READY_WITHIN = 30  # seconds for Icarus to start; another agent may first sign in or update itself
 AGENT_READY_WITHIN = 120
+BUDGET = "budget"  # the tool named in the Portal's own question, whether agents may go on (team.py)
 LEGACY_MEMORY = "agent-memory.json"  # the TUI's conversation file before the Portal
 
 
@@ -70,6 +72,10 @@ class Session:
         self.questions: dict[int, object] = {}  # a worker's turns that another's question began (team.Ask)
         self.letters: list[dict] = []  # what other agents left for this worker, until it next reads
         self.from_team: dict[int, str] = {}  # his turns that the user asked for on a project's channel
+        self.owed: int | None = None  # a lead's: Icarus waits for the outcome, that many rounds from the user
+        self.due = 0  # tasks that he, or its lead, gave this worker and has not heard of
+        self.since: float | None = None  # it has been at work, with nobody to wait for, from then on
+        self.blocked: set[str] = set()  # its requests that wait for the user
         self.last_turn = 0  # turns go on being numbered from here when the worker restarts
 
     # ---- the worker ----
@@ -102,13 +108,22 @@ class Session:
                 raise RuntimeError(f"the agent did not start within {within} seconds") from None
 
     @property
+    def lead(self) -> bool:
+        return self.row.role == "lead"
+
+    @property
     def builtin(self) -> bool:
-        """DAEX's own worker: the same program as Icarus, on the config's models."""
+        """DAEX's own worker, or a lead: the same program as Icarus, on the config's models."""
+        if self.lead:
+            return True
         spec = agents.find(self.row.agent) if self.row.agent else None
         return bool(spec and spec.builtin)
 
     def _command(self) -> list[str]:
         row, s = self.row, self.settings
+        if self.lead:
+            return [str(REPO / "agent_stdio.py"), "--lead", row.name, "--root", row.root, "--memory", row.memory, "--team", *self._talk(),
+                    "--budget", str(s.lead_budget), "--max-turns", str(s.worker_turns), "--store", str(state_dir() / "memory.db")]
         if self.builtin:
             return [str(REPO / "agent_stdio.py"), "--agent", row.agent, "--root", row.worktree,
                     "--project", row.root, "--branch", row.branch, "--memory", row.memory,
@@ -229,6 +244,9 @@ class Session:
                 if self.team:
                     asyncio.get_running_loop().create_task(self.team.request(self, data))
                 continue
+            if event.get("type") == events.WORKER_USAGE:  # likewise
+                self.spend(**{k: float(data.get(k) or 0) for k in ("tokens", "cost")})
+                continue
             if event.get("type") == events.ERROR and data.get("code") == "fatal":
                 if self._ready and not self._ready.done():
                     self._ready.set_exception(RuntimeError(data.get("message", "the agent failed")))
@@ -245,6 +263,8 @@ class Session:
         for turn in sorted(self.pending):
             self.publish(_error(self, turn, "internal", "the agent stopped while answering"))
         for request in self.log.pending_approvals(self.row.id):  # nobody can act on them now
+            if request["data"]["tool"] == BUDGET:  # the Portal's own question
+                continue
             self.publish({"v": events.V, "id": 0, "ts": events.now(), "stream": self.stream,
                           "actor": events.SYSTEM, "type": events.APPROVAL_DECISION,
                           "data": {"id": request["data"]["id"], "turn": request["data"]["turn"],
@@ -262,6 +282,7 @@ class Session:
             self.doing = str(data.get("text") or "")
         if kind in (events.MESSAGE_USER, events.TEAM_REPORT):
             self.pending.add(data.get("turn"))
+            self.clock()
             if isinstance(data.get("turn"), int):
                 self.last_turn = max(self.last_turn, data["turn"])
         if kind == events.TEAM_REPORT:
@@ -280,8 +301,11 @@ class Session:
                 self.row.title = title_of(data.get("text", ""))
                 self.log.set_title(self.row.id, self.row.title)
         elif kind in (events.MESSAGE_FINAL, events.ERROR) and data.get("turn") is not None:
+            if data["turn"] in self.pending and self.row.agent:
+                self.spend(turns=1)
             self.pending.discard(data.get("turn"))
             self.doing = ""
+            self.clock()
             if not self.pending:
                 asyncio.get_running_loop().create_task(self._free())
         if kind == events.ERROR and data.get("turn") is None:
@@ -301,8 +325,12 @@ class Session:
         logged = self.log.append(self._envelope(event))
         if kind == events.APPROVAL_REQUEST:
             self.log.add_approval(self.row.id, logged)
+            self.blocked.add(data["id"])
+            self.clock()
         elif kind == events.APPROVAL_DECISION:
             self.log.decide_approval(data)
+            self.blocked.discard(data["id"])
+            self.clock()
         self.broadcast(logged)
         if self.team and self.row.agent and kind in (events.APPROVAL_REQUEST, events.APPROVAL_DECISION):
             self.team.approval(self, logged)
@@ -310,6 +338,24 @@ class Session:
             self.team.grant(self, data)
         if self.team and kind in (events.MESSAGE_FINAL, events.ERROR):
             self.team.ended(self, logged)
+
+    # ---- what it uses ----
+    def clock(self) -> None:
+        """Count the time up to now, and go on counting if it is at work and not waiting for the user."""
+        if self.since is not None and self.row.agent:
+            self.spend(seconds=time.monotonic() - self.since)
+        self.since = time.monotonic() if self.pending and not self.blocked else None
+
+    @property
+    def spent(self) -> dict:
+        try:
+            return json.loads(self.row.spent) if self.row.spent else {}
+        except ValueError:
+            return {}
+
+    def spend(self, **used: float) -> None:
+        self.row.spent = json.dumps(budget.add(self.spent, used))
+        self.log.set_spending(self.row)
 
     async def _free(self) -> None:
         """No question is left: changed settings take hold, then reports that waited are read."""

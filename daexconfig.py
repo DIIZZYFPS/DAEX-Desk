@@ -15,6 +15,7 @@ Everything reads its settings here: the Portal and the agents it runs, the `daex
         "main":   {"provider": "local", "model": "Qwen4-35B", "context": 0},
         "memory": null,                              summaries; null: the main model
         "worker": null,                              DAEX's own worker (agents.py); null: the main model
+        "lead":   null,                              leads, who split up a feature (docs/agents.md); null: main
         "embed":  {"provider": "embed"}              recall's vectors; null: keywords only
       },
       "agent":  {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
@@ -45,13 +46,16 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import budget
+
 VERSION = 2
 KINDS = ("openai", "anthropic", "chatgpt")  # chatgpt: a ChatGPT plan, signed in (chatgpt_auth.py)
-ROLES = ("main", "worker", "memory", "embed")
+ROLES = ("main", "worker", "lead", "memory", "embed")
 HANDS = ("read", "write", "run")
 WEB = ("tavily", "searxng", "off")
 LEND = ("local", "any", "off")
 COMPACTION = ("extractive", "summary")
+SANDBOX = ("auto", "off", "require")  # sandbox.py
 ANTHROPIC_URL = "https://api.anthropic.com"
 CHATGPT_URL = "https://api.openai.com/v1"
 
@@ -60,12 +64,12 @@ DEFAULTS: dict = {
     "you": "",
     "root": "",
     "providers": {},
-    "models": {"main": None, "worker": None, "memory": None, "embed": None},
+    "models": {"main": None, "worker": None, "lead": None, "memory": None, "embed": None},
     "agent": {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
               "compaction": "extractive", "orchestrate": True},
     "agents": {},
     "workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000,
-                "talk": True, "messages": 20, "wait": 50},
+                "talk": True, "messages": 20, "wait": 50, "sandbox": "auto", "budget": "", "leads": True},
     "web": {"search": "tavily", "key": "secret:tavily", "url": ""},
     "portal": {"port": 8795, "lendModel": "local", "localOnly": False},
     "tui": {"look": {}},
@@ -218,6 +222,8 @@ def validate(cfg: dict) -> list[str]:
     for name, a in (agents if isinstance(agents, dict) else {}).items():
         if not isinstance(a, dict):
             problems.append(f"agent {name} must be an object")
+        elif "writes" in a and (not isinstance(a["writes"], list) or not all(isinstance(w, str) for w in a["writes"])):
+            problems.append(f'agent {name}: writes must be a list of folders, such as ["~/.my-agent"]')
         elif "command" in a and (not isinstance(a["command"], list) or not a["command"]):
             problems.append(f'agent {name}: command must be a list, such as ["agy", "acp"]')
     most = (cfg.get("workers") or {}).get("max")
@@ -242,6 +248,14 @@ def validate(cfg: dict) -> list[str]:
     wait = (cfg.get("workers") or {}).get("wait")
     if not isinstance(wait, int) or wait < 1:
         problems.append("workers.wait must be a number of seconds, 1 or more")
+    if (cfg.get("workers") or {}).get("sandbox") not in SANDBOX:
+        problems.append(f"workers.sandbox must be one of {', '.join(SANDBOX)}")
+    if not isinstance((cfg.get("workers") or {}).get("leads"), bool):
+        problems.append("workers.leads must be true or false")
+    try:
+        budget.parse(str((cfg.get("workers") or {}).get("budget") or ""))
+    except ValueError as exc:
+        problems.append(f"workers.budget: {exc}")
     web = cfg.get("web")
     if not isinstance(web, dict) or web.get("search") not in WEB:
         problems.append(f"web.search must be one of {', '.join(WEB)}")
@@ -313,7 +327,7 @@ def model_for(cfg: dict, role: str = "main") -> dict | None:
     """The provider and model a role uses, as one dict (kind, url, key, model, context...),
     the key resolved. The memory and worker roles fall back to main; None when the role has none."""
     m = (cfg.get("models") or {}).get(role)
-    if m is None and role in ("memory", "worker"):
+    if m is None and role in ("memory", "worker", "lead"):
         m = (cfg.get("models") or {}).get("main")
     if not isinstance(m, dict):
         return None

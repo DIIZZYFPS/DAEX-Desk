@@ -7,6 +7,8 @@ followed, steered and stopped the same way, and goes on when the window closes.
     Alt+S                                                             see what each is doing; Enter opens one
     Alt+B                                                             in its session: back to the chat it came from
     /land                                                             in its session: bring its work into your branch
+    /lead backend add accounts, with sign-up and reset                give a whole feature to a lead, who splits it up
+    /budget 2h, 500k tokens                                           what agents may use before you are asked; alone: what they did
     /team, Alt+G                                                      the team chat: what they say to each other
 
 ## Letting Icarus hand it out
@@ -22,6 +24,8 @@ model answers one request at a time and small changes should not wait for a seco
 | His tool | Does | Asks you |
 |---|---|---|
 | `delegate` | starts an agent on a task, in the open project | in "asks first" mode; refused in read only |
+| `assign_lead` | gives a feature of several parts to a lead | likewise |
+| `project_memory` | looks up what leads wrote down about the project | no |
 | `workers` | says where they stand, or gives one's whole last reply | no |
 | `message_worker` | tells one more, after what it is doing | no; refused in read only |
 | `stop_worker` | stops one | no |
@@ -41,7 +45,11 @@ for it, and sees it only if he checks on his workers.
 - The card can allow **all of a kind** (`gate.py`'s `KINDS`: scripts written inside a command, commands
   that use the internet, ...): Alt+K from this agent, Alt+W from every agent of this chat, those started
   later too. Others that wait for the same go on at once. Nothing checks what an inline script does, so
-  allowing those is trusting the agent with them.
+  outside a sandbox allowing those is trusting the agent with them.
+- When several wait for the same kind of thing, the card lists them and Alt+R allows all that are listed. Only
+  what you can read there in full is listed; what always asks never is.
+- DAEX's own worker has a sandbox on Linux and macOS, so scripts it writes into a command go ahead in auto
+  mode, held to its copy ([below](#the-sandbox)).
 - It lasts until the mode is switched to read only or asks first (in the chat, for the team).
 - Agents follow the mode of the chat they were started from, unless you gave one its own in its
   session; give it the chat's mode and it follows again. One with its own mode also goes on when
@@ -56,6 +64,51 @@ that is too long is tried again in smaller parts twice before that (`maxOutput` 
 `workers.chain` (6, ADR-0002's chain depth) is how many rounds of handing out and reading results
 he may go through before you say something; 0 is no limit. Reports that wait are lost if the
 Portal restarts; the agent's session keeps its answer.
+
+## Leads: a feature of several parts
+
+A lead stands between Icarus and the agents (ADR-0002). It gets a feature, looks at the code, hands the
+parts to agents of its own, checks what comes back, hands out what is missing, and reports once, when all of
+it is done. Icarus can appoint one (`assign_lead`), and so can you (`/lead name task`). It is named for
+what it looks after, such as `backend` or `docs`.
+
+- It changes nothing itself: it reads, searches the web and hands out. Its agents work as any do, each in
+  its own copy, and you land each copy.
+- In the sessions its agents stand under it. What they need to ask you shows in the chat, as for the others.
+- It runs on `models.lead` (`null`: the main model) and may take `workers.maxTurns` steps at a time. A lead that is
+  thinking does not count towards `workers.max`, or it could keep its own agents from starting.
+- A lead starts no other lead. Leads of one chat can ask each other things; their agents ask within
+  their own group, and their lead.
+
+**What it remembers.** Each lead has a file in the project, `.daex/leads/<name>.json`, which git does not see:
+what it wrote down (`remember`), and by itself what landed. A lead of the same name starts with the latest
+of it in any later chat on the project, and Icarus can look things up in all of them. Each note names its files, and
+says which have changed since. Finding a note costs no model turn. Delete the file to make a lead forget.
+
+`workers.leads: false` turns them off. Tried once for real, with the local Qwen4 35B as Icarus, lead and
+agent: a small feature, which it gave to one agent. Larger teams are only tested with scripted models.
+
+## A budget
+
+`workers.budget` (empty: none) is what the agents of one chat may use before you are asked, and `/budget` sets it
+for the chat that is open, counted from that moment:
+
+    /budget 2h        /budget 20 turns        /budget 500k tokens        /budget $5        /budget 2h, 500k tokens        /budget off
+
+When it is used up a card asks whether they may go on: yes gives them as much again and wakes whoever
+was held back, no means nothing new until you say something or set another budget. **What is running is
+not cut off**, so one long turn can go over it; stop that one in its session. What you start yourself is never held back.
+You are told at 80%, and the side panel shows what was used.
+
+| Limit | What counts |
+|---|---|
+| time | an agent at work, without the time it waits for you. Two at once count twice |
+| turns | one for each thing an agent, or a lead, was told to do |
+| tokens | new input and output; what a provider read from its cache is left out. `daex` and leads always report it, Claude Code and Codex after each turn |
+| cost | what the agent itself says, in dollars: Claude Code does. On a plan that is not what you pay |
+
+`/budget` names the agents that report neither tokens nor cost: limit those by time or turns. Icarus's own
+words are not counted, only what he hands out.
 
 ## The team chat
 
@@ -146,7 +199,7 @@ The config changes these and adds others ([config.md](config.md)):
   "mine": {"title": "Mine", "command": ["my-agent", "--acp"], "env": {"MY_KEY": "secret:my-key"}}
 },
 "workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000,
-            "talk": true, "messages": 20, "wait": 50}
+            "talk": true, "messages": 20, "wait": 50, "sandbox": "auto", "budget": "", "leads": true}
 ```
 
 `workers.max` is how many may work at once; 0 is no limit. 3 is ADR-0002's cautious start and
@@ -192,9 +245,30 @@ sets theirs (`modes` in the config changes it):
 | asks first | default: asks before changes | read-only: asks before changes |
 | auto | default: DAEX answers what is harmless, and asks you the rest | workspace-write: free in its copy, sandboxed, asks beyond it |
 
-The copy keeps its edits out of your checkout as long as it stays
-in its folder; it is not a sandbox. For a real limit, use the agent's own settings or its sandbox,
-such as `"command": ["agy", "acp", "--sandbox"]`.
+The copy keeps its edits out of your checkout as long as it stays in its folder.
+
+### The sandbox
+
+**DAEX's own worker.** What goes ahead without asking you runs in a sandbox (`sandbox.py`), where the system
+has one: [bubblewrap](https://github.com/containers/bubblewrap) on Linux, `sandbox-exec` on macOS, nothing yet on Windows.
+
+- It can write only its copy (not `.git`) and a `/tmp` of its own. On Linux, what build tools write to their
+  caches (`~/.cache`, `~/.cargo`, ...) goes to a layer that is thrown away.
+- It has no network, unless you allowed "commands that use the internet" for it.
+- Folders with keys and sign-ins (`~/.ssh`, `~/.aws`, browsers, DAEX's own, ...) are hidden. The rest of the disk can be read.
+- **What you approve yourself runs outside it, as you saw it.** So does what a rule of yours allows.
+- A command that needs more can ask for it (`outside`): the card says "outside its sandbox".
+- The repository's git hooks do not run when DAEX commits its work: an agent can write those.
+
+`workers.sandbox` is `auto` (use one if it works here), `off`, or `require` (do not start without one). DAEX
+tries the sandbox before it relies on it. Where there is none, scripts in a command ask, as before.
+Tested on Linux only. On macOS it is looser: a program can still ask the system's services for things.
+
+**The others** run as their makers made them. Name the folders one keeps its own things in, and DAEX runs all of it
+in the sandbox, with the network on: `"agents": {"mine": {"writes": ["~/.mine"]}}`. It is off until you do,
+because a folder left out can cost you its sign-in. With the network on it can reach programs on this
+machine, the Portal included. Otherwise use the agent's own settings or its sandbox, such as
+`"command": ["agy", "acp", "--sandbox"]`.
 
 Starting, directing and landing need the `approve` permission on a paired device.
 
@@ -209,10 +283,12 @@ Starting, directing and landing need the `approve` permission on a paired device
 one. `worker.start` and `worker.land` ask; `worker.status` answers. Icarus's tools ask the Portal
 (`portal/team.py`) with `portal.request` and get a `portal.reply`; `team.deliver` brings him
 reports. Workers use the same two to speak with each other, and may ask for nothing else. Those three stay between the Portal and his process: a client may not send them. Each session's row keeps its
-`agent`, `parent`, `role`, `worktree` and `branch`, for the team features of ADR-0002.
+`agent`, `parent`, `role`, `worktree` and `branch`, for the team features of ADR-0002. `parent` makes them a
+tree: a chat, its leads and workers, and a lead's workers. `worker.usage` tells the Portal what was used, and
+`budget.set` is a client's.
 
 ## Not yet
 
-- Leads (ADR-0002): someone between Icarus and the workers on a large project, with a memory of
-  what was built.
-- Limits on spending: turns, time, tokens or cost for a feature or a project.
+- A budget for a whole project, over several chats; one that cuts off a turn under way.
+- Other agents (Claude Code, Codex, ...) as leads: a lead is always DAEX's own harness, on any model.
+- A sandbox on Windows.

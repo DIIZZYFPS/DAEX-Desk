@@ -32,16 +32,18 @@ WORKER_START = "worker.start"  # DAEX addition: hand a task to another agent (ag
 WORKER_LAND = "worker.land"  # DAEX addition: bring a worker's branch into the project's
 TEAM_OPEN = "team.open"  # DAEX addition: follow the project's channel too, or no longer
 TEAM_SAY = "team.say"  # DAEX addition: the user says something on it, to one agent
+BUDGET_SET = "budget.set"  # DAEX addition: how much this chat's agents may use (budget.py), or ask how much they did
 # Between the Portal and the process that answers; never taken from a client, nor sent to one.
 PORTAL_REQUEST = "portal.request"  # Icarus asks for something about workers (portal/team.py)
 PORTAL_REPLY = "portal.reply"
 TEAM_DELIVER = "team.deliver"  # reports from workers, which begin a turn
+WORKER_USAGE = "worker.usage"  # tokens and cost that an agent used since it last said
 GRANTS_SET = "grants.set"  # the kinds of request (gate.KINDS) the user allowed this session
 INTERNAL = {PORTAL_REPLY, TEAM_DELIVER, GRANTS_SET}
 # Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
 CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET, PORTAL_REPLY, GRANTS_SET}
 CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW, PROJECT_OPEN,
-                DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND, TEAM_OPEN, TEAM_SAY}
+                DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND, TEAM_OPEN, TEAM_SAY, BUDGET_SET}
 
 # Core to client (and message.user, echoed to every connection with the session's turn).
 STATUS = "status"

@@ -148,7 +148,7 @@ def _summary(cfg: dict, path: Path) -> None:
         key = ""
         if m.get("keyRef"):
             key = f", key {m['keyRef']}" + ("" if m.get("key") else _c("31", " (missing)"))
-        same = "  (= main)" if role in ("memory", "worker") and explicit is None else ""
+        same = "  (= main)" if role in ("memory", "worker", "lead") and explicit is None else ""
         print(f"  {role:<7} {m.get('model') or '(the server’s)'} on {m['name']} ({m['kind']}, {where}{key}){same}  {_c('2', local)}")
     a = cfg["agent"]
     print(f"  agent   budget {a['budget'] or 'auto'}, {a['maxTurns']} turns, hands {', '.join(a['hands'])}, "
@@ -864,7 +864,7 @@ def rollback(commit: str, port: int, restarted: bool) -> None:
         start_portal(port)
 
 
-SMOKE_MODULES = ["daexconfig", "providers", "harness", "tools", "gate", "projects", "events", "memory_store",
+SMOKE_MODULES = ["daexconfig", "providers", "harness", "tools", "gate", "sandbox", "budget", "leads", "projects", "events", "memory_store",
                  "chatgpt_auth", "agent_stdio", "portal.server", "portal.sessions", "portal.model", "portal.__main__"]
 
 

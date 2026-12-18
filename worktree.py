@@ -53,8 +53,7 @@ def create(project: Path, name: str, copy_mb: int = 0) -> Worktree:
     path, branch = project / ".daex/worktrees" / name, f"daex/{name}"
     if code or _git(project, "cat-file", "-e", f"HEAD:{prefix}")[0]:  # no repository, no commit, or not in it
         return _copy(project, path, branch, copy_mb)
-    _, exclude = _git(project, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
-    _exclude(Path(exclude))
+    hide(project)
     path.parent.mkdir(parents=True, exist_ok=True)
     code, out = _git(project, "worktree", "add", "-q", "-b", branch, str(path), "HEAD")
     if code:
@@ -168,6 +167,13 @@ def _land_copy(project: Path, path: Path) -> str:
     return ""
 
 
+def hide(project: Path) -> None:
+    """Keep .daex out of what git shows of the project, if git keeps it."""
+    code, exclude = _git(project, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude")
+    if not code:
+        _exclude(Path(exclude))
+
+
 def _exclude(file: Path) -> None:
     have = file.read_text() if file.exists() else ""
     if ".daex/" not in have.splitlines():
@@ -175,13 +181,39 @@ def _exclude(file: Path) -> None:
         file.write_text(have + ("" if not have or have.endswith("\n") else "\n") + ".daex/\n")
 
 
+def confine(path: Path) -> None:
+    """The agent of this copy works in a sandbox (sandbox.py): git must not run for it, outside, what
+    it wrote. A hook can be a file of the project."""
+    _mark(path).touch()
+
+
+def _mark(path: Path) -> Path:
+    return path.parent / f"{path.name}.sandboxed"
+
+
+def _careful(path: Path) -> tuple[str, ...]:
+    return ("-c", f"core.hooksPath={os.devnull}", "-c", "diff.ignoreSubmodules=dirty") if _mark(path).exists() else ()
+
+
+def _but_repositories(path: Path) -> list[str]:
+    """What git is to look at in a confined copy: not a repository made inside it, whose own settings
+    can name programs that git then runs."""
+    if not _mark(path).exists():
+        return []
+    inside = [Path(folder).relative_to(path) for folder, dirs, files in os.walk(path)
+              if ".git" in (*dirs, *files) and Path(folder) != path]
+    return ["--", ".", *(f":(exclude,literal){p.as_posix()}" for p in inside)]
+
+
 def commit(path: Path, message: str, agent: str) -> None:
-    """Commit whatever is not yet, if anything. The repository's hooks run as for any commit."""
-    _git(path, "add", "-A")
-    if not _git(path, "diff", "--cached", "--quiet")[0]:
+    """Commit whatever is not yet, if anything. The repository's hooks run as for any commit,
+    unless the copy is confined."""
+    careful = _careful(path)
+    _git(path, *careful, "add", "-A", *_but_repositories(path))
+    if not _git(path, *careful, "diff", "--cached", "--quiet")[0]:
         return
     subject = " ".join(message.split())[:72] or "work"
-    code, out = _git(path, *_as(agent), "commit", "-q", "-m", subject, "-m", f"Made by {agent} for DAEX.")
+    code, out = _git(path, *careful, *_as(agent), "commit", "-q", "-m", subject, "-m", f"Made by {agent} for DAEX.")
     if code:
         raise WorktreeError(f"the changes are in the agent's copy but could not be committed: {out[-300:]}")
 
@@ -212,7 +244,7 @@ def keep(project: Path, path: Path, branch: str, task: str, agent: str) -> tuple
 def diff(project: Path, path: Path, branch: str) -> str:
     """What landing would bring in, to approve from."""
     out = (_git(path, "diff", BASE, "HEAD") if _is_copy(path) else _git(project, "diff", f"HEAD...{branch}"))[1]
-    loose = len(_git(path, "status", "--porcelain")[1].splitlines())
+    loose = len(_git(path, *_careful(path), "status", "--porcelain", *_but_repositories(path))[1].splitlines())
     return out + (f"\n(and {loose} file(s) it changed after its last reply)" if loose else "")
 
 
@@ -229,9 +261,9 @@ def land(project: Path, path: Path, branch: str, agent: str) -> tuple[bool, str]
     code, target = _git(project, "symbolic-ref", "-q", "--short", "HEAD")
     if code:
         return False, f"Not landed: the project is not on a branch. The work is on {branch}."
-    code, _ = _git(path, *_as(agent), "rebase", "-q", target)
+    code, _ = _git(path, *_careful(path), *_as(agent), "rebase", "-q", target)
     if code:
-        _git(path, "rebase", "--abort")
+        _git(path, *_careful(path), "rebase", "--abort")
         return False, f"Not landed: it conflicts with {target}. The work is still on {branch}."
     code, out = _git(project, "merge", "--ff-only", "-q", branch)
     if code:
@@ -254,6 +286,7 @@ def remove(project: Path, path: Path, branch: str, agent: str = "agent") -> str:
         if changes(project, path, branch):
             return str(path)
         shutil.rmtree(path, ignore_errors=True)
+        _mark(path).unlink(missing_ok=True)
         return ""
     if path.is_dir():
         try:
@@ -261,6 +294,7 @@ def remove(project: Path, path: Path, branch: str, agent: str = "agent") -> str:
         except WorktreeError:
             return branch  # it cannot be kept on the branch, so the copy itself stays
         _git(project, "worktree", "remove", "--force", str(path))
+        _mark(path).unlink(missing_ok=True)
     _git(project, "worktree", "prune")
     if changes(project, path, branch):
         return branch

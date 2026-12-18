@@ -143,6 +143,14 @@ const app = createApp(
       agent?.startWorker(name, task)
       pollSessions(1_500)
     },
+    startLead: (lead, task) => {
+      agent?.startLead(lead, task)
+      pollSessions(1_500)
+    },
+    setBudget: (limit) => {
+      agent?.setBudget(limit)
+      pollSessions(1_000)
+    },
     land: () => agent?.land(),
     openTeam: (open) => {
       agent?.openTeam(open)

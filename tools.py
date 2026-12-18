@@ -247,24 +247,30 @@ def read_only_tools(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS)
 
 
 def run_command_tool(root: Path, approve: Callable[[str], bool] | None = ask_user,
-                     timeout: int = 30) -> Tool:
-    """`approve` asks on the terminal (the experiments); None leaves it to Agent.approve."""
-    def run_command(command: str) -> str:
+                     timeout: int = 30, box=None) -> Tool:
+    """`approve` asks on the terminal (the experiments); None leaves it to Agent.approve. `box`
+    (agent_stdio.Boxed) runs what nobody looked at in a sandbox."""
+    def run_command(command: str, outside: bool = False) -> str:
         if approve is not None and not approve(command):
             return "Error: the user did not approve this command"
         try:
-            done = subprocess.run(command, shell=True, cwd=root, capture_output=True, text=True,
+            how = box.how(command) if box else {"args": command, "shell": True}
+            done = subprocess.run(**how, cwd=root, capture_output=True, text=True, errors="replace",
                                   timeout=timeout, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as exc:
             out = (exc.stdout or "") + (exc.stderr or "")
             out = out.decode(errors="replace") if isinstance(out, bytes) else out
             return f"timed out after {timeout}s\n{out}"
-        return f"exit {done.returncode}\n{done.stdout}{done.stderr}"
+        out = f"exit {done.returncode}\n{done.stdout}{done.stderr}"
+        return out + (box.note(out) if box and done.returncode else "")
 
     return Tool(
         "run_command",
-        "Run a shell command in the project folder. The user must approve it.",
-        {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        "Run a shell command in the project folder. The user must approve it." if box is None else
+        "Run a shell command in the project folder. It may run in a sandbox: writing only in the folder and /tmp, no internet.",
+        {"type": "object", "properties": {"command": {"type": "string"}, **({} if box is None else {"outside": {
+            "type": "boolean", "description": "true only if it needs the internet, or to write outside the folder: the user is asked"}})},
+         "required": ["command"]},
         run_command,
         risk="execute",
     )
@@ -319,12 +325,12 @@ def edit_file_tool(root: Path) -> Tool:
 HANDS = ("read", "write", "run")  # what the agent may be given: see agent_tools
 
 
-def agent_tools(root: Path, hands: set[str], page: int | Callable[[], int] = READ_PAGE_CHARS) -> list[Tool]:
+def agent_tools(root: Path, hands: set[str], page: int | Callable[[], int] = READ_PAGE_CHARS, box=None) -> list[Tool]:
     """The agent's tools for the hands the user gave it: reading always, then writing files
     and running commands, both gated."""
     tools = read_only_tools(root, page)
     if "write" in hands:
         tools += [write_file_tool(root), edit_file_tool(root)]
     if "run" in hands:
-        tools.append(run_command_tool(root, approve=None))
+        tools.append(run_command_tool(root, approve=None, box=box))
     return tools

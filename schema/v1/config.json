@@ -19,6 +19,7 @@
       "properties": {
         "main": { "$ref": "#/$defs/modelOrNull", "description": "answers and uses the tools" },
         "worker": { "$ref": "#/$defs/modelOrNull", "description": "does the work handed to DAEX's own worker (agent daex); null: main" },
+        "lead": { "$ref": "#/$defs/modelOrNull", "description": "leads, who split a feature up among agents; null: main" },
         "memory": { "$ref": "#/$defs/modelOrNull", "description": "summaries when agent.compaction is summary; null: main" },
         "embed": { "$ref": "#/$defs/modelOrNull", "description": "vectors for recall; null: keyword search only" }
       }
@@ -45,6 +46,7 @@
           "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "added to its environment; secret:NAME and env:VAR are resolved" },
           "model": { "type": "string", "description": "the model to ask it for, by its own name; default: its own choice" },
           "modes": { "type": "object", "propertyNames": { "enum": ["read", "ask", "auto"] }, "additionalProperties": { "type": "string" }, "description": "its own mode for each permission mode, where one fits" },
+          "writes": { "type": "array", "items": { "type": "string" }, "description": "folders it keeps things of its own in; naming them runs it in a sandbox that can change only those and its copy" },
           "enabled": { "type": "boolean" }
         }
       }
@@ -59,7 +61,10 @@
         "copyMB": { "type": "integer", "minimum": 0, "description": "the largest folder, in megabytes, copied for an agent when it is not under git; 0 is no limit" },
         "talk": { "type": "boolean", "description": "whether agents started from one chat may ask each other, and Icarus, things" },
         "messages": { "type": "integer", "minimum": 0, "description": "how many messages they may send each other in ten minutes before it waits for the user; 0 is no limit" },
-        "wait": { "type": "integer", "minimum": 1, "description": "seconds an agent waits for an answer before it goes on without; keep it under the agents' own limit for a tool (often 60)" }
+        "wait": { "type": "integer", "minimum": 1, "description": "seconds an agent waits for an answer before it goes on without; keep it under the agents' own limit for a tool (often 60)" },
+        "sandbox": { "enum": ["auto", "off", "require"], "description": "a sandbox for commands of DAEX's own worker that nobody was asked about: where the system has one, never, or not without" },
+        "budget": { "type": "string", "description": "what the agents of a chat may use before you are asked: 2h, 20 turns, 500k tokens, $5, or several with commas; empty is no limit" },
+        "leads": { "type": "boolean", "description": "whether Icarus may give a whole feature to a lead, who splits it up and remembers it" }
       }
     },
     "web": {

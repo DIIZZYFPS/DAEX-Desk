@@ -16,7 +16,8 @@ export type { Config, Machine, Key, Entry }
 
 /** a session, whether or not a window is on it: `doing` is its latest step, `waiting` the approval it needs */
 export interface SessionInfo { id: string; title: string; project: string | null; active: number; busy: boolean; doing: string; waiting: string
-  agent?: string; parent?: string; name?: string; root?: string } // another agent than Icarus, the session it was started from, what the others call it, and its project
+  agent?: string; parent?: string; name?: string; root?: string; role?: string
+  used?: string; budget?: string } // a chat's: what its agents used, and of which limits. Before those: another agent than Icarus, the session it was started from, what the others call it, and its project
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
@@ -27,7 +28,7 @@ export type AgentEvent =
   | { type: "gone" } // the session was deleted from another window; a new one follows
   | { type: "mode"; mode: Mode; by: string } // the permission mode was switched, by anyone
   | { type: "project"; name: string | null; root: string | null; by: string; projects?: { name: string; root: string }[] } // opened or put away, by anyone
-  | { type: "worker"; session: string | null; state: "working" | "failed" | "landed" | "paused"; text: string } // another agent took a task, or its work landed
+  | { type: "worker"; session: string | null; state: "working" | "failed" | "landed" | "paused" | "budget"; text: string } // another agent took a task, or its work landed
   | { type: "channel"; root: string } // the project whose team chat follows
   | { type: "said"; line: TeamLine } // something said on it
   | { type: "device"; node: string; login: string | null; address: string } // an unknown device asks to connect
@@ -69,6 +70,10 @@ export interface Env {
   openSession?(id: string | null, root?: string | null): void
   /** hand a task to another agent, by name */
   startWorker?(name: string, task: string): void
+  /** give a feature to a lead, by name, who hands out the parts */
+  startLead?(lead: string, task: string): void
+  /** how much the agents of this chat may use from now on; nothing: ask how much they did */
+  setBudget?(limit?: string): void
   /** follow the open project's team chat, or no longer */
   openTeam?(open: boolean): void
   /** say something there, to icarus or an agent by name */
@@ -113,6 +118,8 @@ export const COMMANDS: { name: string; does: string; alias?: string }[] = [
   { name: "/back", does: "from an agent's session to the chat it came from  (Alt+B)" },
   { name: "/team", does: "what the agents on this project say to each other  (Alt+G)" },
   { name: "/agent", does: "hand a task to another agent: /agent name task" },
+  { name: "/lead", does: "give a feature to a lead, who splits it up: /lead name task" },
+  { name: "/budget", does: "what agents may use before you are asked: /budget 2h, 500k tokens, off" },
   { name: "/land", does: "bring an agent's work into your branch" },
   { name: "/mode", does: "read only, ask first, or auto  (Shift+Tab)" },
   { name: "/project", does: "open one of your projects, or none: /project name" },
@@ -167,6 +174,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   // An approval (a change or a command), or a device asking to connect (id "device:<node>").
   type Asking = { id: string; kind: "approval" | "device"; tool: string; summary: string; detail: string; risk: string; expires: number; node?: string; worker?: AskingWorker; kinds?: string }
   let asking: Asking[] = []
+  let alike: string[] = [] // the requests that one answer covers, as the card last listed them
   let hits: Hit[] = [], last = env.now(), RS: { x: number; w: number; k: number } | null = null
   const look = () => (setup ? setup.cfg.look : cfg?.look) ?? { scheme: "ash", space: "share" as const, fall: 2, boxes: "focus" as const }
   const say = (s: string) => (flash = [s, art.t])
@@ -374,7 +382,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (sessions && !sessions.some((s) => s.id === p.session)) return say(`${called(p)}'s session is gone.`)
     enter(p.session)
   }
-  const standing = (s: SessionInfo): [string, number] => (s.waiting ? [`◆ needs you: ${s.waiting}`, DANGER] : s.busy ? [s.doing || "thinking", DIM] : ["free", FAINT])
+  const standing = (s: SessionInfo): [string, number] => (s.waiting ? [`◆ needs you: ${s.waiting}`, DANGER] : s.busy ? [s.doing || "thinking", DIM] : s.role === "lead" && sessions?.some((x) => x.parent === s.id && working(x)) ? ["waits for its agents", DIM] : ["free", FAINT])
   /** who is on it: down the side where there is room, else in a line at the top */
   function drawMembers(accent: number) {
     const { w, h } = G, all = members()
@@ -418,7 +426,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const panelShown = () => focus || (panel && chat.side && !chat.trace)
   /** the sessions with an agent at work in them or under them: a chat and its agents stay together */
   function active(all: SessionInfo[]) {
-    const ids = new Set(all.map((s) => s.id)), top = (s: SessionInfo) => (s.parent && ids.has(s.parent) ? s.parent : s.id)
+    const by = new Map(all.map((s) => [s.id, s]))
+    const top = (s: SessionInfo) => {
+      for (let i = 0; i < 4 && s.parent && by.has(s.parent); i++) s = by.get(s.parent)!
+      return s.id
+    }
     const at = new Set(all.filter(working).map(top))
     return (s: SessionInfo) => at.has(top(s))
   }
@@ -428,7 +440,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     // each under the one it was started from, when that is in the same group
     const nested = (group: SessionInfo[]) => {
       const ids = new Set(group.map((s) => s.id)), under = (s: SessionInfo) => !!s.parent && ids.has(s.parent)
-      return group.filter((s) => !under(s)).flatMap((s) => [s, ...group.filter((c) => under(c) && c.parent === s.id)])
+      const withOwn = (s: SessionInfo, deep = 0): SessionInfo[] => [s, ...(deep > 3 ? [] : group.filter((c) => c.parent === s.id && c !== s).flatMap((c) => withOwn(c, deep + 1)))]
+      return group.filter((s) => !under(s)).flatMap((s) => withOwn(s))
     }
     const on = active(all)
     return [...nested(all.filter(on)), ...nested(all.filter((s) => !on(s)))]
@@ -528,7 +541,9 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     all.forEach((s, i) => {
       if (i === 0 || i === at) gap(), head(i < at ? "Active" : "Earlier")
       const mark = s.waiting ? "◆" : s.busy ? "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[env.reduced ? 0 : ((art.t * 8) | 0) % 10]! : fresh.has(s.id) ? "●" : here(s) ? "▸" : " "
-      const dx = s.parent && all.some((p) => p.id === s.parent) ? 2 : 0, by = s.agent ? `${s.agent} · ` : ""
+      let dx = 0 // under the one it was started from, and that under its own
+      for (let p = all.find((x) => x.id === s.parent); p && dx < 6; p = all.find((x) => x.id === p!.parent)) dx += 2
+      const by = s.agent ? `${s.agent} · ` : ""
       rows.push({ id: s.id, draw: (y, bg) => (put(y, mark, s.waiting ? DANGER : accent, bg, dx), put(y, s.title, here(s) || (focus && sel === s.id) ? WHITE : SOFT, bg, dx + 2)) })
       rows.push({ id: s.id, draw: (y, bg) =>
         sure === s.id ? put(y, `${s.busy ? "Stop and erase" : "Erase"} it? Delete again`, DANGER, bg, dx + 2)
@@ -613,7 +628,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const ofTeam = (q: Asking) => !!q.worker || !!agent.parent
   function drawApproval(x: number, bottom: number, W: number, accent: number) {
     const q = asking[0]
-    if (!q || W < 30) return
+    if (!q || W < 30) return void (alike = [])
     const hot = q.risk === "sensitive" ? DANGER : accent, who = (q.worker?.title ?? name()).toUpperCase()
     const pulse = env.reduced ? 1 : 0.7 + 0.3 * Math.sin(art.t * 4)
     const edge = shade(hot, pulse), bg = RAISED, inner = W - 4
@@ -624,14 +639,20 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const part = lines.slice(0, room), more = lines.length - part.length
     // border, summary, blank, the change, its "more" line, blank, keys, border
     const all = q.kinds ? 2 : 0 // the same kind again: what it is, and the keys that allow it
-    const top = bottom - (part.length + (more > 0 ? 1 : 0) + 6 + all) + 1, y1 = bottom
-    if (top < 2) return
+    // others that want the same kind of thing: one answer does for those that are listed, whole, right here
+    const said = (o: Asking) => `${o.worker?.title ?? name()}: ${o.summary}`
+    const same = !q.kinds ? [] : asking.slice(1).filter((o) => o.kinds === q.kinds && o.tool === q.tool && o.risk === q.risk && !o.summary.includes("…") && said(o).length <= inner - 2)
+    const listed = same.slice(0, clamp(G.h - 14 - part.length - 8, 0, 6)), rest = asking.length - 1 - listed.length
+    alike = listed.length ? [q.id, ...listed.map((o) => o.id)] : []
+    const group = listed.length ? listed.length + 2 : 0
+    const top = bottom - (part.length + (more > 0 ? 1 : 0) + 6 + all + group) + 1, y1 = bottom
+    if (top < 2) return void (alike = [])
     G.clearRect(x, top, x + W, y1 + 1)
     for (let y = top; y <= y1; y++) G.fill(x, x + W, y, bg)
     G.str(x, top, "╭" + "─".repeat(W - 2) + "╮", edge, bg)
     G.str(x, y1, "╰" + "─".repeat(W - 2) + "╯", edge, bg)
     for (let y = top + 1; y < y1; y++) (G.chr(x, y, "│", edge, bg), G.chr(x + W - 1, y, "│", edge, bg))
-    G.str(x + 2, top, q.kind === "device" ? " A DEVICE ASKS " : q.risk === "sensitive" ? ` ${who} ASKS · SENSITIVE ` : ` ${who} ASKS `, hot, bg)
+    G.str(x + 2, top, q.kind === "device" ? " A DEVICE ASKS " : q.risk === "sensitive" ? ` ${who} ASKS · SENSITIVE ` : q.tool === "budget" ? " THE BUDGET IS USED UP " : ` ${who} ASKS `, hot, bg)
     const left = Math.max(0, Math.round((q.expires - Date.now()) / 1000))
     const tail = ` ${asking.length > 1 ? `1 of ${asking.length} · ` : ""}${q.expires ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left` : ""} `
     if (tail.trim()) G.str(x + W - 2 - tail.length, top, tail, DIM, bg)
@@ -644,6 +665,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       G.str(x + 3, y++, l.slice(0, inner - 1), mono ? SOFT : col, bg)
     }
     if (more > 0 && q.kind === "approval") G.str(x + 3, y, shown(`… ${more} more lines   Alt+T shows the whole change`), FAINT, bg)
+    if (more > 0) y++
+    if (listed.length) {
+      G.str(x + 2, ++y, `The same from ${listed.length === 1 ? "one more" : `${listed.length} more`}${rest ? `, and ${rest} other request${rest > 1 ? "s" : ""} after this` : ""}:`.slice(0, inner), DIM, bg)
+      for (const o of listed) G.str(x + 4, ++y, said(o), SOFT, bg)
+    }
     // the keys, as buttons
     const keys: [string, string, () => void][] = q.kind === "device"
       ? [
@@ -652,9 +678,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
           ["Alt+N", "turn it away", () => env.decideDevice?.(q.node!, false)],
         ]
       : [
-          ["Alt+Y", "do it", () => env.decide(q.id, true)],
-          ["Alt+N", "don't", () => env.decide(q.id, false)],
-          ...(q.risk === "sensitive" ? [] : [["Alt+A", "always allow this", () => env.decide(q.id, true, true)] as [string, string, () => void]]),
+          ["Alt+Y", q.tool === "budget" ? "go on" : "do it", () => env.decide(q.id, true)],
+          ["Alt+N", q.tool === "budget" ? "no more" : "don't", () => env.decide(q.id, false)],
+          ...(listed.length ? [["Alt+R", `do all ${listed.length + 1} listed`, () => decideAlike()] as [string, string, () => void]] : []),
+          ...(q.risk === "sensitive" || q.tool === "budget" ? [] : [["Alt+A", "always allow this", () => env.decide(q.id, true, true)] as [string, string, () => void]]),
           ...(q.worker ? [["Alt+O", "open it", () => enter(q.worker!.session)] as [string, string, () => void]] : []),
         ]
     const buttons = (row: [string, string, () => void][], ky: number) => {
@@ -678,6 +705,12 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     }
   }
 
+  function decideAlike() {
+    const ids = alike.filter((id) => asking.some((q) => q.id === id))
+    alike = []
+    for (const id of ids) env.decide(id, true)
+  }
+
   const short = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n))
   /** the side panel: what this conversation is, with him above it, small */
   function drawSide(accent: number) {
@@ -690,11 +723,14 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       info.push(["Context", SOFT], [`${agent.tokens.toLocaleString("en-US")} tokens`, DIM], [`${pct}% used of ${agent.budget.toLocaleString("en-US")}`, DIM], ["", 0])
       info.push(["Project", SOFT], [folder() || "none open", DIM], ["", 0])
       const w = agent.who, m = agent.model, hostedBy = m && m.local === false ? m.provider || "a provider" : !m && cfg.kind === "anthropic" ? cfg.provider : ""
-      if (w) info.push(["Agent", SOFT], [w.title, DIM], [w.model || "its own choice of model", DIM], ["", 0], ["Hands", SOFT], ["works in its own copy", DIM], [shown(`${modeLabel()}, where it asks (Shift+Tab)`), DIM], ["/land brings its work in", DIM])
+      if (w?.name === "lead") info.push(["Agent", SOFT], [w.title, DIM], [w.model || "", DIM], ["", 0], ["Hands", SOFT], ["hands out work, changes nothing itself", DIM], [shown(`${modeLabel()}, where it asks (Shift+Tab)`), DIM])
+      else if (w) info.push(["Agent", SOFT], [w.title, DIM], [w.model || "its own choice of model", DIM], ["", 0], ["Hands", SOFT], ["works in its own copy", DIM], [shown(`${modeLabel()}, where it asks (Shift+Tab)`), DIM], ["/land brings its work in", DIM])
       else info.push(["Model", SOFT], [m?.model || cfg.model, DIM], [hostedBy ? `hosted: sent to ${hostedBy}` : "runs on your machine", DIM])
       const u = agent.usage
       if (!w && u && (u.input || u.output))
         info.push([`${short(u.input)} in${u.cached ? ` (${short(u.cached)} cached)` : ""} · ${short(u.output)} out`, DIM])
+      const ours = sessions?.find(here)
+      if (ours?.used) info.push(["", 0], ["Its agents used", SOFT], ...(ours.budget || ours.used).split(", ").map((s): [string, number] => [s, DIM]))
       if (!w) info.push(["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
       const how = mode === "auto" ? "asking if risky" : "asking first"
       if (w) {} // said above
@@ -891,6 +927,19 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         env.startWorker(who, task.trim())
         return say(`Starting ${who}…`)
       }
+      if (cmd === "/lead") {
+        const [, who, task] = s.match(/^\S+(?:\s+(\S+))?(?:\s+([\s\S]+))?$/) ?? []
+        if (!env.startLead) return editor.take(), say("Leads come with the Portal.")
+        if (!who || !task) return say("/lead name task: the name says what it looks after, such as backend.") // the line stays, to be finished
+        editor.take()
+        env.startLead(who, task.trim())
+        return say(`Giving it to ${who}…`)
+      }
+      if (cmd === "/budget") {
+        editor.take()
+        if (!env.setBudget) return say("Budgets come with the Portal.")
+        return env.setBudget(s.split(/\s+/).slice(1).join(" ").trim() || undefined)
+      }
       if (cmd === "/land") {
         editor.take()
         if (!agent.who || !env.land) return say(shown("Open an agent's session first (Alt+S): /land brings its work into your branch."))
@@ -951,12 +1000,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (e.altKey && k.length === 1) {
       const c = shortcut(k)
       const q = asking[0]
-      if (q && (c === "y" || c === "n" || (c === "a" && q.risk !== "sensitive"))) {
+      if (q && (c === "y" || c === "n" || (c === "a" && q.risk !== "sensitive" && q.tool !== "budget"))) {
         if (q.kind === "device") env.decideDevice?.(q.node!, c !== "n", c === "a")
         else env.decide(q.id, c !== "n", c === "a")
         return true
       }
       if (q?.kinds && (c === "k" || (c === "w" && ofTeam(q)))) return env.decide(q.id, true, false, c === "k" ? "agent" : "team"), true
+      if (c === "r" && alike.length) return decideAlike(), true
       if (q?.worker && c === "o") return enter(q.worker.session), true
       if (c === "g") return team.on ? closeTeam() : openTeam(), true
       if (team.on && (c === "t" || c === "f")) closeTeam()
@@ -1000,6 +1050,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function approvalHint() {
     const q = asking[0]
     if (q?.kind === "device") return shown("Alt+Y let it in · Alt+N turn it away")
+    if (q?.tool === "budget") return shown("Alt+Y go on · Alt+N no more")
     return q?.risk === "sensitive" ? shown("Alt+Y do it · Alt+N don't") : shown("Alt+Y do it · Alt+N don't · Alt+A always")
   }
 

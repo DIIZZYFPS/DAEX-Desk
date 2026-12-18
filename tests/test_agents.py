@@ -24,6 +24,7 @@ import acp_worker  # noqa: E402
 import agents  # noqa: E402
 import daexconfig  # noqa: E402
 import gate  # noqa: E402
+import sandbox  # noqa: E402
 import worktree  # noqa: E402
 from test_portal import PortalBase, PortalProcess  # noqa: E402
 from test_protocol import CORE, of, reply  # noqa: E402
@@ -703,6 +704,164 @@ class WorkerTest(PortalBase):
         done = self.me.until(of("team.report"))["data"]["messages"][0]
         self.assertEqual((done["kind"], done["text"]), ("done", "Looking first.icarus answers: Port 81."))
 
+    # ---- what they may use ----
+    def listed_chat(self):
+        return self.listed(self.me.hello["data"]["session"])
+
+    def test_what_agents_use_is_counted_and_more_is_asked_for(self):
+        self.settings(budget="2 turns, $50")
+        first = reply("", [("delegate", {"agent": "fake", "task": "recall"})])
+        self.ask("go", first, reply("1"), first, reply("2"), first, reply("It is held back."), first, reply("3"), reply("All done."))
+        card = self.me.until(of("approval.request"), timeout=30)
+        CORE.validate(card)
+        self.assertEqual((card["data"]["tool"], card["data"]["turn"]), ("budget", None))
+        self.assertIn("2 turns of 2 turns", card["data"]["summary"])
+        self.assertIn("$1.50 of $50.00", card["data"]["summary"])
+        self.me.until(of("message.final", text="It is held back."))
+        self.assertIn("budget is used up", self.tool_outputs("delegate")[-1])
+        row = self.listed_chat()
+        self.assertIn("1000 tokens", row["used"])  # what was read from a cache is not counted
+        self.assertIn("2 turns of 2 turns", row["budget"])
+        w, _ = self.worker("recall")  # what the user starts is never held back
+        w.until(of("message.final"))
+        self.assertEqual(sum(e["type"] == "approval.request" for e in self.me.events), 1)  # asked once
+        self.me.send("approval.decision", id=card["data"]["id"], decision="approve")
+        self.assertEqual(self.me.until(of("approval.decision"))["data"]["decision"], "approved")
+        self.me.until(of("message.final", text="All done."), timeout=30)  # he went on by himself
+        self.assertIn("4 turns of 5 turns", self.listed_chat()["budget"])
+
+    def test_no_more_means_no_more_until_the_user_sets_another_budget(self):
+        self.me.send("budget.set", limit="nonsense")
+        self.assertIn("is not a limit", self.me.until(of("worker.status", state="budget"))["data"]["text"])
+        self.me.send("budget.set", limit="1 turn, 5k tokens")
+        self.assertIn("may use 1 turn, 5000 tokens", self.me.until(of("worker.status", state="budget"))["data"]["text"])
+        first = reply("", [("delegate", {"agent": "fake", "task": "recall"})])
+        self.ask("go", first, reply("1"), reply("Reported."))
+        card = self.me.until(of("approval.request"))["data"]
+        self.me.until(of("message.final", text="Reported."))
+        self.me.send("approval.decision", id=card["id"], decision="deny")
+        self.me.until(of("approval.decision"))
+        gone = len([e for e in self.me.events if e["type"] == "approval.request"])
+        self.ask("again", first, reply("Held."))  # the user spoke: he may ask anew
+        self.me.until(of("message.final", text="Held."))
+        self.assertEqual(len([e for e in self.me.events if e["type"] == "approval.request"]), gone + 1)
+        self.me.send("budget.set", limit="off")
+        self.model.script[:] = [first, reply("On it."), reply("Done.")]
+        self.assertIn("No limit", self.me.until(of("worker.status", state="budget"))["data"]["text"])
+        self.me.until(of("message.final", text="Done."), timeout=30)
+        self.me.send("budget.set")
+        self.assertIn("2 turns", self.me.until(of("worker.status", state="budget"))["data"]["text"])
+
+    def test_deleting_an_agent_does_not_give_back_what_it_used(self):
+        w, said = self.worker("recall")
+        w.until(of("message.final"))
+        time.sleep(0.3)
+        before = self.listed_chat()["used"]
+        self.me.send("session.delete", session=said["session"])
+        time.sleep(1)
+        self.assertEqual(self.listed_chat()["used"], before)
+        self.assertIsNone(self.listed(said["session"]))
+
+    # ---- leads ----
+    def scripts(self, his, its):
+        """Icarus and a lead ask the same model, in any order: each gets its own lines."""
+        model = self.model
+
+        class Script(list):
+            def __bool__(self):
+                return True
+
+            def pop(self, _):
+                lines = its if "the lead for a part of this project" in model.requests[-1]["messages"][0]["content"] else his
+                return lines.pop(0) if lines else reply("Nothing more.")
+        self.model.script = Script()
+
+    def assign(self, his, its, mode="auto"):
+        self.me.send("mode.set", mode=mode)
+        self.me.until(of("session.mode"))
+        self.scripts([reply("", [("assign_lead", {"lead": "Back End", "task": "build it"})]), reply("The lead has it."), *his], its)
+        self.me.send("message.user", text="go")
+        self.me.until(of("message.final", text="The lead has it."))
+
+    def row(self, name):
+        return next(r for r in self.http("/v1/sessions", self.token)[1]["sessions"] if r["name"].startswith(name))
+
+    def test_a_lead_hands_out_the_parts_reports_once_and_remembers(self):
+        part = lambda t: ("delegate", {"agent": "fake", "task": t})  # noqa: E731
+        self.assign([reply("The feature is built.")],
+                    [reply("", [part("write a.txt"), part("write b.txt")]), reply("Two parts are out."),
+                     reply("", [("remember", {"text": "b needs a first", "files": ["a.txt"]})]), reply("Built: a and b."), reply("Built: a and b."),
+                     reply("Built: a and b.")])
+        told = self.me.until(of("team.report"), timeout=30)["data"]["messages"]
+        self.assertEqual([(m["name"], m["title"], m["kind"], m["text"]) for m in told], [("back-end", "back-end (lead)", "done", "Built: a and b.")])
+        self.me.until(of("message.final", text="The feature is built."))
+        time.sleep(0.5)
+        self.assertEqual(sum(e["type"] == "team.report" for e in self.me.events), 1)  # not of the parts, nor of "two parts are out"
+        lead = self.row("back-end")
+        self.assertEqual((lead["role"], lead["parent"]), ("lead", self.me.hello["data"]["session"]))
+        workers = [r for r in self.http("/v1/sessions", self.token)[1]["sessions"] if r["parent"] == lead["session"]]
+        self.assertEqual({w["title"] for w in workers}, {"write a.txt", "write b.txt"})
+        first = next(r for r in self.model.requests if "the lead for a part" in r["messages"][0]["content"])
+        names = {t["function"]["name"] for t in first["tools"]}
+        self.assertLessEqual({"read_file", "delegate", "remember", "project_memory", "team_send"}, names)
+        self.assertFalse({"write_file", "run_command", "assign_lead", "open_project"} & names)
+        self.assertEqual(git(self.root, "status", "--porcelain"), "")  # its memory is not git's business
+        # what lands is remembered too, and a later chat starts with all of it
+        w = self.client(session=next(w["session"] for w in workers if w["title"] == "write a.txt"), since=0)
+        w.send("worker.land")
+        self.assertEqual(w.until(of("worker.status"))["data"]["state"], "landed")
+        (self.root / "a.txt").write_text("changed\n")
+        self.me.close()
+        self.me = self.client(new=True, root=str(self.root))
+        self.assign([], [reply("Nothing to do.")])
+        self.me.until(of("worker.status", state="working")) if not any(e["type"] == "worker.status" for e in self.me.events) else None
+        time.sleep(1)
+        system = self.model.requests[-1]["messages"][0]["content"]
+        self.assertIn("b needs a first", json.dumps([r["messages"][0]["content"] for r in self.model.requests[-4:]]))
+        self.assertTrue(any("a.txt (changed since)" in r["messages"][0]["content"] for r in self.model.requests[-4:]), system[-600:])
+
+    def test_what_a_lead_s_worker_asks_is_answered_in_the_chat_and_modes_reach_it(self):
+        self.assign([reply("ok"), reply("ok")], [reply("", [("delegate", {"agent": "fake", "task": "run git push"})]), reply("It is out."), reply("Pushed."), reply("x")])
+        asked = self.me.until(of("approval.request"), timeout=30)["data"]
+        self.assertEqual((asked["tool"], asked["worker"]["title"]), ("run_command", "Fake"))
+        late = self.client(session=self.me.hello["data"]["session"], since=0)
+        self.assertEqual(late.until(of("approval.request"))["data"]["id"], asked["id"])
+        self.me.send("approval.decision", id=asked["id"], decision="deny")
+        self.assertEqual(self.me.until(of("approval.decision", id=asked["id"]))["data"]["decision"], "denied")
+        self.me.until(of("team.report"), timeout=30)
+        self.me.send("mode.set", mode="read")
+        time.sleep(1)
+        self.assertEqual({r["mode"] for r in self.http("/v1/sessions", self.token)[1]["sessions"] if r["agent"]}, {"read"})
+
+    def test_a_lead_on_a_budget_goes_on_when_the_user_says_so_and_outlives_nothing_it_started(self):
+        self.settings(budget="3 turns")  # the lead's own turns count as well
+        part = lambda: reply("", [("delegate", {"agent": "fake", "task": "recall"})])  # noqa: E731
+        self.assign([reply("Finished.")], [part(), reply("One is out."), part(), reply("Held back."), part(), reply("Out again."), reply("All done.")])
+        card = self.me.until(of("approval.request"), timeout=30)["data"]
+        time.sleep(1)
+        self.assertFalse(any(e["type"] == "team.report" for e in self.me.events))  # it is not done, and that is not said
+        self.me.send("approval.decision", id=card["id"], decision="approve")
+        self.assertEqual(self.me.until(of("team.report"), timeout=30)["data"]["messages"][0]["text"], "All done.")
+        lead = self.row("back-end")
+        self.me.send("session.delete", session=lead["session"])
+        time.sleep(1)
+        rows = self.http("/v1/sessions", self.token)[1]["sessions"]
+        self.assertEqual({r["parent"] for r in rows if r["agent"]}, {self.me.hello["data"]["session"]})
+
+    def test_the_user_starts_one_and_names_are_checked(self):
+        self.scripts([], [reply("Looked.")])
+        self.me.send("worker.start", lead="docs", task="look around")
+        said = self.me.until(of("worker.status"))["data"]
+        self.assertEqual((said["state"], said["agent"]), ("working", "lead"))
+        lead = self.client(session=said["session"], since=0)
+        self.assertEqual(lead.hello["data"]["agent"]["title"], "docs (lead)")
+        self.assertEqual(lead.until(of("message.final"))["data"]["text"], "Looked.")
+        lead.send("worker.land")
+        self.assertIn("changes nothing itself", lead.until(of("worker.status"))["data"]["text"])
+        for name, why in (("fake", "an agent's name"), ("icarus", "needs a name"), ("!!", "needs a name")):
+            self.me.send("worker.start", lead=name, task="x")
+            self.assertIn(why, self.me.until(of("worker.status", state="failed"))["data"]["text"])
+
     # ---- DAEX's own worker ----
     def own(self, task, *script, mode="auto", hands=("read", "write", "run"), **workers):
         cfg = daexconfig.load(self.config)
@@ -775,6 +934,41 @@ class WorkerTest(PortalBase):
         final = w.until(of("message.final"))["data"]
         self.assertIn("cut off before I finished", json.dumps(self.model.requests[-1]["messages"]))
         self.assertEqual((final["done"], final["reason"], final["changes"]["files"]), (False, "max_turns", ["half.txt"]))
+
+    @unittest.skipUnless(sandbox.available(), "there is no sandbox to be had here")
+    def test_scripts_go_ahead_in_the_sandbox_and_leaving_it_is_asked(self):
+        script = "python3 - <<'E'\nimport os\nopen('made.txt', 'w').write('x')\nopen(os.path.join(os.pardir, os.pardir, os.pardir, 'out.txt'), 'w')\nE"
+        run = lambda c, **more: reply("", [("run_command", {"command": c, **more})])  # noqa: E731
+        w = self.own("go", run(script), run(f"touch {self.root}/out.txt"), run(f"touch {self.root}/out.txt", outside=True), reply("Done."))
+        asked = [w.until(of("approval.request"))["data"]]  # a path outside, named: asked, though the sandbox would hold it
+        self.assertEqual(sum(e["type"] == "approval.request" for e in w.events), 1)
+        out = [e["data"] for e in w.events if e["type"] == "status"]
+        self.assertTrue(any("auto, in its sandbox: run" in e["text"] for e in out))
+        first = next(e["tool"]["output"] for e in out if e.get("tool"))
+        self.assertIn("Read-only file system", first)
+        self.assertIn("outside=true", first)
+        w.send("approval.decision", id=asked[0]["id"], decision="deny")
+        asked.append(w.until(of("approval.request"))["data"])
+        self.assertIn("outside its sandbox", asked[1]["summary"])
+        self.assertFalse((self.root / "out.txt").exists())
+        w.send("approval.decision", id=asked[1]["id"], decision="approve")
+        self.assertEqual(w.until(of("message.final"))["data"]["changes"]["files"], ["made.txt"])
+        self.assertTrue((self.root / "out.txt").exists())  # what the user approves runs as they saw it
+
+    @unittest.skipUnless(sandbox.available(), "there is no sandbox to be had here")
+    def test_another_agent_is_held_to_its_copy_where_its_folders_are_named(self):
+        keeps = Path(self.tmp.name) / "keeps"
+        keeps.mkdir()
+        cfg = daexconfig.load(self.config)
+        cfg["agents"]["fake"].update(writes=[str(keeps)], env={**cfg["agents"]["fake"]["env"], "FAKE_STATE": str(keeps / "s.json")})
+        daexconfig.save(cfg, self.config)
+        w, _ = self.worker("write ../../../out.txt", mode="auto")
+        time.sleep(2)
+        self.assertFalse((self.root / "out.txt").exists())
+        w.send("turn.control", action="stop")
+        two, _ = self.worker("write in.txt")
+        self.assertEqual(two.until(of("message.final"))["data"]["changes"]["files"], ["in.txt"])
+        self.assertTrue((keeps / "s.json").exists())
 
     def test_it_has_no_more_hands_than_setup_gave(self):
         self.assertIn("only given reading", self.own("go", hands=("read",))["text"])

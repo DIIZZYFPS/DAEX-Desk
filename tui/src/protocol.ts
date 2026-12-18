@@ -30,7 +30,7 @@ export interface Who { name: string; title: string; model?: string }
 /** an agent a task can be handed to */
 export interface AgentInfo { name: string; title: string; installed: boolean }
 /** a worker was started, or not; its work landed, or not */
-export interface WorkerStatus { session: string | null; agent: string; state: "working" | "failed" | "landed" | "paused"; text: string; task?: string; branch?: string }
+export interface WorkerStatus { session: string | null; agent: string; state: "working" | "failed" | "landed" | "paused" | "budget"; text: string; task?: string; branch?: string }
 /** what changes and commands do: refused, asked about, or only the risky ones asked about */
 export type Mode = "read" | "ask" | "auto"
 /** a question taken by the session, sent to everyone following it */
@@ -85,8 +85,9 @@ export type ClientEvent =
   | { type: "project.open"; data: { project: string | null } }
   | { type: "mode.set"; data: { mode: Mode } }
   | { type: "session.delete"; data: { session: string } }
-  | { type: "worker.start"; data: { agent: string; task: string; project?: string; mode?: Mode } }
+  | { type: "worker.start"; data: { agent?: string; lead?: string; task: string; project?: string; mode?: Mode } }
   | { type: "worker.land"; data: Record<string, never> }
+  | { type: "budget.set"; data: { limit?: string } }
   | { type: "team.open"; data: { open: boolean } }
   | { type: "team.say"; data: { to: string; text: string } }
   | { type: "device.decision"; data: { node: string; decision: "allow" | "deny"; approve?: boolean } }

@@ -720,7 +720,8 @@
             "worker.start",
             "worker.land",
             "team.open",
-            "team.say"
+            "team.say",
+            "budget.set"
           ]
         },
         "data": {
@@ -903,6 +904,22 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "budget.set"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/budget_set"
+              }
+            }
+          }
         }
       ]
     },
@@ -1080,7 +1097,7 @@
         },
         "tool": {
           "type": "string",
-          "description": "write_file, edit_file or run_command"
+          "description": "write_file, edit_file, run_command and so on; budget: the Portal itself asks whether this chat's agents may go on"
         },
         "summary": {
           "type": "string",
@@ -1436,12 +1453,15 @@
       "description": "Hand a task to another agent, in a session and a git worktree of its own. Needs the approve permission: the agent acts under its own settings. Answered with worker.status.",
       "type": "object",
       "required": [
-        "agent",
         "task"
       ],
       "properties": {
         "agent": {
           "type": "string"
+        },
+        "lead": {
+          "type": "string",
+          "description": "instead of an agent: the lead that is to have the task split up and done, by name"
         },
         "task": {
           "type": "string"
@@ -1461,7 +1481,7 @@
       }
     },
     "worker_status": {
-      "description": "About a worker (ADR-0003). On the session it was started from: working, with its session, or failed when it was not started. On its own: landed, or failed when its branch could not be brought into the project's (worker.land). paused: agents sent each other as many messages as workers.messages allows; the user's next words let them go on.",
+      "description": "About a worker (ADR-0003). On the session it was started from: working, with its session, or failed when it was not started. On its own: landed, or failed when its branch could not be brought into the project's (worker.land). paused: agents sent each other as many messages as workers.messages allows; the user's next words let them go on. budget: what the agents used, said to this connection, or on the record when it is nearly all.",
       "type": "object",
       "required": [
         "session",
@@ -1484,7 +1504,8 @@
             "working",
             "failed",
             "landed",
-            "paused"
+            "paused",
+            "budget"
           ]
         },
         "task": {
@@ -1661,6 +1682,16 @@
         "since": {
           "type": "integer",
           "description": "the last id seen on it; default: the latest 200"
+        }
+      }
+    },
+    "budget_set": {
+      "description": "How much the agents of this chat may use from now on (budget.py), before the user is asked by an approval.request whose tool is budget. Without a limit: ask how much they used. Needs the approve permission. Answered with worker.status, state budget.",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "string",
+          "description": "such as 2h, 20 turns, 500k tokens, $5, or several with commas; off: no limit"
         }
       }
     },

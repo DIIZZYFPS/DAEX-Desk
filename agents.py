@@ -16,6 +16,10 @@ need no configuration once installed; config.json's `agents` changes them or add
       "gemini":      {"enabled": false}
     }
 
+`writes` names the folders an agent keeps things of its own in (sign-in, history), such as
+["~/.mine"]: it then runs in a sandbox (sandbox.py) where it can change only those and its copy.
+None of the ones below has it set: a folder left out could cost you its sign-in.
+
 `modes` names the agent's own mode for each of DAEX's (gate.MODES), where it has one that
 fits; the others run in the mode it starts in, and what it asks goes through gate.py. Claude Code
 and Codex start in modes that judge for themselves, so here they are told to ask.
@@ -83,6 +87,7 @@ class AgentSpec:
     signin: list[str] = field(default_factory=list)  # what signs in to it
     keeps: str = ""  # a folder for notes of its own, outside the project: writing there is no change to it
     site: str = ""  # where the program it signs in with comes from
+    writes: list[str] | None = None  # the folders it keeps things in: named in the config, it runs in a sandbox with those
     builtin: bool = False  # this harness (agent_stdio.py), not a program of its own
     problem: str = ""  # why the built-in one cannot work
 
@@ -175,7 +180,7 @@ def load(cfg: dict | None = None) -> list[AgentSpec]:
                              problem=_unready(cfg) if builtin else "",
                              command=[str(c) for c in spec.get("command") or []], env=dict(spec.get("env") or {}),
                              modes=dict(spec.get("modes") or {}), model=str(spec.get("model") or ""),
-                             aliases=list(spec.get("aliases") or []), install=str(spec.get("install") or ""),
+                             aliases=list(spec.get("aliases") or []), writes=[str(w) for w in spec["writes"]] if isinstance(spec.get("writes"), list) else None, install=str(spec.get("install") or ""),
                              **({} if own.get("command") else {k: KNOWN.get(name, {})[k] for k in ("uses", "package", "size", "signin", "site", "keeps")
                                                               if k in KNOWN.get(name, {})})))
     return out

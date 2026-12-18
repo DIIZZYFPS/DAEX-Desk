@@ -53,7 +53,7 @@ NEEDS = {events.MESSAGE_USER: "chat", events.SESSION_NEW: "chat", events.TURN_CO
          events.PROJECT_OPEN: "chat", events.APPROVAL_DECISION: "approve",
          events.MODE_SET: "approve",  # auto mode approves ahead, so it needs the same
          # another agent acts under its own settings, which may ask nobody
-         events.WORKER_START: "approve", events.WORKER_LAND: "approve",
+         events.WORKER_START: "approve", events.WORKER_LAND: "approve", events.BUDGET_SET: "approve",
          events.TEAM_SAY: "chat"}  # and approve to speak to a worker (team.client_say)
 
 
@@ -255,6 +255,7 @@ class Portal:
         row, live = self.log.session(session_id), self.sessions.pop(session_id, None)
         if row is None:
             return
+        self.team.leaves(row)
         self.log.remove_session(session_id)  # gone from the list at once
         if live:
             row = live.row
@@ -271,8 +272,9 @@ class Portal:
 
     def listing(self) -> list[dict]:
         out = []
-        listed = projects.load()
-        for row in self.log.sessions():
+        listed, rows = projects.load(), self.log.sessions()
+        spending = self.team.spending(rows)
+        for row in rows:
             live = self.sessions.get(row.id)
             out.append({"session": row.id, "conversation": row.conversation, "surface": row.surface,
                         "root": row.root, "active": row.active, "title": row.title, "mode": row.mode,
@@ -284,6 +286,7 @@ class Portal:
                         # latest step, and the first approval it waits for
                         "busy": len(live.pending) if live else 0, "doing": live.doing if live else "",
                         "waiting": next((e["data"]["summary"] for e in self.log.pending_approvals(row.id)), ""),
+                        **spending.get(row.id, {}),
                         "followers": len(live.connections) if live else 0,
                         "last": self.log.last(f"session:{row.id}")})
         return out
@@ -390,6 +393,8 @@ class Portal:
             return self._later(self.team.client_start(session, connection, event["data"]))
         if event["type"] == events.WORKER_LAND:
             return self._later(self.team.client_land(session, connection))
+        if event["type"] == events.BUDGET_SET:
+            return self.team.client_budget(session, connection, event["data"])
         if event["type"] == events.TEAM_OPEN:
             return self.team.client_open(session, connection, event["data"])
         if event["type"] == events.TEAM_SAY:
@@ -399,6 +404,8 @@ class Portal:
         if event["type"] == events.MESSAGE_USER:
             self.team.heard(session)
         if event["type"] == events.APPROVAL_DECISION:  # one of its agents may be who asks
+            if self.team.decide_budget(connection, event["data"]):
+                return None
             session = self.team.asked_by(session, event["data"].get("id"))
         try:
             if event["type"] == events.MODE_SET:
@@ -531,6 +538,7 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
     watcher = asyncio.create_task(portal.watch_pairing())
     config_watcher = asyncio.create_task(portal.watch_config())
     rester = asyncio.create_task(portal.rest_idle())
+    counter = asyncio.create_task(portal.team.watch_budgets())
 
     def stop() -> None:
         loop.call_soon_threadsafe(lambda: done.done() or done.set_result(None))
@@ -555,4 +563,5 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
     watcher.cancel()
     config_watcher.cancel()
     rester.cancel()
+    counter.cancel()
     await portal.close()

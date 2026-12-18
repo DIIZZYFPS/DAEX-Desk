@@ -17,8 +17,9 @@ Protocol v1: JSON-RPC 2.0, one message per line, on its stdin and stdout.
     team_mcp.py's tools     portal.request, which the Portal answers (--talk)
 
 The agent uses its own tools, under its own settings: gate.py only sees what it asks leave for.
-It starts in a copy of the project (worktree.py), but nothing here confines it to that; when it
-acts without asking, that is said.
+It starts in a copy of the project (worktree.py), but nothing here confines it to that, unless the
+config names the folders it keeps things in (agents.NAME.writes): then it runs in a sandbox
+(sandbox.py). When it acts without asking, that is said.
 
 The agent's session id is kept in --state, so a worker started again goes on where it was.
 """
@@ -39,7 +40,9 @@ from pathlib import Path
 
 import agents
 import events
+import daexconfig
 import gate
+import sandbox
 import team_mcp
 import worktree
 
@@ -61,6 +64,11 @@ TALK = """
 (Other agents may be at work on the same project, each in its own copy. If your task depends on what one of \
 them does, the tools team and team_send of the MCP server daex-team show who they are and ask; otherwise \
 leave them be.)"""
+
+
+BOXED = """
+
+(You run in a sandbox: only this folder and /tmp can be written. .git cannot, so leave committing to DAEX.)"""
 
 
 class AgentGone(RuntimeError):
@@ -314,6 +322,7 @@ class Worker:
         self.modes: list[str] = []
         self.first_mode = ""
         self.mode_trouble = ""  # its mode is not the one DAEX wanted: said at each turn
+        self.no_box = ""  # why it is not in the sandbox the config asks for: said once
         self.model = ""
         self.turn: int | None = None
         self.turns = args.turns_from
@@ -330,6 +339,8 @@ class Worker:
         self.waiting: dict[str, dict] = {}
         self.door = Door(self.portal) if args.talk else None
         self.servers: list[dict] = []  # MCP servers the agent is to start: the team tools
+        self.box: sandbox.Box | None = None
+        self.cost = 0.0  # of its session so far, as it last said
         self.requests: dict[str, asyncio.Future] = {}  # of the Portal, until it replies
 
     async def portal(self, action: str, **data) -> str:
@@ -360,9 +371,24 @@ class Worker:
                 self.servers = await self.door.open()
             except OSError as exc:  # it works alone then
                 print(f"no team tools: {exc}", file=sys.stderr)
-        await self.acp.start(self.spec.command, self.args.cwd, self.spec.environment())
+        command = self.spec.command
+        if self.spec.writes is not None:
+            mode = str((daexconfig.load().get("workers") or {}).get("sandbox") or "auto")
+            try:
+                self.box = await asyncio.to_thread(sandbox.find, mode, self.args.cwd, self.args.project, self.spec.writes)
+            except RuntimeError as exc:
+                raise RpcError(str(exc)) from exc
+            if self.box:
+                await asyncio.to_thread(worktree.confine, self.box.copy)
+                command = [self.spec.which(command[0]) or command[0], *command[1:]]
+                self.box.reads = [Path(team_mcp.__file__).resolve().parent, *(Path(c).parent for c in command if os.path.isabs(c) and Path(c).is_file())]
+                command = self.box.wrap(command, self.args.cwd, network=True)
+            elif mode != "off":
+                self.no_box = f"{self.spec.title} is not held to its copy: {sandbox.why_not()}"
+        await self.acp.start(command, self.args.cwd, self.spec.environment())
         can = (await greet(self.acp)).get("agentCapabilities") or {}
         saved = self._saved()
+        self.cost = float(self._saved("cost") or 0) if saved else 0.0
         if saved:
             how = "session/resume" if "resume" in (can.get("sessionCapabilities") or {}) else "session/load" if can.get("loadSession") else ""
             self.quiet = True
@@ -386,7 +412,7 @@ class Worker:
             print(f"it would not start with the team tools: {exc}", file=sys.stderr)
             self.servers = []  # it works alone then
             opened = await self.acp.call("session/new", cwd=str(self.args.cwd), mcpServers=[])
-        self.id, self.started = str(opened.get("sessionId") or ""), False
+        self.id, self.started, self.cost = str(opened.get("sessionId") or ""), False, 0.0
         if not self.id:
             raise RpcError("it did not start a session")
         await self._settle(opened)
@@ -421,16 +447,16 @@ class Worker:
         if self.mode_trouble:
             self.mode_trouble = f"{self.spec.title} could not be put in its mode {wanted} ({self.mode_trouble}): it may act without asking"
 
-    def _saved(self) -> str:
+    def _saved(self, what: str = "acp") -> str:
         try:
-            return str(json.loads(self.args.state.read_text()).get("acp") or "")
+            return str(json.loads(self.args.state.read_text()).get(what) or "")
         except (OSError, ValueError, AttributeError):
             return ""
 
     def _save(self) -> None:
         self.args.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = self.args.state.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"agent": self.spec.name, "acp": self.id}))
+        tmp.write_text(json.dumps({"agent": self.spec.name, "acp": self.id, "cost": self.cost}))
         tmp.chmod(0o600)
         tmp.replace(self.args.state)
 
@@ -461,9 +487,21 @@ class Worker:
             if now:
                 done = sum(e.get("status") == "completed" for e in entries)
                 self.status("note", f"step {done + 1} of {len(entries)}: {now.get('content')}")
-        elif kind == "usage_update" and u.get("size"):
+        elif kind == "usage_update" and isinstance(u.get("cost"), dict) and u["cost"].get("currency", "USD") == "USD":
+            self.used(cost=u["cost"].get("amount"))
+        if kind == "usage_update" and u.get("size"):
             used, size = int(u.get("used") or 0), int(u["size"])
             self.status("context", f"{used} of {size} tokens", context={"tokens": used, "budget": size, "high": 1.0, "trims": 0})
+
+    def used(self, tokens=0, cost=None) -> None:
+        """For the chat's budget: what was used since it last said. Cost is told as the session's so far."""
+        try:
+            new = 0.0 if cost is None else float(cost) - self.cost if float(cost) >= self.cost else float(cost)
+            self.cost = self.cost if cost is None else float(cost)
+            if tokens or new:
+                self.emit(events.WORKER_USAGE, tokens=float(tokens), cost=new)
+        except (TypeError, ValueError):
+            pass
 
     def say_so_far(self) -> None:
         """What it said before a step is said on the way; only its last words are the reply."""
@@ -597,9 +635,12 @@ class Worker:
         self.stopping.clear()
         if self.mode_trouble:
             self.status("approval", self.mode_trouble)
+        if self.no_box:
+            self.status("approval", self.no_box)
+            self.no_box = ""
         self.status("thinking", "thinking")
         if not self.started:
-            prompt = BRIEF.format(project=self.args.project.name, branch=self.args.branch, task=prompt) + (TALK if self.servers else "")
+            prompt = BRIEF.format(project=self.args.project.name, branch=self.args.branch, task=prompt) + (TALK if self.servers else "") + (BOXED if self.box else "")
         if self.mode == "read":
             prompt += "\n\n(This session is read only: look, and answer in words. Changes and commands that make them are refused.)"
         running = asyncio.ensure_future(self.acp.call("session/prompt", sessionId=self.id, prompt=[{"type": "text", "text": prompt}]))
@@ -613,6 +654,10 @@ class Worker:
                     raise AgentGone("it did not stop when told to, so it was ended")
             result = running.result()
             self.started = True
+            if isinstance(u := result.get("usage"), dict):  # of this turn; what was read again from a cache is left out
+                number = lambda k: u[k] if isinstance(u.get(k), (int, float)) else 0  # noqa: E731
+                self.used(tokens=max(0, (number("totalTokens") or number("inputTokens") + number("outputTokens") + number("cachedReadTokens"))
+                                     - number("cachedReadTokens")))
             self._save()  # only now: many agents keep no session that nothing was asked in
             reason = str(result.get("stopReason") or "end_turn")
             if self.stopping.is_set():
@@ -725,6 +770,8 @@ class Worker:
             return 0
         finally:
             await self.acp.close()
+            if self.box:
+                self.box.close()
 
 
 def main() -> int:

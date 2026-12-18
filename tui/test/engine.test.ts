@@ -114,6 +114,64 @@ describe("approvals", () => {
     expect(h.text(h.step(0.5))).toContain("Also scripts, from the whole team, until the mode is switched.")
   })
 
+  test("one answer does for what the card lists, and for nothing else", () => {
+    const h = harness(CFG, [160, 60])
+    h.app.recall(null)
+    h.step(5)
+    const ask = (id: string, summary: string, more = {}) =>
+      h.app.onAgent({ type: "approval", id, tool: "run_command", summary, detail: "$ x", risk: "execute", expires: "", kinds: "commands that use the internet", worker: { session: `s_${id}`, name: `daex-${id}`, title: "DAEX" }, ...more })
+    ask("a", "run `curl x`")
+    expect(h.text(h.step(0.2))).not.toContain("Alt+R")
+    ask("b", "run `curl y`")
+    ask("c", "run `rm -rf z`", { kinds: undefined, risk: "sensitive" })
+    ask("d", "run `a very long one…`")
+    ask("e", "edit q.txt", { tool: "edit_file", kinds: "changes to project files" })
+    const s = h.text(h.step(0.2))
+    expect(s).toContain("The same from one more, and 3 other requests after this:")
+    expect(s).toContain("DAEX: run `curl y`")
+    expect(s).toContain("do all 2 listed")
+    ask("f", "run `curl late`") // not on the card yet when the key is pressed
+    h.key("r", { altKey: true })
+    expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual(["decide a yes", "decide b yes"])
+    h.key("r", { altKey: true })
+    expect(h.calls.filter((c) => c.startsWith("decide")).length).toBe(2)
+  })
+
+  test("a used-up budget asks in its own words, and cannot be allowed for always", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "approval", id: "b", tool: "budget", summary: "let your agents go on: they have used 2h of 2h", detail: "used so far: 2h", risk: "execute", expires: "" })
+    const s = h.text(h.step(0.2))
+    expect(s).toContain("THE BUDGET IS USED UP")
+    expect(s).toContain("go on")
+    expect(s).not.toContain("always allow")
+    h.key("a", { altKey: true })
+    expect(h.calls.some((c) => c.startsWith("decide"))).toBe(false)
+    h.key("y", { altKey: true })
+    expect(h.calls).toContain("decide b yes")
+  })
+
+  test("a lead's agents are listed under it, and /lead and /budget are sent on", () => {
+    const sent: string[] = []
+    const h = harness(CFG, [160, 60], undefined, undefined, undefined, undefined, undefined, {
+      openSession: () => {}, startLead: (lead, task) => sent.push(`${lead}: ${task}`), setBudget: (limit) => sent.push(`budget ${limit}`) })
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "ready", restored: 1, session: "s_1", project: "p", root: "/p", projects: [] })
+    const s = (id: string, title: string, more = {}) => ({ id, title, project: "p", active: Date.now(), busy: false, doing: "", waiting: "", ...more })
+    h.app.onSessions([s("s_3", "the tables", { agent: "daex", parent: "s_2", name: "daex-1", busy: true, doing: "reading" }), s("s_1", "the chat", { used: "2 turns", budget: "2 turns of 9 turns" }),
+      s("s_2", "the feature", { agent: "lead", role: "lead", parent: "s_1", name: "backend" })])
+    h.key("s", { altKey: true })
+    const rows = h.text(h.step(0.5)).split("\n"), at = (t: string) => rows.findIndex((r) => r.includes(t)), col = (t: string) => rows[at(t)]!.indexOf(t)
+    expect(at("the chat")).toBeLessThan(at("the feature"))
+    expect(at("the feature")).toBeLessThan(at("the tables"))
+    expect([col("the feature") - col("the chat"), col("the tables") - col("the feature")]).toEqual([2, 2])
+    h.key("s", { altKey: true })
+    for (const line of ["/lead backend build it all", "/budget 2h, 500k tokens", "/budget"]) (h.type(line), h.key("Enter"))
+    expect(sent).toEqual(["backend: build it all", "budget 2h, 500k tokens", "budget undefined"])
+  })
+
   test("on a Mac the card shows Option keys, and takes what they type", () => {
     const h = harness(CFG, undefined, undefined, undefined, undefined, undefined, undefined, { keys: { mac: true, symbols: true } })
     h.app.recall(null)

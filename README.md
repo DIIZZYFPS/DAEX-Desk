@@ -47,6 +47,8 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
 - `daexcli.py`, `bin/daex`: the `daex` command (`update`, `doctor`, `config`, the TUI)
 - `client.py`: the old single-endpoint client, kept for scripts; it uses `providers.py`
 - `tui/`: the terminal interface (Bun and OpenTUI); see `tui/README.md`
+- `sandbox.py`, `budget.py`, `leads.py`: what holds a worker to its copy, what agents may use, what leads
+  remember of a project
 - `portal/`: the agent as a service (ADR-0003) that the TUI and the phone connect to:
   `python -m portal serve`. Sessions several clients follow, an event log to catch up from,
   a local token for this machine and Tailscale device records for others; a device that
