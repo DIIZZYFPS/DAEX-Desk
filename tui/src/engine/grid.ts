@@ -29,6 +29,8 @@ export interface Cells {
   ch: Uint16Array
   fg: Uint32Array
   bg: Uint32Array
+  /** cells that are part of a link, which hosts underline */
+  lk: Uint16Array
 }
 
 export class Grid {
@@ -51,13 +53,15 @@ export class Grid {
   tc = new Uint16Array(0) // text glyph, 0 = none
   tf = new Uint32Array(0)
   tb = new Int32Array(0)
+  lk = new Uint16Array(0) // the link a text cell belongs to: its place in urls, from 1
+  private urls: string[] = []
   /** columns from `panel[0]` on have this background behind the art too: a side panel. Cleared each frame */
   panel: [x: number, bg: number] | null = null
   /** the art as last composed, blank under text: a text-only frame lays the words over it again */
   artCh = new Uint16Array(0)
   artFg = new Uint32Array(0)
   artValid = false
-  out: Cells = { w: 0, h: 0, ch: new Uint16Array(0), fg: new Uint32Array(0), bg: new Uint32Array(0) }
+  out: Cells = { w: 0, h: 0, ch: new Uint16Array(0), fg: new Uint32Array(0), bg: new Uint32Array(0), lk: new Uint16Array(0) }
 
   resize(w: number, h: number, aspect: number) {
     this.asp = clamp(aspect / 2, 0.7, 1.6)
@@ -82,7 +86,9 @@ export class Grid {
     this.tc = new Uint16Array(n)
     this.tf = new Uint32Array(n)
     this.tb = new Int32Array(n)
-    this.out = { w, h, ch: new Uint16Array(n), fg: new Uint32Array(n), bg: new Uint32Array(n) }
+    this.lk = new Uint16Array(n)
+    this.urls = []
+    this.out = { w, h, ch: new Uint16Array(n), fg: new Uint32Array(n), bg: new Uint32Array(n), lk: new Uint16Array(n) }
   }
 
   begin(dt: number) {
@@ -97,6 +103,8 @@ export class Grid {
     this.occ.fill(-9)
     this.tc.fill(0)
     this.tb.fill(NONE)
+    this.lk.fill(0)
+    this.urls = []
     this.mute.fill(0)
     const fade = 0.78 ** (dt * 60), pL = this.pL // per second, never per frame
     for (let i = 0; i < pL.length; i++)
@@ -136,6 +144,18 @@ export class Grid {
     this.tc[i] = cellCode(s.codePointAt(0) ?? 32)
     this.tf[i] = col
     this.tb[i] = bg
+    this.lk[i] = 0
+  }
+
+  /** the n cells of text from c on lead to an address; text drawn over them later does not */
+  link(c: number, r: number, n: number, url: string) {
+    if (r < 0 || r >= this.h) return
+    const id = this.urls.push(url)
+    for (let q = Math.max(0, c); q < Math.min(this.w, c + n); q++) this.lk[r * this.w + q] = id
+  }
+  linkAt(c: number, r: number): string | undefined {
+    const i = r * this.w + c
+    return c >= 0 && c < this.w && this.tc[i] ? this.urls[this.lk[i]! - 1] : undefined
   }
 
   str(c: number, r: number, s: string, col: number, bg = NONE) {
@@ -182,6 +202,8 @@ export class Grid {
     this.panel = null
     this.tc.fill(0)
     this.tb.fill(NONE)
+    this.lk.fill(0)
+    this.urls = []
   }
   /** the words over the art as last composed; cheap, and it sends only what the words changed */
   composeText(): Cells {
@@ -191,6 +213,7 @@ export class Grid {
       out.bg[i] = k && tb[i]! >= 0 ? tb[i]! : i % w >= px ? pb : VOID
       out.ch[i] = k || artCh[i]!
       out.fg[i] = k ? tf[i]! : artFg[i]!
+      out.lk[i] = k ? this.lk[i]! : 0
     }
     return out
   }
@@ -202,6 +225,7 @@ export class Grid {
       for (let q = Math.max(0, x0); q < Math.min(w, x1); q++) {
         this.tc[r * w + q] = 0
         this.tb[r * w + q] = NONE
+        this.lk[r * w + q] = 0
         this.kill[r * w + q] = 1
       }
   }
@@ -216,6 +240,7 @@ export class Grid {
     for (let i = 0; i < n; i++) {
       const k = tc[i]!
       out.bg[i] = k && tb[i]! >= 0 ? tb[i]! : i % w >= px ? pb : VOID
+      out.lk[i] = k ? this.lk[i]! : 0
       if (k) {
         out.ch[i] = k
         out.fg[i] = tf[i]!

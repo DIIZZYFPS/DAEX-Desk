@@ -334,6 +334,42 @@ describe("sessions", () => {
     h.key("Enter")
     expect(h.calls.at(-1)).toBe("land")
   })
+  test("an agent's session leads back to its chat, which stays above it in the list while it works", () => {
+    const h = open(), agent = { agent: "antigravity", parent: "s_me" }
+    const list = (busy: boolean) => h.app.onSessions([one("s_w", "fix the gate", { ...agent, busy }), one("s_o", "older"), one("s_me", "something else")])
+    const visit = () => {
+      h.app.onAgent({ type: "ready", restored: 0, session: "s_w", parent: "s_me", clear: true, replay: true, project: "p", root: "/tmp/p", projects: [], who: { name: "antigravity", title: "Antigravity" } })
+      h.app.onAgent({ type: "asked", text: "fix the gate" })
+      h.app.onAgent({ type: "caughtUp", busy: false })
+    }
+    h.key("b", { altKey: true }) // his own chat: nowhere to go
+    expect(h.calls).toEqual([])
+    list(true)
+    h.key("s", { altKey: true })
+    h.key("Enter") // the agent
+    expect(h.calls.at(-1)).toBe("session s_w")
+    visit()
+    const s = h.text(h.step(0.4)), row = (t: string) => s.split("\n").findIndex((l) => l.slice(118).includes(t))
+    expect(row("something else")).toBeGreaterThan(row("Active")) // idle itself, yet with its agent
+    expect(row("fix the gate")).toBe(row("something else") + 2)
+    expect(row("Earlier")).toBeGreaterThan(row("fix the gate"))
+    expect(s).toContain("← something else  Alt+B")
+    const back = () => expect(h.calls.at(-1)).toBe("session s_me")
+    h.key("b", { altKey: true }), back()
+    visit(), h.step(0.2), h.calls.push("-"), h.key("Escape"), back()
+    visit(), h.step(0.2), h.calls.push("-"), h.type("/back"), h.key("Enter"), back()
+    visit(), h.step(0.2), h.calls.push("-"), h.key("s", { altKey: true }), h.key("s", { altKey: true }), h.key("Enter")
+    if (h.calls.at(-1) === "-") h.key("s", { altKey: true }), h.key("Enter") // it was open: that hid it
+    back()
+    visit()
+    const rows = h.text(h.step(0.2)).split("\n"), y = rows.findIndex((l) => l.includes("← something else"))
+    h.calls.push("-"), h.app.click(rows[y]!.indexOf("←") + 3, y), back()
+    visit()
+    h.app.onSessions([one("s_w", "fix the gate", agent)]) // the chat was erased
+    h.calls.push("-"), h.key("b", { altKey: true })
+    expect(h.calls.at(-1)).toBe("-")
+    expect(h.text(h.step(0.2))).toContain("is gone")
+  })
   test("many sessions scroll with the choice, on a small window too, and Esc gives the keys back", () => {
     const h = open([80, 24])
     h.app.onSessions(Array.from({ length: 60 }, (_, i) => one(`s_${i}`, `task number ${i}.`)))
@@ -578,7 +614,7 @@ describe("chat", () => {
     h.step(0.05)
     expect(h.app.state.draw).toBe(1) // no intro to draw over the link
     const same = (a: { ch: Uint16Array; fg: Uint32Array }, b: { ch: Uint16Array; fg: Uint32Array }) => a.ch.every((c, i) => c === b.ch[i] && a.fg[i] === b.fg[i])
-    const copy = (o: { ch: Uint16Array; fg: Uint32Array; w: number; h: number; bg: Uint32Array }) => ({ ...o, ch: o.ch.slice(), fg: o.fg.slice() })
+    const copy = (o: { ch: Uint16Array; fg: Uint32Array; w: number; h: number; bg: Uint32Array; lk: Uint16Array }) => ({ ...o, ch: o.ch.slice(), fg: o.fg.slice() })
     h.step(3)
     const a = copy(h.step(0.05)), b = h.step(2.1) // two seconds on, cursor blink in step
     expect(same(a, b) || a.ch.filter((c, i) => c !== b.ch[i]).length <= 3).toBe(true) // the cursor, and a dot settling

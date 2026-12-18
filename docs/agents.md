@@ -5,6 +5,7 @@ followed, steered and stopped the same way, and goes on when the window closes.
 
     /agent antigravity fix the failing test in tests/test_gate.py     start one, on the open project
     Alt+S                                                             see what each is doing; Enter opens one
+    Alt+B                                                             in its session: back to the chat it came from
     /land                                                             in its session: bring its work into your branch
 
 ## Letting Icarus hand it out

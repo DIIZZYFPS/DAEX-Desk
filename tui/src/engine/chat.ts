@@ -2,6 +2,7 @@
 import type { Layout } from "./art"
 import type { Grid } from "./grid"
 import type { LineEditor } from "./input"
+import { hold, type Span } from "./links"
 import { clamp, hex, plural, shade, wrap } from "./util"
 import TOKENS from "../../../design/tokens.json"
 
@@ -35,25 +36,30 @@ const plain = (s: string) =>
     .trim()
 
 /** a reply as prose for the full-width chat: headings, hanging list items, indented code */
-function prose(text: string, width: number, accent: number): [string, number][] {
-  const rows: [string, number][] = []
+function prose(text: string, width: number, accent: number): [string, number, Span[]?][] {
+  const rows: [string, number, Span[]?][] = []
   let code = false
-  for (const line of text.split("\n")) {
-    if (/^\s*```/.test(line)) {
+  for (const whole of text.split("\n")) {
+    if (/^\s*```/.test(whole)) {
       code = !code
       continue
     }
-    if (code) wrap(line, width - 2).forEach((q) => rows.push(["  " + q, TOOL]))
+    const [line, show] = hold(whole, !code)
+    const add = (lead: string, q: string, col: number) => {
+      const [s, links] = show(q)
+      rows.push([lead + s, col, links.map(([c, n, url]) => [c + lead.length, n, url])])
+    }
+    if (code) wrap(line, width - 2).forEach((q) => add("  ", q, TOOL))
     else if (/^#{1,6}\s/.test(line)) {
       if (rows.length && rows.at(-1)![0]) rows.push(["", 0])
-      wrap(line.replace(/^#+\s+/, "").replace(/\*\*|__|`/g, ""), width).forEach((q) => rows.push([q, accent]))
+      wrap(line.replace(/^#+\s+/, "").replace(/\*\*|__|`/g, ""), width).forEach((q) => add("", q, accent))
     } else {
       const t = line.replace(/\*\*|__|`/g, ""), bullet = /^\s*([-*•]|\d+[.)])\s+/.exec(t)
       if (bullet) {
         // a list item hangs under its own text, not under its mark
         const pad = " ".repeat(bullet[0].length)
-        wrap(t.slice(bullet[0].length), width - pad.length).forEach((q, j) => rows.push([(j ? pad : bullet[0]) + q, WHITE]))
-      } else wrap(t, width).forEach((q) => rows.push([q, WHITE]))
+        wrap(t.slice(bullet[0].length), width - pad.length).forEach((q, j) => add(j ? pad : bullet[0], q, WHITE))
+      } else wrap(t, width).forEach((q) => add("", q, WHITE))
     }
   }
   while (rows.length && !rows.at(-1)![0]) rows.pop()
@@ -63,6 +69,7 @@ function prose(text: string, width: number, accent: number): [string, number][] 
 interface Row {
   who?: string
   s?: string
+  links?: Span[]
   me?: boolean
   dim?: boolean
   meta?: string
@@ -93,6 +100,7 @@ const took = (s: number) => (s < 60 ? `${Math.max(1, Math.round(s))}s` : `${(s /
 
 interface FRow {
   s?: string
+  links?: Span[]
   col?: number
   block?: boolean // your message: a raised block with a bar
   tool?: string // a step, with its icon
@@ -100,6 +108,8 @@ interface FRow {
   spin?: boolean
   at?: number
 }
+
+const underline = (G: Grid, x: number, y: number, links?: Span[]) => links?.forEach(([c, n, url]) => G.link(x + c, y, n, url))
 
 export class Chat {
   log: Entry[] = []
@@ -192,7 +202,8 @@ export class Chat {
     if (this.raw)
       this.log.forEach((m) => {
         const p = m.k === "say" ? m.text : m.k === "tool" ? "$ " + m.raw : `(${m.text})`
-        wrap(p, body).forEach((q, i) => L.push({ who: i ? "" : m.who, s: q, me: m.who === "you", dim: m.k !== "say" }))
+        const [text, show] = hold(p, false)
+        wrap(text, body).map(show).forEach(([s, links], i) => L.push({ who: i ? "" : m.who, s, links, me: m.who === "you", dim: m.k !== "say" }))
         L.push({})
       })
     else {
@@ -209,9 +220,9 @@ export class Chat {
           L.push({ meta: [m.text, ...bits].join("   "), open: i })
           return
         }
-        const all = wrap(m.k === "say" && m.who !== "you" ? plain(m.text) : m.text, body)
+        const his = m.who !== "you", [text, show] = hold(m.text, his), all = wrap(his ? plain(text) : text, body).map(show)
         const room = i === latest || m.who === "you" ? LATEST_LINES : OLDER_LINES, cut = all.length > room
-        ;(cut ? all.slice(0, room) : all).forEach((q, k) => L.push({ who: k || same ? "" : m.who, s: q, me: m.who === "you" }))
+        ;(cut ? all.slice(0, room) : all).forEach(([s, links], k) => L.push({ who: k || same ? "" : m.who, s, links, me: m.who === "you" }))
         if (cut) bits.push(`${all.length - room} more lines`)
         if (cut && i === latest) this.lastCut = i
         if (steps) bits.push(plural(steps, "step"))
@@ -229,7 +240,7 @@ export class Chat {
     for (const q of L) {
       if (y > 2 && y < bot) {
         if (q.who) G.str(x, y, q.me ? q.who : this.label, q.me ? DIM : accent)
-        if (q.s) G.str(x + 10, y, q.s, q.me ? SOFT : q.dim ? DIM : WHITE)
+        if (q.s) G.str(x + 10, y, q.s, q.me ? SOFT : q.dim ? DIM : WHITE), underline(G, x + 10, y, q.links)
         if (q.meta) {
           const s = q.meta.slice(0, body), at = q.open!
           G.str(x + 10, y, s, this.trace && this.sel === at ? accent : META)
@@ -268,7 +279,8 @@ export class Chat {
       if (m.k === "say" && m.who === "you") {
         if (rows.length) rows.push({})
         rows.push({ block: true, at: i })
-        wrap(m.text, TW).forEach((q) => rows.push({ block: true, s: q, at: i }))
+        const [text, show] = hold(m.text, false)
+        wrap(text, TW).map(show).forEach(([s, links]) => rows.push({ block: true, s, links, at: i }))
         rows.push({ block: true, at: i })
         steps = 0
       } else if (m.k === "tool") {
@@ -276,7 +288,7 @@ export class Chat {
         rows.push({ s: m.text, tool: icon(m.raw), at: i })
       } else if (m.k === "say") {
         rows.push({})
-        prose(m.text, TW, accent).forEach(([q, col]) => rows.push({ s: q, col }))
+        prose(m.text, TW, accent).forEach(([s, col, links]) => rows.push({ s, col, links }))
         rows.push({})
         const foot: [string, number][] = [["▣ ", accent], [this.name, accent]]
         if (o.model) foot.push([` · ${o.model}`, DIM])
@@ -287,7 +299,8 @@ export class Chat {
         steps = 0
       } else {
         rows.push({})
-        rows.push({ s: m.text, col: META, at: i })
+        const [text, show] = hold(m.text), [s, links] = show(text)
+        rows.push({ s, links, col: META, at: i })
       }
     })
     if (o.busy) rows.push({}, { spin: true })
@@ -306,7 +319,7 @@ export class Chat {
         if (q.block) {
           G.fill(X, X + CW, y, RAISED)
           G.chr(X, y, "┃", accent, RAISED)
-          if (q.s) G.str(X + 3, y, q.s, WHITE, RAISED)
+          if (q.s) G.str(X + 3, y, q.s, WHITE, RAISED), underline(G, X + 3, y, q.links)
           const at = q.at!
           if (q.s) o.hits.push([X, y, CW, () => this.openTrace(at)])
         } else if (q.tool) {
@@ -323,7 +336,7 @@ export class Chat {
           // the steps are listed above it as they come: this only says he is still at it
           G.chr(X + 3, y, "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[((o.t * 12) | 0) % 10]!, accent)
           G.str(X + 5, y, "thinking", DIM)
-        } else if (q.s) G.str(X + 3, y, q.s, q.col ?? WHITE)
+        } else if (q.s) G.str(X + 3, y, q.s, q.col ?? WHITE), underline(G, X + 3, y, q.links)
       }
       y++
     }
@@ -362,17 +375,21 @@ export class Chat {
     const { w, h } = G
     const X = this.full ? 4 : R.behind ? Math.max(2, w < 110 ? 2 : R.chat!.x + R.chat!.w + 4) : R.x + 2, W2 = w - X - 4
     G.clearRect(X - 2, 2, w, h)
-    const rows: [string, number][] = []
+    const rows: [string, number, Span[]?][] = []
+    const add = (text: string, width: number, col: number, lead = "") => {
+      const [held, show] = hold(text, false) // unfiltered: markdown stays as it was written
+      wrap(held, width).map(show).forEach(([s, links]) => rows.push([lead + s, col, links.map(([c, n, url]) => [c + lead.length, n, url])]))
+    }
     let start = 0
     this.log.forEach((m, i) => {
       if (i === this.sel) start = rows.length
       if (m.k === "say") {
         rows.push([m.who === "you" ? m.who : this.name.toUpperCase(), m.who === "you" ? DIM : accent])
-        wrap(m.text, W2 - 2).forEach((q) => rows.push([q, m.who === "you" ? SOFT : WHITE]))
+        add(m.text, W2 - 2, m.who === "you" ? SOFT : WHITE)
       } else if (m.k === "tool") {
-        wrap("$ " + m.raw, W2 - 2).forEach((q) => rows.push([q, TOOL]))
+        add("$ " + m.raw, W2 - 2, TOOL)
         const lines = m.out.split("\n"), shown = lines.slice(0, 12)
-        shown.forEach((q) => wrap(q, W2 - 4).forEach((z) => rows.push(["  " + z, HINT])))
+        shown.forEach((q) => add(q, W2 - 4, HINT, "  "))
         if (m.chars > m.out.length || lines.length > shown.length) rows.push([`  … ${m.chars} chars in all`, FAINT])
       } else rows.push([`(${m.text})`, DIM])
       rows.push(["", 0])
@@ -387,7 +404,10 @@ export class Chat {
     G.str(X + this.name.length + 2, 3, "everything, unfiltered", DIM)
     G.str(w - 16, 3, "Alt+T closes", DIM)
     const from = Math.max(0, rows.length - vis - this.dscroll)
-    rows.slice(from, from + vis).forEach((q, i) => G.str(X, top + i, q[0].slice(0, W2), q[1]))
+    rows.slice(from, from + vis).forEach((q, i) => {
+      G.str(X, top + i, q[0].slice(0, W2), q[1])
+      underline(G, X, top + i, q[2])
+    })
     if (most) G.str(X, h - 2, `line ${from + Math.min(vis, rows.length - from)} of ${rows.length}   PgUp PgDn`, FAINT)
   }
 }

@@ -18,7 +18,7 @@ export interface SessionInfo { id: string; title: string; project: string | null
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
-  | { type: "ready"; restored: number; budget?: number; model?: ModelInfo; project?: string | null; root?: string | null; projects?: { name: string; root: string }[]; mode?: Mode; session?: string; who?: Who; agents?: AgentInfo[]
+  | { type: "ready"; restored: number; budget?: number; model?: ModelInfo; project?: string | null; root?: string | null; projects?: { name: string; root: string }[]; mode?: Mode; session?: string; parent?: string; who?: Who; agents?: AgentInfo[]
       clear?: boolean // another session than the one shown
       replay?: boolean } // its past follows, up to caughtUp
   | { type: "caughtUp"; busy: boolean } // busy: it is still answering
@@ -69,6 +69,8 @@ export interface Env {
   land?(): void
   /** let a device that asked connect, or turn it away */
   decideDevice?(node: string, allow: boolean, approve?: boolean): void
+  /** open a web address in the browser, or put it on the clipboard where there is none. "": neither could be done */
+  openLink?(url: string): "opened" | "copied" | ""
   /** call for attention outside the window (the terminal bell); optional */
   bell?(): void
   /** the folder a new session starts with ("": none); default: the config's */
@@ -96,6 +98,7 @@ export interface Remembered {
 export const COMMANDS: { name: string; does: string; alias?: string }[] = [
   { name: "/new", does: "start another session; this one is kept" },
   { name: "/resume", does: "the sessions: go back, delete  (Alt+S)", alias: "/sessions" },
+  { name: "/back", does: "from an agent's session to the chat it came from  (Alt+B)" },
   { name: "/agent", does: "hand a task to another agent: /agent name task" },
   { name: "/land", does: "bring an agent's work into your branch" },
   { name: "/mode", does: "read only, ask first, or auto  (Shift+Tab)" },
@@ -142,7 +145,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   let replaying = false, past: string | null = null
   let pick = 0, picked = "" // the suggested command under the arrow, for the line it was chosen on
   // project: the one open in the conversation (null: none); undefined until the agent says
-  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; model?: ModelInfo; usage?: Usage; project?: string | null; root?: string | null; session?: string; projects: { name: string; root: string }[]; who?: Who; agents: AgentInfo[] } = {
+  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; model?: ModelInfo; usage?: Usage; project?: string | null; root?: string | null; session?: string; parent?: string; projects: { name: string; root: string }[]; who?: Who; agents: AgentInfo[] } = {
     state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8, projects: [], agents: [],
   }
   // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
@@ -233,7 +236,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     busy = started = false
     first = !id
     askedAt = agent.tokens = 0
-    agent.usage = agent.who = undefined
+    agent.usage = agent.who = agent.parent = undefined
     art.want.burn = 0
     mode = "ask"
     agent.session = id ?? undefined
@@ -244,6 +247,12 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const here = (s: SessionInfo) => s.id === agent.session
   const working = (s: SessionInfo) => s.busy || !!s.waiting
   const panelShown = () => focus || (panel && chat.side && !chat.trace)
+  /** the sessions with an agent at work in them or under them: a chat and its agents stay together */
+  function active(all: SessionInfo[]) {
+    const ids = new Set(all.map((s) => s.id)), top = (s: SessionInfo) => (s.parent && ids.has(s.parent) ? s.parent : s.id)
+    const at = new Set(all.filter(working).map(top))
+    return (s: SessionInfo) => at.has(top(s))
+  }
   /** what the panel lists: those at work first, whatever the order they were used in */
   function listed(): SessionInfo[] {
     const q = find.toLowerCase(), all = (sessions ?? []).filter((s) => `${s.title} ${s.project ?? ""} ${s.agent ?? ""}`.toLowerCase().includes(q))
@@ -252,7 +261,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       const ids = new Set(group.map((s) => s.id)), under = (s: SessionInfo) => !!s.parent && ids.has(s.parent)
       return group.filter((s) => !under(s)).flatMap((s) => [s, ...group.filter((c) => under(c) && c.parent === s.id)])
     }
-    return [...nested(all.filter(working)), ...nested(all.filter((s) => !working(s)))]
+    const on = active(all)
+    return [...nested(all.filter(on)), ...nested(all.filter((s) => !on(s)))]
   }
   function openPanel(filter = "") {
     if (!env.openSession) return say("Sessions come with the Portal.")
@@ -260,7 +270,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     find = filter
     sure = ""
     const all = listed()
-    sel = (all.find((s) => !here(s)) ?? all[0])?.id ?? "new"
+    sel = (all.find((s) => s.id === agent.parent) ?? all.find((s) => !here(s)) ?? all[0])?.id ?? "new" // from an agent: back, with Enter
   }
   function closePanel() {
     focus = false
@@ -279,6 +289,19 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const left = busy
     openSession(id === "new" ? null : id)
     if (left) say("The one you left is still working. Alt+S shows it.")
+  }
+  /** from an agent's session to the one it was started from */
+  function back() {
+    if (!agent.parent) return say("This is not an agent's session. Alt+S shows the others.")
+    if (sessions && !sessions.some((s) => s.id === agent.parent)) return say("The chat it was started from is gone. Alt+S shows the others.")
+    enter(agent.parent)
+  }
+  function drawBack(x: number, y: number, accent: number) {
+    if (!agent.parent || chat.trace) return
+    const t = sessions?.find((s) => s.id === agent.parent)?.title ?? "the chat it came from", s = `← ${t.length > 36 ? t.slice(0, 35) + "…" : t}`
+    G.str(x, y, s, accent)
+    G.str(x + s.length + 2, y, "Alt+B", DIM)
+    hits.push([x, y, s.length + 7, back])
   }
   function erase(id: string) {
     const s = sessions?.find((x) => x.id === id)
@@ -321,10 +344,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       G.fill(x0, w, y, PANEL)
       hits.push([x0, y, wide, () => {}]) // what is under it is not clicked through it
     }
-    const all = listed(), at = all.filter(working).length
+    const all = listed(), at = all.filter(active(all)).length, busyNow = all.filter(working).length
     const put = (y: number, s: string, col: number, bg = PANEL, dx = 0) => G.str(x + dx, y, s.slice(0, W - dx), col, bg)
     put(1, "SESSIONS", accent)
-    if (at) put(1, `${at} working`, DIM, PANEL, W - `${at} working`.length)
+    if (busyNow) put(1, `${busyNow} working`, DIM, PANEL, W - `${busyNow} working`.length)
     put(2, focus ? `› ${find}${art.t % 1.1 < 0.65 ? "▏" : ""}` : "Alt+S to choose", focus ? WHITE : FAINT)
     if (focus && !find) put(2, "type to find", HINT, PANEL, 4)
 
@@ -335,7 +358,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     all.forEach((s, i) => {
       if (i === 0 || i === at) gap(), head(i < at ? "Active" : "Earlier")
       const mark = s.waiting ? "◆" : s.busy ? "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[env.reduced ? 0 : ((art.t * 8) | 0) % 10]! : fresh.has(s.id) ? "●" : here(s) ? "▸" : " "
-      const dx = s.parent && all.slice(i < at ? 0 : at, i).some((p) => p.id === s.parent) ? 2 : 0, by = s.agent ? `${s.agent} · ` : ""
+      const dx = s.parent && all.some((p) => p.id === s.parent) ? 2 : 0, by = s.agent ? `${s.agent} · ` : ""
       rows.push({ id: s.id, draw: (y, bg) => (put(y, mark, s.waiting ? DANGER : accent, bg, dx), put(y, s.title, here(s) || (focus && sel === s.id) ? WHITE : SOFT, bg, dx + 2)) })
       rows.push({ id: s.id, draw: (y, bg) =>
         sure === s.id ? put(y, `${s.busy ? "Stop and erase" : "Erase"} it? Delete again`, DANGER, bg, dx + 2)
@@ -389,13 +412,14 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const { h } = G, accent = accentNow(), full = chat.full && !!R.chat
     if (!full) G.str(4, 1, name().toUpperCase(), accent)
     if (art.t - flash[1] < 3.5) G.str(R.chat ? R.chat.x + (full ? 3 : 2) : Math.max(4, (G.w >> 1) - 28), full ? h - 8 : h - 5, flash[0].slice(0, G.w - 8), DIM)
-    if (!R.chat) return drawHome()
+    if (!R.chat) return drawHome(), drawBack(4, 2, accent)
     chat.draw(G, R, {
       accent, t: art.t, busy, hits, editor, inputOn: !focus,
       hint: asking.length ? approvalHint() : busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder() || "anything"}`,
       status: status(), model: model(), name: name(), side: full && chat.side, lead: commandMark(accent),
       hands: modeLabel(),
     })
+    drawBack(full ? R.chat.x + 3 : 4, full ? 0 : 2, accent)
     if (full && chat.side && !chat.trace) drawSide(accent)
     if (!chat.trace) drawCommands(R.chat.x, full ? h - 8 : h - 4, accent)
     if (!chat.trace) drawApproval(R.chat.x, full ? h - 8 : h - 4, Math.min(R.chat.w, 76), accent)
@@ -654,6 +678,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         editor.take()
         return openPanel(s.split(/\s+/).slice(1).join(" "))
       }
+      if (cmd === "/back") return editor.take(), back()
       if (cmd === "/mode") {
         editor.take()
         const arg = s.split(/\s+/)[1]?.toLowerCase()
@@ -698,7 +723,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/help") {
         editor.take()
-        return say("Shift+Tab mode   Alt+S sessions   Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands")
+        return say("Shift+Tab mode   Alt+S sessions   Alt+B back from an agent   Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands")
       }
       return say(`${cmd} is not a command. Type / to see them.`)
     }
@@ -733,6 +758,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         return true
       }
       if (c === "t") chat.trace ? (chat.trace = false) : chat.openTrace()
+      else if (c === "b") back()
       else if (c === "f" && started) toggleView()
       else if (c === "l" && cfg) {
         cfg.look.space = cfg.look.space === "share" ? "crop" : "share"
@@ -748,6 +774,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (chat.trace) chat.trace = false
       else if (busy) env.stop()
       else if (editor.text) editor.set("")
+      else if (agent.parent) back()
       else started = false // an empty line: back to where it began, him whole and the prompt under him
       return true
     }
@@ -841,6 +868,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         if (ev.project !== undefined) (agent.project = ev.project), (agent.root = ev.root ?? null), (agent.projects = ev.projects ?? [])
         if (ev.mode) mode = ev.mode
         agent.who = ev.who
+        agent.parent = ev.parent || undefined
         if (ev.agents) agent.agents = ev.agents
         if (ev.session) agent.session = ev.session
         replaying = !!ev.replay
@@ -1033,6 +1061,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       editor.insert(s.replace(/\r\n?/g, "\n").replace(/\n+$/, "").replace(/\n/g, " "))
     },
     click: (c: number, y: number) => {
+      const url = G.linkAt(c, y)
+      if (url && env.openLink) {
+        const did = env.openLink(url)
+        return say(did === "opened" ? `Opening ${url}` : did ? `Copied: ${url}` : `It could not be opened from here: ${url}`)
+      }
       for (const [a, b, n, act] of [...hits].reverse())
         if (y === b && c >= a && c < a + n) {
           act()

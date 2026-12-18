@@ -91,9 +91,11 @@ export async function listSessions(start = false): Promise<SessionInfo[]> {
   })
   if (!r.ok) throw new Error(`the Portal answered ${r.status}`)
   const { sessions } = (await r.json()) as { sessions: any[] }
+  // one where nothing was asked is not worth listing, unless agents were started from it
+  const parents = new Set(sessions.map((s) => s.parent).filter(Boolean))
   return sessions
-    .filter((s) => (s.surface === TUI_HELLO.surface || s.agent) && s.title)
-    .map((s) => ({ id: s.session, title: s.title, project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? ""),
+    .filter((s) => ((s.surface === TUI_HELLO.surface || s.agent) && s.title) || parents.has(s.session))
+    .map((s) => ({ id: s.session, title: s.title || "untitled chat", project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? ""),
       ...(s.agent && { agent: String(s.agent), parent: String(s.parent ?? "") }) }))
 }
 

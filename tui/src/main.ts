@@ -6,7 +6,7 @@
 //     --still                    no motion                --stats   timing and output in a corner
 //
 // Ctrl+C stops an answer, or leaves when there is none. Ctrl+Q always leaves.
-import { FrameBufferRenderable, RGBA, createCliRenderer } from "@opentui/core"
+import { FrameBufferRenderable, RGBA, createCliRenderer, createTextAttributes } from "@opentui/core"
 import { LinkProbe } from "./probe"
 import { appendFileSync, readFileSync, statSync } from "node:fs"
 import { userInfo } from "node:os"
@@ -112,6 +112,17 @@ const app = createApp(
     },
     land: () => agent?.land(),
     decideDevice: (node, allow, approve) => agent?.decideDevice(node, allow, approve),
+    // only http(s) addresses get here (links.ts). They come from a model, so never through a shell
+    openLink: (url) => {
+      const open = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler", url] : ["xdg-open", url]
+      const screen = process.platform !== "linux" || process.env.DISPLAY || process.env.WAYLAND_DISPLAY
+      if (!L.remote && screen)
+        try {
+          Bun.spawn(open, { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref()
+          return "opened"
+        } catch {} // no opener here
+      return r.copyToClipboardOSC52(url) ? "copied" : "" // the clipboard where the terminal is
+    },
     // a request waits for you: the bell marks the tab or window in most terminals, even when another one is in front
     bell: () => {
       try {
@@ -303,6 +314,7 @@ const chr = (c: number) => glyphs.get(c) ?? (glyphs.set(c, String.fromCharCode(c
 // Every cell is written every frame: OpenTUI already sends only what changed, and a second
 // memory of the screen here goes stale when a resize meets a focus change. `seen` only counts
 // changes, to estimate what the frame costs on the wire.
+const UNDERLINE = createTextAttributes({ underline: true })
 let seen = { ch: new Uint16Array(0), fg: new Uint32Array(0) }
 let ms = 0, worst = 0, fps = 0, frames = 0, tFps = 0, bytesAvg = 0, focused = true, timer: Timer | null = null, stopped = false
 let stats = arg("--stats")
@@ -345,7 +357,7 @@ function paint(artDue = true) {
     for (let x = 0; x < W; x++) {
       const i = y * o.w + x, c = o.ch[i]!, f = o.fg[i]!
       if (c !== seen.ch[i] || (c !== 32 && f !== seen.fg[i])) changed++
-      b.setCell(x, y, chr(c), col(f), o.bg[i] === 0x030304 ? VOID : col(o.bg[i]!))
+      b.setCell(x, y, chr(c), col(f), o.bg[i] === 0x030304 ? VOID : col(o.bg[i]!), o.lk[i] ? UNDERLINE : 0)
     }
   seen.ch.set(o.ch)
   seen.fg.set(o.fg)
