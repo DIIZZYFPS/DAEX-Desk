@@ -537,6 +537,85 @@ class WorkerTest(PortalBase):
         self.me.send("session.delete", session=said["session"])
         self.assertEqual(late.until(of("approval.decision", id=again))["data"]["decision"], "cancelled")
 
+    def test_a_kind_is_allowed_for_the_team_until_the_mode_is_switched(self):
+        self.ask("hi", reply("Hello."))
+        one, _ = self.worker("run python3 -c 1", mode="auto")
+        two, _ = self.worker("run python3 -c 1", mode="auto")
+        asked = one.until(of("approval.request"))["data"]
+        self.assertEqual(asked["kinds"]["ids"], ["scripts"])
+        waits = two.until(of("approval.request"))["data"]["id"]
+        self.me.send("approval.decision", id=asked["id"], decision="approve", scope="team")
+        self.assertEqual(one.until(of("approval.decision"))["data"]["granted"]["scope"], "team")
+        self.assertEqual(two.until(of("approval.decision", id=waits))["data"]["decision"], "approved")  # it waited for the same
+        late, _ = self.worker("run python3 -c 1", mode="auto")  # one started afterwards
+        self.assertIn("It ran.", late.until(of("message.final"))["data"]["text"])
+        self.assertFalse(any(e["type"] == "approval.request" for e in late.events))
+        late.send("message.user", text="run git push")
+        self.assertNotIn("kinds", late.until(of("approval.request"))["data"])
+        late.send("turn.control", action="stop")
+        late.until(of("error"))
+        self.me.send("mode.set", mode="ask")  # takes it all back
+        late.until(of("session.mode", mode="ask"))
+        late.send("message.user", text="run python3 -c 1")
+        asked = late.until(lambda e: e["type"] == "approval.request" and "kinds" in e["data"])["data"]
+        late.send("approval.decision", id=asked["id"], decision="approve", scope="agent")
+        late.until(of("message.final"))
+        late.send("message.user", text="run python3 -c 1")
+        late.until(of("message.final"))
+        self.assertEqual(sum(e["type"] == "approval.request" for e in late.events), 2)  # its own now
+        one.send("message.user", text="run python3 -c 1")
+        one.until(lambda e: e["type"] == "approval.request" and e["data"]["id"] != asked["id"] and e["id"] > 0 and e["data"]["turn"] == 2)
+
+    def test_agents_follow_the_mode_of_their_chat_unless_given_their_own(self):
+        follows, _ = self.worker("ask-write a.txt")
+        alone, _ = self.worker("recall", mode="read")
+        follows.until(of("approval.request"))
+        alone.until(of("message.final"))
+        self.me.send("mode.set", mode="auto")
+        self.assertEqual(follows.until(of("message.final"))["data"]["changes"]["files"], ["a.txt"])  # the waiting one too
+        alone.send("message.user", text="recall")
+        self.assertIn("in mode look", alone.until(of("message.final"))["data"]["text"])
+        self.assertFalse(any(e["type"] == "session.mode" for e in alone.events))
+        alone.send("mode.set", mode="auto")  # the chat's: it follows from here on
+        alone.until(of("session.mode", mode="auto"))
+        self.me.send("mode.set", mode="ask")
+        alone.until(of("session.mode", mode="ask"))
+
+    def test_reading_a_page_goes_ahead_in_auto(self):
+        w, _ = self.worker("fetch https://93.184.216.34/paper", mode="auto")
+        self.assertIn("Read it.", w.until(of("message.final"))["data"]["text"])
+        self.assertFalse(any(e["type"] == "approval.request" for e in w.events))
+        w.send("message.user", text="fetch http://127.0.0.1:8795/v1/sessions")
+        self.assertEqual(w.until(of("approval.request"))["data"]["kinds"]["ids"], ["local"])
+
+    def test_why_one_could_not_finish_reaches_icarus(self):
+        delay, cut = reply("")
+        cut["choices"][0]["finish_reason"], cut["usage"]["completion_tokens"] = "length", 4096
+        look = reply("", [("list_dir", {})])
+        cfg = daexconfig.load(self.config)
+        cfg["agent"]["hands"] = ["read", "write", "run"]
+        daexconfig.save(cfg, self.config)
+        self.me.close()
+        self.me = self.client(root=str(self.root))
+        his = [reply("", [("delegate", {"agent": "daex", "task": "write the plan"})]), reply("It is on it."), reply("It could not.")]
+        its, model = [look, (delay, cut), (delay, cut), (delay, cut)], self.model
+
+        class Script(list):  # both ask the same model, in any order: each gets its own lines
+            def __bool__(self):
+                return True
+
+            def pop(self, _):
+                return (its if "your own copy of the project" in model.requests[-1]["messages"][0]["content"] else his).pop(0)
+        self.model.script = Script()
+        self.me.send("mode.set", mode="auto")
+        self.me.until(of("session.mode"))
+        self.me.send("message.user", text="go")
+        report = self.me.until(of("team.report"), timeout=30)["data"]["messages"][0]
+        self.assertEqual(report["kind"], "blocked")
+        self.assertIn("cut off at the most one reply may have", report["text"])
+        self.me.until(of("message.final", text="It could not."))
+        self.assertIn("cut off at the most", self.model.requests[-1]["messages"][-1]["content"])
+
     def test_a_decision_reaches_only_the_agents_of_its_own_chat(self):
         w, _ = self.worker("ask-write a.txt")
         asked = w.until(of("approval.request"))["data"]["id"]

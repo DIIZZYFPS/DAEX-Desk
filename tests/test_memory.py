@@ -60,7 +60,9 @@ class BudgetTest(unittest.TestCase):
     def test_a_small_context_leaves_room_for_the_reply(self):
         self.assertEqual(size_budget(8_192), 8_192 - 2_048 - 256)
         self.assertEqual(size_budget(8_192, wanted=32_000), 8_192 - 2_048 - 256)
-        self.assertEqual(size_budget(131_072, prefill_tps=50_000), 131_072 - 4_096 - 256)
+        self.assertEqual(size_budget(131_072, prefill_tps=50_000), 131_072 - 16_384 - 256)
+        self.assertEqual(size_budget(131_072, prefill_tps=50_000, reply=8_000), 131_072 - 8_000 - 256)  # maxOutput
+        self.assertEqual(size_budget(32_768, prefill_tps=50_000), 32_768 - 4_096 - 256)
 
     def test_caps_scale_down_below_the_measured_budget_only(self):
         self.assertEqual((tool_output_chars(16_000), page_chars(16_000)), (1_500, 8_000))

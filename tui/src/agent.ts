@@ -8,7 +8,7 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { configDir, readJson, stateDir, tilde } from "./config"
 import type { AgentEvent, Config, SessionInfo } from "./engine/app"
-import { decode, encode, toAgentEvent, TUI_HELLO, type ClientEvent, type Envelope, type Mode } from "./protocol"
+import { decode, encode, toAgentEvent, TUI_HELLO, type ClientEvent, type Envelope, type Mode, type Scope } from "./protocol"
 
 const MODULES = ["harness.py", "tools.py", "client.py", "daex.py", "events.py", "agent_stdio.py", "portal/__main__.py"]
 const RETRIES = [500, 1_000, 2_000, 4_000] // reconnecting after a drop, in ms
@@ -277,9 +277,9 @@ export class AgentConnector {
       this.ws?.send(encode({ type: "turn.control", data: { action: "stop", turn: this.current } }))
   }
   /** answer an approval request. A control event: it reaches the waiting turn at once */
-  decide(id: string, approve: boolean, always = false) {
+  decide(id: string, approve: boolean, always = false, scope?: Scope) {
     if (this.ready && this.ws?.readyState === WebSocket.OPEN)
-      this.ws.send(encode({ type: "approval.decision", data: { id, decision: approve ? "approve" : "deny", ...(always && { always }) } }))
+      this.ws.send(encode({ type: "approval.decision", data: { id, decision: approve ? "approve" : "deny", ...(always && { always }), ...(scope && { scope }) } }))
   }
   /** open one of the projects (by name; a folder from this machine), or none */
   openProject(name: string | null) {

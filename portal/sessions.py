@@ -85,6 +85,7 @@ class Session:
                 sys.executable, "-u", *self._command(),
                 "--session", self.row.id, "--conversation", self.row.conversation,
                 "--approvals", str(approvals_file()), "--mode", self.row.mode,
+                "--grants", ",".join(self.team.allowed(self)) if self.team else "",
                 "--turns-from", str(self.last_turn),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
@@ -146,6 +147,9 @@ class Session:
 
     def reply(self, request_id, text: str) -> None:
         self._write({"type": events.PORTAL_REPLY, "data": {"id": request_id, "text": text}})
+
+    def grant(self, kinds: list[str], by: str, connection: str | None) -> None:
+        self._write({"type": events.GRANTS_SET, "data": {"kinds": kinds, "by": by, "connection": connection}})
 
     def deliver(self, messages: list[dict]) -> None:
         self._write({"type": events.TEAM_DELIVER, "data": {"messages": messages}})
@@ -302,6 +306,8 @@ class Session:
         self.broadcast(logged)
         if self.team and self.row.agent and kind in (events.APPROVAL_REQUEST, events.APPROVAL_DECISION):
             self.team.approval(self, logged)
+        if self.team and kind == events.APPROVAL_DECISION and data.get("granted"):
+            self.team.grant(self, data)
         if self.team and kind in (events.MESSAGE_FINAL, events.ERROR):
             self.team.ended(self, logged)
 

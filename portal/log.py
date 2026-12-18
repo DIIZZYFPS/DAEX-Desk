@@ -30,6 +30,8 @@ class SessionRow:
     role: str = ""  # what it is for; every one is a "worker" until there are leads (ADR-0002)
     worktree: str = ""  # a worker's copy of the project, and the branch it is on
     branch: str = ""
+    own_mode: str = ""  # "1": an agent's, switched by hand, so it does not follow its chat's
+    grants: str = ""  # kinds of request the user allowed (gate.KINDS), comma-separated; "team:KIND" for its agents
 
 
 class Log:
@@ -58,7 +60,7 @@ class Log:
                                 (self._first_question(session_id), session_id))
         if "mode" not in have:
             self.db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'ask'")
-        for column in ("agent", "parent", "role", "worktree", "branch"):
+        for column in ("agent", "parent", "role", "worktree", "branch", "own_mode", "grants"):
             if column not in have:
                 self.db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         path.chmod(0o600)
@@ -68,10 +70,10 @@ class Log:
 
     # ---- sessions ----
     def add_session(self, row: SessionRow) -> None:
-        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (row.id, row.conversation, row.surface, row.root, row.memory,
                          row.created, row.active, row.title, row.mode,
-                         row.agent, row.parent, row.role, row.worktree, row.branch))
+                         row.agent, row.parent, row.role, row.worktree, row.branch, row.own_mode, row.grants))
 
     def remove_session(self, session_id: str) -> None:
         self.db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
@@ -96,6 +98,11 @@ class Log:
 
     def set_mode(self, session_id: str, mode: str) -> None:
         self.db.execute("UPDATE sessions SET mode = ? WHERE id = ?", (mode, session_id))
+
+    def set_allowed(self, row: SessionRow) -> None:
+        """How it asks: its mode, whether that is its own, and the kinds that need no asking."""
+        self.db.execute("UPDATE sessions SET mode = ?, own_mode = ?, grants = ? WHERE id = ?",
+                        (row.mode, row.own_mode, row.grants, row.id))
 
     def session(self, session_id: str) -> SessionRow | None:
         found = self.db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()

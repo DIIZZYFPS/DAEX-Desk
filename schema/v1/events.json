@@ -1108,6 +1108,27 @@
         },
         "worker": {
           "$ref": "#/$defs/asking_worker"
+        },
+        "kinds": {
+          "type": "object",
+          "required": [
+            "ids",
+            "label"
+          ],
+          "properties": {
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "gate.py's names for them"
+            },
+            "label": {
+              "type": "string",
+              "description": "the kinds in words, to offer or to say"
+            }
+          },
+          "description": "what kind of request this is, where an answer may cover all of that kind (approval.decision's scope); absent for what always asks"
         }
       }
     },
@@ -1135,6 +1156,13 @@
         "reason": {
           "type": "string",
           "description": "with deny: told to the agent"
+        },
+        "scope": {
+          "enum": [
+            "agent",
+            "team"
+          ],
+          "description": "with approve: also allow every request of these kinds, from this agent or from all the agents of its chat, until the mode is switched to read or ask"
         }
       }
     },
@@ -1180,6 +1208,34 @@
         },
         "worker": {
           "$ref": "#/$defs/asking_worker"
+        },
+        "granted": {
+          "type": "object",
+          "required": [
+            "scope",
+            "ids",
+            "label"
+          ],
+          "properties": {
+            "scope": {
+              "enum": [
+                "agent",
+                "team"
+              ]
+            },
+            "ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "gate.py's names for them"
+            },
+            "label": {
+              "type": "string",
+              "description": "the kinds in words, to offer or to say"
+            }
+          },
+          "description": "what else this answer allowed, until the mode is switched to read or ask"
         }
       }
     },
@@ -1328,7 +1384,7 @@
       }
     },
     "mode_set": {
-      "description": "Switch the session's permission mode, at once, even during a turn. read: changes and commands are refused; ask: each one asks; auto: the ones that look harmless go ahead and the rest ask. Needs the approve permission. The hands given in the config stay the limit.",
+      "description": "Switch the session's permission mode, at once, even during a turn. read: changes and commands are refused; ask: each one asks; auto: the ones that look harmless go ahead and the rest ask. Needs the approve permission. The hands given in the config stay the limit. In a chat, the agents started from it follow, except one that was given another mode in its own session.",
       "type": "object",
       "required": [
         "mode"

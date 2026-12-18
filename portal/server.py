@@ -401,6 +401,8 @@ class Portal:
         if event["type"] == events.APPROVAL_DECISION:  # one of its agents may be who asks
             session = self.team.asked_by(session, event["data"].get("id"))
         try:
+            if event["type"] == events.MODE_SET:
+                return await self.team.set_mode(session, connection, event)
             await session.send(connection, event)
         except ValueError as exc:  # a project that is not one of the user's
             connection.put(refusal("protocol", str(exc), session.stream))

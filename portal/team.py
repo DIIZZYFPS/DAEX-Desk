@@ -25,6 +25,7 @@ from pathlib import Path
 import agents
 import daexconfig
 import events
+import gate
 import worktree
 
 from .log import title_of
@@ -139,6 +140,51 @@ class Team:
         self.sent.pop(chat, None)
         self.paused.discard(chat)
 
+    # ---- what they may do without asking ----
+    def allowed(self, session: Session) -> list[str]:
+        """The kinds of request the user allowed this session, or all the agents of its chat."""
+        row = session.row
+        found = {g for g in row.grants.split(",") if g and not g.startswith("team:")}
+        if row.agent and not row.own_mode and (chat := self._session(row.parent)):
+            found |= {g.removeprefix("team:") for g in chat.row.grants.split(",") if g.startswith("team:")}
+        return sorted(found)
+
+    def grant(self, session: Session, data: dict) -> None:
+        """An approval that covers more than the one request (gate.granted): kept, and told to whom it is for."""
+        given, row = data["granted"], session.row
+        ids = [k for k in given.get("ids") or [] if k in gate.KINDS]
+        chat = self._session(row.parent) if row.agent and given.get("scope") == "team" else None
+        self._keep(session, ids if chat is None or row.own_mode else [])
+        if chat:
+            self._keep(chat, [f"team:{k}" for k in ids])
+        for s in [session, *(self.workers(chat) if chat else [])]:
+            if s.running:
+                s.grant(self.allowed(s), data.get("by"), data.get("connection"))
+
+    def _keep(self, session: Session, grants: list[str]) -> None:
+        session.row.grants = ",".join(sorted({g for g in session.row.grants.split(",") if g} | set(grants)))
+        self.portal.log.set_allowed(session.row)
+
+    async def set_mode(self, session: Session, connection: Connection, event: dict) -> None:
+        """The agents started from a chat follow its mode, until one is given another by hand. In
+        the modes that ask, what was allowed before is asked about again."""
+        mode, row = event["data"].get("mode"), session.row
+        if mode not in gate.MODES:
+            return await session.send(connection, event)  # it is refused there
+        chat = self._session(row.parent) if row.agent else None
+        row.own_mode = "1" if chat and chat.row.mode != mode else ""
+        follow = [] if row.agent else [w for w in self.workers(session) if not w.row.own_mode]
+        for s in (session, *follow):
+            s.row.mode = mode
+            if mode != "auto":
+                s.row.grants = ""
+            self.portal.log.set_allowed(s.row)
+        for s in (session, *follow):
+            if s.running or s is session:
+                if s.running:  # first, so that nothing is let through in between
+                    s.grant(self.allowed(s), connection.who, connection.id)
+                await s.send(connection, event)
+
     # ---- an agent that waits for the user ----
     def _asking(self, worker: Session, event: dict, parent: Session) -> dict:
         spec = agents.find(worker.row.agent)
@@ -223,8 +269,10 @@ class Team:
         try:
             copy = await asyncio.to_thread(worktree.create, Path(root), f"{spec.name}-{events.new_id('w')[2:]}",
                                            int(cfg["workers"].get("copyMB") or 0))
+            chat = self._session(session.row.parent) if session.row.agent else session
             row = new_row(portal.log, "worker", root, adopt=False, title=title_of(task), mode=mode, agent=spec.name,
                           parent=session.row.parent if session.row.agent else session.row.id, role="worker",
+                          own_mode="1" if chat and chat.row.mode != mode else "",
                           worktree=str(copy.path), branch=copy.branch)
             worker = portal.sessions[row.id] = Session(row, portal.settings(), {}, portal.log, self)
             await worker.start()
@@ -516,7 +564,7 @@ class Team:
             said = str((last or {}).get("data", {}).get("text") or (last or {}).get("data", {}).get("message") or "")
             held = next((a for a in self.asks.values() if a.asker is w and a.waiting and a.of is session), None)
             state = (f"waits for your answer (message_worker): {held.text}" if held else f"waits for the user to approve: {waits}" if waits else f"working: {w.doing or 'thinking'}" if w.pending
-                     else "has not answered yet" if not last else "done" if last["type"] == events.MESSAGE_FINAL else "did not finish")
+                     else "has not answered yet" if not last else "done" if last["type"] == events.MESSAGE_FINAL and last["data"].get("done") else "did not finish")
             lines.append(f"{name} ({w.row.title}): {state}")
             if wanted and said:
                 lines.append(f"Its last reply:\n{said}")
@@ -532,6 +580,9 @@ class Team:
         data, row = event["data"], session.row
         finished = event["type"] == events.MESSAGE_FINAL and bool(data.get("done"))
         text, kind = str(data.get("text") or data.get("message") or ""), "done" if finished else "blocked"
+        why = "" if finished else events.UNFINISHED.get(str(data.get("reason")), "")
+        if why and why not in text:
+            text = f"{why}\n\n{text}".strip()
         if not session.row.agent:
             reported = session.depths.pop(data.get("turn"), None) is not None
             root = session.from_team.pop(data.get("turn"), "")

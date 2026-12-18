@@ -80,7 +80,7 @@ try:
     import events
     import providers
     from daex import system_prompt
-    from harness import Agent, Memory, ToolCall, page_chars, reply_reserve, size_budget
+    from harness import Agent, Memory, ToolCall, REPLY_TOKENS, page_chars, reply_reserve, size_budget
     from memory_store import Store
     import gate
     from tools import HANDS, agent_tools
@@ -329,7 +329,7 @@ class Approvals:
                                "\n(under its own settings: it may not ask before it acts)")
         if tool.name == "land_worker" and session.root:
             request.detail = self._to_land(session.root, request.subject)
-        verdict, rule = self.policy.decide(request, root, session.mode, project)
+        verdict, rule = self.policy.decide(request, root, session.mode, project, session.grants)
         by_mode = bool(rule and rule.get("mode"))
         if verdict == "deny" and by_mode:
             session.emit(events.STATUS, turn=session.turn, kind="approval",
@@ -343,7 +343,7 @@ class Approvals:
                     "it another way; say what you wanted to do.")
         if verdict == "allow":
             session.emit(events.STATUS, turn=session.turn, kind="approval",
-                         text=f"{'auto' if by_mode else 'allowed by your rule'}: {request.summary}")
+                         text=f"{'auto' if by_mode else 'you allowed this kind' if rule.get('kinds') else 'allowed by your rule'}: {request.summary}")
             return None
 
         request_id = events.new_id("a")
@@ -355,7 +355,7 @@ class Approvals:
         session.emit(events.APPROVAL_REQUEST, events.SYSTEM, id=request_id, turn=session.turn,
                      tool=tool.name, summary=request.summary,
                      detail=request.detail + (f"\n(auto mode asks because {why})" if why else ""),
-                     risk=request.risk, project=project,
+                     risk=request.risk, project=project, **gate.offer(request, root),
                      expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
         try:
             slot["done"].wait(max(0.0, expires - time.time()))
@@ -372,7 +372,10 @@ class Approvals:
         reason = str(answer.get("reason") or "")[:500]
         if answer.get("decision") == "approve":
             rule = self.policy.remember(request, project, by) if answer.get("always") else None
-            self._decided(request_id, "approved", by, answer.get("connection"), bool(rule))
+            more = gate.granted(answer, request, root)
+            if more:
+                session.grants |= set(more["granted"]["ids"])
+            self._decided(request_id, "approved", by, answer.get("connection"), bool(rule), **more)
             return None
         self._decided(request_id, "denied", by, answer.get("connection"), reason=reason)
         said = f" They said: {reason}" if reason else ""
@@ -394,9 +397,9 @@ class Approvals:
             return self.waiting.pop(request_id, {}).get("answer")
 
     def _decided(self, request_id: str, decision: str, by: str, connection=None,
-                 always: bool = False, reason: str = "") -> None:
+                 always: bool = False, reason: str = "", **more) -> None:
         data = {"id": request_id, "turn": self.session.turn, "decision": decision, "by": by,
-                "connection": connection, "always": always}
+                "connection": connection, "always": always, **more}
         if reason:
             data["reason"] = reason
         actor = events.SYSTEM if by == "core" else events.USER
@@ -421,7 +424,7 @@ class Approvals:
         with self.lock:
             waiting = [(i, s) for i, s in self.waiting.items() if s["answer"] is None]
         for request_id, slot in waiting:
-            verdict, _ = self.policy.decide(slot["request"], slot["root"], self.session.mode, slot["project"])
+            verdict, _ = self.policy.decide(slot["request"], slot["root"], self.session.mode, slot["project"], self.session.grants)
             if verdict != "ask":
                 self.answer({"id": request_id, "decision": "approve" if verdict == "allow" else "deny",
                              "by": by, "connection": connection,
@@ -436,6 +439,8 @@ READ_ONLY_REFUSAL = (
 )
 
 PREFILL_SAMPLE_TOKENS = 512  # a request recomputing fewer tokens says little about speed
+REPLY_SAMPLE_TOKENS = 200  # nor does a shorter reply about writing
+REPLY_TIME_SHARE = 0.7  # of the provider's timeout, left for writing a reply
 
 
 class Session:
@@ -455,10 +460,12 @@ class Session:
         self.store = store
         self.n_ctx = n_ctx  # the model's context, if the server says
         self.prefill_tps: float | None = None  # measured; sizes an automatic budget
+        self.reply_tps = 0.0  # measured; how long a reply may be and still come within the timeout
         self.hands = {h for h in (args.hands or "read").split(",") if h in HANDS} | {"read"}
         self.worker = agents.find(args.agent) if args.agent else None  # DAEX's own worker; None: Icarus
         self.actor = {"kind": "worker", "name": self.worker.title} if self.worker else events.ICARUS
         self.mode = args.mode
+        self.grants = {k for k in args.grants.split(",") if k in gate.KINDS}
         self.fragment = fragment(surface, caps)
         self.approvals = Approvals(self, gate.Policy(args.approvals))
         self.web = None if self.worker or not args.team else web.Web(
@@ -471,7 +478,17 @@ class Session:
 
     @property
     def budget(self) -> int:
-        return size_budget(self.n_ctx, self.prefill_tps, wanted=self.args.budget or None)
+        return size_budget(self.n_ctx, self.prefill_tps, wanted=self.args.budget or None, reply=self.model.max_output)
+
+    @property
+    def reply_tokens(self) -> int:
+        """The most one reply may have: the config's maxOutput, or what the context has room for, if
+        the model writes that fast. A reply that takes longer than the timeout would be lost whole."""
+        wanted = self.model.max_output
+        room = reply_reserve(self.n_ctx, wanted) if self.n_ctx else wanted or REPLY_TOKENS
+        if wanted or room <= REPLY_TOKENS:
+            return room
+        return int(max(REPLY_TOKENS, min(room, self.reply_tps * self.model.timeout * REPLY_TIME_SHARE)))
 
     def temperature(self, model) -> float | None:
         """The configured temperature, for a model that takes one. Claude thinks by default,
@@ -480,8 +497,11 @@ class Session:
             return None
         return self.args.temperature
 
-    def _measure(self, reply) -> None:
-        """Follow the prefill speed, so an automatic budget keeps trims short."""
+    def _measure(self, reply, seconds: float = 0.0) -> None:
+        """Follow the prefill speed, so an automatic budget keeps trims short, and the writing speed."""
+        writing = seconds - reply.prefill_ms / 1000
+        if reply.completion_tokens >= REPLY_SAMPLE_TOKENS and writing > 0:
+            self.reply_tps = reply.completion_tokens / writing
         if reply.recomputed < PREFILL_SAMPLE_TOKENS or reply.prefill_ms <= 0:
             return
         # A request's fixed costs only ever make a sample slower than the model, so the
@@ -583,6 +603,11 @@ class Session:
         self.approvals.mode_changed(by, data.get("connection"))
         return None
 
+    def set_grants(self, data: dict) -> None:
+        """From the stdin thread: the kinds of request the user allows, now."""
+        self.grants = {k for k in data.get("kinds") or [] if k in gate.KINDS}
+        self.approvals.mode_changed(str(data.get("by") or "local"), data.get("connection"))
+
     def open_request(self, data: dict) -> None:
         """A client's project.open (the Portal checked it may): a listed folder, or none."""
         by = str(data.get("by") or "local")
@@ -601,9 +626,10 @@ class Session:
     def _make_agent(self) -> Agent:
         def send(messages, tools):
             self.emit(events.STATUS, turn=self.turn, kind="thinking", text="thinking")
+            began = time.monotonic()
             reply = self.model.chat(messages, tools, temperature=self.temperature(self.model),
-                                    max_tokens=reply_reserve(self.n_ctx) if self.n_ctx else 4096)
-            self._measure(reply)
+                                    max_tokens=self.reply_tokens)
+            self._measure(reply, time.monotonic() - began)
             memory = self.agent.memory
             tokens = reply.prompt_tokens + reply.completion_tokens
             self.emit(events.STATUS, turn=self.turn, kind="context",
@@ -739,7 +765,10 @@ class Session:
         finally:
             self.turn = None
         self.save()
-        self.emit(events.MESSAGE_FINAL, turn=turn, text="\n\n".join(t for t in (result.reply, said) if t), done=result.done,
+        answer, why = result.reply, "" if result.done else events.UNFINISHED.get(result.reason, "")
+        if why and (not answer or result.reason == "length"):  # the rest have a reply that stands by itself
+            answer = f"{answer}\n\n({why})" if answer else why
+        self.emit(events.MESSAGE_FINAL, turn=turn, text="\n\n".join(t for t in (answer, said) if t), done=result.done,
                   reason=result.reason, turns=result.turns, **({"changes": kept} if kept else {}))
 
     # ---- a worker's turn leaves files behind, whatever became of the turn ----
@@ -838,6 +867,10 @@ class Inbox:
             if refused:
                 self._reject("protocol", refused)
             return
+        if event["type"] == events.GRANTS_SET:
+            if self.session:
+                self.session.set_grants(data)
+            return
         what = data.get("action") if event["type"] == events.TURN_CONTROL else event["type"]
         self._reject("unsupported", f"{what} is not supported yet", data.get("turn"))
 
@@ -879,6 +912,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=gate.MODES, default="ask",
                         help="what changes and commands do: refused, asked about, or assessed")
     parser.add_argument("--approvals", type=Path, help="the approvals policy (gate.py)")
+    parser.add_argument("--grants", default="", help="kinds of request the user allowed already (gate.KINDS, comma-separated)")
     parser.add_argument("--projects", type=Path, help="the projects list (default: projects.py's)")
     parser.add_argument("--team", action="store_true",
                         help="offer the tools that hand work to other agents (the Portal runs them) and look things up on the web")

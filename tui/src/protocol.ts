@@ -45,7 +45,9 @@ export interface Status {
 export interface MessageFinal { turn: Turn; text: string; done: boolean; reason: string; turns: number }
 export type ErrorCode = "stopped" | "model" | "internal" | "protocol" | "unsupported" | "fatal" | "conflict"
 /** an action waiting for a person; the first approval.decision from any client wins */
-export interface ApprovalRequest { id: string; turn: Turn; tool: string; summary: string; detail: string; risk: "write" | "execute" | "sensitive"; project: string; expires: string; worker?: AskingWorker }
+export interface ApprovalRequest { id: string; turn: Turn; tool: string; summary: string; detail: string; risk: "write" | "execute" | "sensitive"; project: string; expires: string; worker?: AskingWorker; kinds?: { ids: string[]; label: string } }
+/** how far an approval goes beyond the one request: all of its kind, from this agent or every agent of the chat */
+export type Scope = "agent" | "team"
 /** set where an agent asks in the chat it was started from; its own session has the request itself */
 export interface AskingWorker { session: string; name: string; title: string }
 /** how a request ended, sent to every follower */
@@ -54,7 +56,7 @@ export interface SessionProject { project: string | null; root: string | null; b
 /** an unknown device on the tailnet asked to connect; this machine answers with device.decision */
 export interface DeviceRequest { node: string; login?: string | null; address: string; first?: string }
 export interface DeviceDecided { node: string; decision: "allowed" | "denied" | "gone"; by: string; may?: string[] }
-export interface ApprovalDecided { id: string; turn: Turn; decision: "approved" | "denied" | "expired" | "cancelled"; by: string; connection?: string | null; always?: boolean; reason?: string }
+export interface ApprovalDecided { id: string; turn: Turn; decision: "approved" | "denied" | "expired" | "cancelled"; by: string; connection?: string | null; always?: boolean; reason?: string; granted?: { scope: Scope; label: string } }
 export interface ErrorData { turn: Turn; code: ErrorCode; message: string }
 
 /** what this surface tells the core in its hello: plain text, no streaming, answers approvals */
@@ -79,7 +81,7 @@ export type ClientEvent =
   | { type: "message.user"; data: { text: string; ref?: number | string } }
   | { type: "turn.control"; data: { action: "stop" | "pause" | "resume"; turn?: number } }
   | { type: "session.new"; data: Record<string, never> }
-  | { type: "approval.decision"; data: { id: string; decision: "approve" | "deny"; always?: boolean; reason?: string } }
+  | { type: "approval.decision"; data: { id: string; decision: "approve" | "deny"; always?: boolean; scope?: Scope; reason?: string } }
   | { type: "project.open"; data: { project: string | null } }
   | { type: "mode.set"; data: { mode: Mode } }
   | { type: "session.delete"; data: { session: string } }
@@ -174,11 +176,11 @@ export function toAgentEvent(e: Envelope): Translated {
     }
     case "approval.request": {
       const r = d as ApprovalRequest
-      return { event: { type: "approval", id: r.id, tool: r.tool, summary: r.summary, detail: r.detail, risk: r.risk, expires: r.expires, ...(r.worker && { worker: r.worker }) } }
+      return { event: { type: "approval", id: r.id, tool: r.tool, summary: r.summary, detail: r.detail, risk: r.risk, expires: r.expires, ...(r.worker && { worker: r.worker }), ...(r.kinds?.label && { kinds: r.kinds.label }) } }
     }
     case "approval.decision": {
       const x = d as ApprovalDecided
-      return { event: { type: "decided", id: x.id, decision: x.decision, by: x.by, always: !!x.always } }
+      return { event: { type: "decided", id: x.id, decision: x.decision, by: x.by, always: !!x.always, ...(x.granted && { granted: x.granted }) } }
     }
     default:
       return { ignored: e.type }

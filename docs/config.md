@@ -86,7 +86,10 @@ wrote before) is read as version 2 and rewritten as it on the next save, or with
   summaries when the history is compacted, and `worker` does the work Icarus hands to DAEX's own
   worker (`null` for either: the main model). `embed` gives recall its
   vectors (`null`: keyword search only). `context` (0: ask the server) and `maxOutput` are
-  optional.
+  optional. `maxOutput` is the most tokens one reply may have, thinking included. Without it, that is an
+  eighth of the context, between 4,096 and 16,384 (less where the context is under 16k), and no
+  more than your model writes within 70% of `timeout`, by its measured speed. Claude gets
+  32,000 if it is not set, and a ChatGPT plan sets its own.
 - **agent**: `budget` is the history's token budget (0: sized from the model), `maxTurns` the
   steps per question, `orchestrate` whether Icarus leaves changes and commands to agents (`true`)
   or makes them himself too, `hands` what your model may do, as Icarus or as that worker (`read`, `write`, `run`; the last two ask first),

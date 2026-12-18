@@ -33,7 +33,8 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
   for an approval from the TUI or the phone, unless the policy in `~/.config/daex/approvals.json`
   allows or forbids it; `python -m portal approvals` lists who approved what. Each session has a
   mode, switched with Shift+Tab: read only, ask first (the default), or auto, where harmless
-  changes and commands go ahead and risky ones ask. Auto reads the command's text: a seat belt,
+  changes and commands, and reading public web pages, go ahead and risky ones ask. An answer can allow
+  all of a kind, for one agent or the whole team. Auto reads the command's text: a seat belt,
   not a sandbox
 - `daexconfig.py`, `schema/v1/config.json`: the one config, read by everything (the TUI reads
   the same file); version 1 configs are migrated

@@ -29,7 +29,7 @@ import urllib.request
 from dataclasses import dataclass, field
 
 import daexconfig
-from harness import Reply, ToolCall
+from harness import REPLY_TOKENS, Reply, ToolCall
 
 RETRY_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}
 RETRIES = 3  # after the first try, for a hosted server; a local one is tried twice
@@ -178,6 +178,7 @@ class OpenAIProvider(Provider):
         self.url = self.url.rstrip("/")
         # llama.cpp's chat templates want the reasoning back; hosted servers may refuse the field.
         self.send_reasoning = self.local if send_reasoning is None else send_reasoning
+        self._most = 0  # tokens a reply may have, learned from a server that refused more
 
     def _auth(self) -> dict:
         return {"Authorization": f"Bearer {self.key}"} if self.key else {}
@@ -192,7 +193,16 @@ class OpenAIProvider(Provider):
             body["temperature"] = temperature
         if tools:
             body["tools"] = tools
-        answer = self._request("POST", f"{self.url}/chat/completions", body, self._auth())
+        if self._most:
+            body["max_tokens"] = min(max_tokens, self._most)
+        try:
+            answer = self._request("POST", f"{self.url}/chat/completions", body, self._auth())
+        except ProviderError as exc:  # some models write less than others, and refuse to be asked for more
+            if exc.status not in (400, 422) or body["max_tokens"] <= REPLY_TOKENS or "token" not in str(exc).lower():
+                raise
+            body["max_tokens"] = REPLY_TOKENS
+            answer = self._request("POST", f"{self.url}/chat/completions", body, self._auth())
+            self._most = REPLY_TOKENS
         return self._reply(answer)
 
     def _outgoing(self, message: dict) -> dict:

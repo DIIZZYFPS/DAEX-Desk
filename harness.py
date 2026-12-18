@@ -55,6 +55,13 @@ FINAL_ANSWER = (
     "You are out of tool calls. Answer now from what you have read. Say which parts you "
     "could not check instead of guessing them."
 )
+CUT_OFF = (
+    "Your last reply was cut off: it reached {tokens}the most one reply may have, and thinking "
+    "counts too. No tool call in it was run. Do the next step in a smaller reply: think briefly, "
+    "and write a long file in parts, first creating it with only its first section, then adding "
+    "one section with each edit. If you were answering, answer in fewer words."
+)
+CUTS = 2  # replies in a row that may be cut off and tried again before the question is given up
 # Shares of the token budget.
 NOTES_SHARE = 0.2
 SUMMARY_SHARE = 0.1
@@ -74,14 +81,18 @@ SUMMARIZE = (
 
 # Sizing the budget from the model.
 DEFAULT_BUDGET = 16_000  # when the model's context is not known
-MAX_REPLY_TOKENS = 4_096
+REPLY_TOKENS = 4_096  # a reply, where the context has room for no more or nothing is known
+MAX_REPLY_TOKENS = 16_384  # and with a large context: a long file, with the thinking before it
 TRIM_STALL_SECONDS = 20.0  # what a trim may cost: it recomputes about `low` of the budget
 MIN_BUDGET = 2_000
 
 
-def reply_reserve(n_ctx: int) -> int:
-    """Tokens of the context kept free for the reply."""
-    return min(MAX_REPLY_TOKENS, n_ctx // 4)
+def reply_reserve(n_ctx: int, wanted: int = 0) -> int:
+    """Tokens of the context kept free for the reply: what the user `wanted` (maxOutput), up to
+    half the context, or a share of it."""
+    if wanted:
+        return max(1, min(wanted, n_ctx // 2))
+    return max(min(REPLY_TOKENS, n_ctx // 4), min(MAX_REPLY_TOKENS, n_ctx // 8))
 
 
 def size_budget(
@@ -90,6 +101,7 @@ def size_budget(
     wanted: int | None = None,
     low: float = 0.5,
     stall: float = TRIM_STALL_SECONDS,
+    reply: int = 0,
 ) -> int:
     """The token budget for a model with an `n_ctx` context and a `prefill_tps` prefill speed.
 
@@ -97,9 +109,9 @@ def size_budget(
     it is the largest that fits and whose trims stay under `stall` seconds: a trim rewrites
     the start of the prompt, so the server recomputes about `low` of the budget (THESIS.md
     3.5-3.6: a cache miss is what costs, about 1 s per 1k tokens on the GPU here, far more
-    on a CPU). Without a measured speed, DEFAULT_BUDGET.
+    on a CPU). Without a measured speed, DEFAULT_BUDGET. `reply`: the configured maxOutput.
     """
-    fits = n_ctx - reply_reserve(n_ctx) - 256 if n_ctx else None
+    fits = n_ctx - reply_reserve(n_ctx, reply) - 256 if n_ctx else None
     if wanted:
         budget = wanted
     elif prefill_tps:
@@ -458,7 +470,7 @@ def _is_recall(message: Message) -> bool:
 def _is_question(message: Message) -> bool:
     content = str(message.get("content") or "")
     return message["role"] == "user" and not content.startswith(
-        (RECALL_HEADER, MEMORY_HEADER, NOTES_HEADER, FINAL_ANSWER))
+        (RECALL_HEADER, MEMORY_HEADER, NOTES_HEADER, FINAL_ANSWER, CUT_OFF[:30]))
 
 
 def _describe(dropped: list[list[Message]], into: str | None, archived: bool) -> str:
@@ -620,6 +632,7 @@ class Agent:
         task_message = {"role": "user", "content": task}
         memory.messages.append(task_message)
         text = ""
+        cuts: list[Message] = []  # what was said about replies cut off, until one is whole
 
         for turn in range(1, self.max_turns + 1):
             # Read each step: a tool call (opening a project) may change the tools and prompt.
@@ -635,15 +648,27 @@ class Agent:
             try:
                 reply = self.send(request, schemas)
             except BaseException:  # a stop (KeyboardInterrupt) too
-                self._forget_unanswered(task_message, recalled)
+                self._forget_unanswered(task_message, recalled, cuts)
                 raise
             memory.calibrate(reply.prompt_tokens, request_chars)
             text = reply.content.strip()
 
-            # A cut-off reply may hold a half-written tool call, so none of it is kept or run.
+            # A cut-off reply may hold a half-written tool call, so none of those is kept or run.
+            # The model is told, or it would write the same again; after CUTS it would anyway.
             if reply.finish_reason == "length":
-                self._forget_unanswered(task_message, recalled)
-                return Result(text, turn, done=False, reason="length")
+                tried = sum(m["role"] == "user" for m in cuts)
+                if tried >= CUTS or turn == self.max_turns:
+                    self._forget_unanswered(task_message, recalled, cuts)
+                    return Result(text, turn, done=False, reason="length")
+                tokens = f"{reply.completion_tokens:,} tokens, " if reply.completion_tokens else ""
+                said = [{"role": "assistant", "content": reply.content}] if text else []
+                said.append({"role": "user", "content": CUT_OFF.format(tokens=tokens)})
+                memory.messages += said
+                cuts += said
+                if self.on_memory:
+                    self.on_memory(f"a reply was cut off{f' at {tokens[:-2]}' if tokens else ''}: trying again in smaller parts")
+                continue
+            cuts = []
 
             message: Message = {"role": "assistant", "content": reply.content}
             if reply.reasoning:
@@ -748,8 +773,11 @@ class Agent:
         self.memory.messages.append({"role": "assistant", "content": reply.content})
         return reply.content.strip()
 
-    def _forget_unanswered(self, task_message: Message, recalled: Message | None) -> None:
+    def _forget_unanswered(self, task_message: Message, recalled: Message | None,
+                           cuts: list[Message] = ()) -> None:
         messages = self.memory.messages
+        while messages and any(messages[-1] is m for m in cuts):
+            messages.pop()
         if messages and messages[-1] is task_message:
             messages.pop()
             if recalled is not None and messages and messages[-1] is recalled:

@@ -36,9 +36,10 @@ TEAM_SAY = "team.say"  # DAEX addition: the user says something on it, to one ag
 PORTAL_REQUEST = "portal.request"  # Icarus asks for something about workers (portal/team.py)
 PORTAL_REPLY = "portal.reply"
 TEAM_DELIVER = "team.deliver"  # reports from workers, which begin a turn
-INTERNAL = {PORTAL_REPLY, TEAM_DELIVER}
+GRANTS_SET = "grants.set"  # the kinds of request (gate.KINDS) the user allowed this session
+INTERNAL = {PORTAL_REPLY, TEAM_DELIVER, GRANTS_SET}
 # Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
-CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET, PORTAL_REPLY}
+CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET, PORTAL_REPLY, GRANTS_SET}
 CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW, PROJECT_OPEN,
                 DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND, TEAM_OPEN, TEAM_SAY}
 
@@ -59,6 +60,21 @@ DEVICE_REQUEST = "device.request"  # DAEX addition: an unknown device asked to c
 ICARUS = {"kind": "icarus", "name": "Icarus"}
 SYSTEM = {"kind": "system", "name": "core"}
 USER = {"kind": "user", "name": "user"}
+
+# Why a turn ended unfinished (message.final's reason), for whoever waits for its result. The last
+# three are ACP's words for the same things.
+_LENGTH = ("Its reply was cut off at the most one reply may have, even after it tried smaller parts. "
+           "Smaller tasks help, or a higher maxOutput for the model.")
+_STEPS = "It used all the steps it may take, and can be told to go on."
+UNFINISHED = {
+    "length": _LENGTH,
+    "max_turns": _STEPS,
+    "over_budget": "The conversation no longer fits its token budget. A new one starts afresh.",
+    "empty": "The model answered with nothing.",
+    "max_tokens": _LENGTH,
+    "max_turn_requests": _STEPS,
+    "refusal": "The model declined to go on.",
+}
 
 
 def new_id(prefix: str) -> str:

@@ -5,7 +5,7 @@
     plan            offers a plan to carry out, and ends its turn if that is refused
     die             its process ends               recall           says how many prompts it has had
     ask TO TEXT     team_send, to the end          note TO TEXT     likewise; "team" uses that tool
-    notes TO WORDS  a note of each word
+    notes TO WORDS  a note of each word            fetch URL        asks to read a page
 """
 
 import json
@@ -97,6 +97,10 @@ def prompt(id_, text):
             ok = leave(tool)
             update(sessionUpdate="tool_call_update", toolCallId=f"c{i}", status="completed" if ok else "failed")
             reply = "It ran." if ok else "It was not allowed."
+            break
+        elif word == "fetch":
+            ok = leave(call(f"c{i}", "fetch", f"Fetch {rest[0]}", raw={"url": rest[0], "prompt": "what it says"}))
+            reply = "Read it." if ok else "It was not allowed."
             break
         elif word == "slow":
             update(sessionUpdate="tool_call", **call("slow", "search", "a long search"))

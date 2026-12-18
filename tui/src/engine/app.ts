@@ -8,7 +8,7 @@ import { LineEditor, type Key } from "./input"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
 import { called, TeamChat, type Party, type TeamLine } from "./team"
 import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
-import type { AgentInfo, AskingWorker, Mode, ModelInfo, Usage, Who } from "../protocol"
+import type { AgentInfo, AskingWorker, Mode, ModelInfo, Scope, Usage, Who } from "../protocol"
 import TOKENS from "../../../design/tokens.json"
 
 export type { Config, Machine, Key, Entry }
@@ -40,8 +40,8 @@ export type AgentEvent =
   | { type: "stopped"; more?: boolean }
   | { type: "report"; from: { title: string; name: string; kind: string; text: string }[] } // agents he gave work to reported, and he is reading it
   | { type: "reset" }
-  | { type: "approval"; id: string; tool: string; summary: string; detail: string; risk: string; expires: string; worker?: AskingWorker } // it waits for you; worker: an agent started from here does
-  | { type: "decided"; id: string; decision: string; by: string; always: boolean } // how a request ended, wherever it was answered
+  | { type: "approval"; id: string; tool: string; summary: string; detail: string; risk: string; expires: string; worker?: AskingWorker; kinds?: string } // it waits for you; worker: an agent started from here does
+  | { type: "decided"; id: string; decision: string; by: string; always: boolean; granted?: { scope: Scope; label: string } } // how a request ended, wherever it was answered
   | { type: "down"; message: string } // the agent process is gone, or never started
 
 export interface Env {
@@ -57,7 +57,7 @@ export interface Env {
   ask(text: string): void
   stop(): void
   forget(): void
-  decide(id: string, approve: boolean, always?: boolean): void
+  decide(id: string, approve: boolean, always?: boolean, scope?: Scope): void
   /** open a project in the conversation, by name, or none */
   openProject?(name: string | null): void
   /** switch the permission mode; false when there is no session to switch it in */
@@ -161,7 +161,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
   // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
   // An approval (a change or a command), or a device asking to connect (id "device:<node>").
-  type Asking = { id: string; kind: "approval" | "device"; tool: string; summary: string; detail: string; risk: string; expires: number; node?: string; worker?: AskingWorker }
+  type Asking = { id: string; kind: "approval" | "device"; tool: string; summary: string; detail: string; risk: string; expires: number; node?: string; worker?: AskingWorker; kinds?: string }
   let asking: Asking[] = []
   let hits: Hit[] = [], last = env.now(), RS: { x: number; w: number; k: number } | null = null
   const look = () => (setup ? setup.cfg.look : cfg?.look) ?? { scheme: "ash", space: "share" as const, fall: 2, boxes: "focus" as const }
@@ -315,7 +315,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (!agent.who && !handsOut() && (!cfg || cfg.hands.length < 2)) return say("He was only given reading. /settings gives him changing files and running commands.")
     if (!env.setMode?.(to)) return say("Not connected yet: the mode was not switched.")
     const m = MODES.find((x) => x.id === to)!
-    say(`${m.name[0]!.toUpperCase() + m.name.slice(1)}: ${m.does}.`)
+    say(`${m.name[0]!.toUpperCase() + m.name.slice(1)}: ${m.does}.${agent.who || !members().length ? "" : " His agents follow."}`)
   }
   /** leave this session for another, or a new one; what is shown goes with it */
   function openSession(id: string | null) {
@@ -606,6 +606,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
    * change itself, and the keys, which are also buttons. It stays until the request is settled,
    * here or anywhere else, and its border breathes so it reads as waiting, not as history.
    */
+  const ofTeam = (q: Asking) => !!q.worker || !!agent.parent
   function drawApproval(x: number, bottom: number, W: number, accent: number) {
     const q = asking[0]
     if (!q || W < 30) return
@@ -618,7 +619,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const room = clamp(G.h - 14, 2, q.risk === "sensitive" ? 4 : 8)
     const shown = lines.slice(0, room), more = lines.length - shown.length
     // border, summary, blank, the change, its "more" line, blank, keys, border
-    const top = bottom - (shown.length + (more > 0 ? 1 : 0) + 6) + 1, y1 = bottom
+    const all = q.kinds ? 2 : 0 // the same kind again: what it is, and the keys that allow it
+    const top = bottom - (shown.length + (more > 0 ? 1 : 0) + 6 + all) + 1, y1 = bottom
     if (top < 2) return
     G.clearRect(x, top, x + W, y1 + 1)
     for (let y = top; y <= y1; y++) G.fill(x, x + W, y, bg)
@@ -651,15 +653,24 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
           ...(q.risk === "sensitive" ? [] : [["Alt+A", "always allow this", () => env.decide(q.id, true, true)] as [string, string, () => void]]),
           ...(q.worker ? [["Alt+O", "open it", () => enter(q.worker!.session)] as [string, string, () => void]] : []),
         ]
-    let kx = x + 2
-    const ky = y1 - 1
-    for (const [k, label, act] of keys) {
-      const chip = ` ${k} `, wide = chip.length + 1 + label.length
-      if (kx + wide > x + W - 2) break
-      G.str(kx, ky, chip, k === "Alt+Y" ? INK : WHITE, k === "Alt+Y" ? hot : shade(hot, 0.35))
-      G.str(kx + chip.length + 1, ky, label, k === "Alt+Y" ? WHITE : SOFT, bg)
-      hits.push([kx, ky, wide, act])
-      kx += wide + 3
+    const buttons = (row: [string, string, () => void][], ky: number) => {
+      let kx = x + 2
+      for (const [k, label, act] of row) {
+        const chip = ` ${k} `, wide = chip.length + 1 + label.length
+        if (kx + wide > x + W - 2) break
+        G.str(kx, ky, chip, k === "Alt+Y" ? INK : WHITE, k === "Alt+Y" ? hot : shade(hot, 0.35))
+        G.str(kx + chip.length + 1, ky, label, k === "Alt+Y" ? WHITE : SOFT, bg)
+        hits.push([kx, ky, wide, act])
+        kx += wide + 3
+      }
+    }
+    buttons(keys, y1 - 1 - all)
+    if (q.kinds) {
+      G.str(x + 2, y1 - 2, `Or all ${q.kinds}:`.slice(0, inner), DIM, bg)
+      buttons([
+        ["Alt+K", `from ${q.worker?.title ?? (agent.who ? name() : "him")}`, () => env.decide(q.id, true, false, "agent")],
+        ...(ofTeam(q) ? [["Alt+W", "from the whole team", () => env.decide(q.id, true, false, "team")] as [string, string, () => void]] : []),
+      ], y1 - 1)
     }
   }
 
@@ -940,6 +951,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         else env.decide(q.id, c !== "n", c === "a")
         return true
       }
+      if (q?.kinds && (c === "k" || (c === "w" && ofTeam(q)))) return env.decide(q.id, true, false, c === "k" ? "agent" : "team"), true
       if (q?.worker && c === "o") return enter(q.worker.session), true
       if (c === "g") return team.on ? closeTeam() : openTeam(), true
       if (team.on && (c === "t" || c === "f")) closeTeam()
@@ -1121,7 +1133,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         started = true
         if (!replaying) busy = true
         askedAt = env.now()
-        for (const a of ev.from) chat.add({ k: "sys", who: "ICARUS", text: a.kind === "done" ? `${a.title} is done (${a.name}).` : a.kind === "ask" ? `${a.title} asks him: ${a.text} (${a.name})` : a.kind === "note" ? `${a.title} tells him: ${a.text} (${a.name})` : `${a.title} could not finish (${a.name}).` })
+        for (const a of ev.from) chat.add({ k: "sys", who: "ICARUS", text: a.kind === "done" ? `${a.title} is done (${a.name}).` : a.kind === "ask" ? `${a.title} asks him: ${a.text} (${a.name})` : a.kind === "note" ? `${a.title} tells him: ${a.text} (${a.name})` : `${a.title} could not finish (${a.name})${a.text ? `: ${a.text.split("\n")[0]}` : "."}` })
         break
       case "reply":
         busy = !!ev.more
@@ -1139,7 +1151,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "approval":
         if (asking.some((q) => q.id === ev.id)) break // sent again on reconnecting
         started = true
-        asking.push({ id: ev.id, kind: "approval", tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0, worker: ev.worker })
+        asking.push({ id: ev.id, kind: "approval", tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0, worker: ev.worker, kinds: ev.kinds })
         // the change itself is the step's output: Alt+T shows it whole; the card above the prompt asks
         chat.add({ k: "tool", who: "ICARUS", text: `${ev.worker ? `${ev.worker.title} ` : ""}asks to ${ev.summary}`, raw: `${ev.tool} (${ev.risk})`, out: ev.detail, chars: ev.detail.length })
         if (!replaying) env.bell?.()
@@ -1195,7 +1207,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         if (!was) break // settled before this window saw it
         const where = `${was.worker ? ` for ${was.worker.title}` : ""}${ev.by === "local" || ev.by === "core" ? "" : ` on ${ev.by}`}`
         const said =
-          ev.decision === "approved" ? `Approved${where}${ev.always ? ", and allowed from now on" : ""}: ${was.summary}`
+          ev.decision === "approved" ? `Approved${where}${ev.always ? ", and allowed from now on" : ""}: ${was.summary}${ev.granted ? `\nAlso ${ev.granted.label}, from ${ev.granted.scope === "team" ? "the whole team" : was.worker?.title ?? name()}, until the mode is switched.` : ""}`
           : ev.decision === "denied" ? `Not approved${where}: ${was.summary}`
           : ev.decision === "expired" ? `Nobody answered in time, so it was not done: ${was.summary}`
           : `No longer asking: ${was.summary}`

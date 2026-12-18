@@ -94,7 +94,7 @@ def make_agent(root: Path, args: argparse.Namespace) -> Agent:
     temperature = None if model.kind in ("anthropic", "chatgpt") else args.temperature
 
     def send(messages, tools):
-        return model.chat(messages, tools, temperature=temperature, max_tokens=4096)
+        return model.chat(messages, tools, temperature=temperature, max_tokens=model.max_output or 4096)
 
     return Agent(
         send,

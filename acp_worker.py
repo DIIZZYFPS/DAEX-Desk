@@ -305,6 +305,7 @@ class Worker:
         self.actor = {"kind": "worker", "name": spec.title}
         self.policy = gate.Policy(args.approvals)
         self.mode = args.mode
+        self.grants = {k for k in args.grants.split(",") if k in gate.KINDS}
         self.acp = Acp(self.update, self.permission)
         self.id = ""  # the agent's own session
         self.started = False  # the agent has had its first task, and the brief with it
@@ -516,23 +517,25 @@ class Worker:
         return no
 
     def decide(self, request: gate.Request) -> tuple[str, dict | None]:
-        return self.policy.decide(request, str(self.args.cwd), self.mode, str(self.args.project))
+        return self.policy.decide(request, str(self.args.cwd), self.mode, str(self.args.project), self.grants)
 
     async def allowed(self, request: gate.Request) -> bool:
-        verdict, rule = self.decide(request)
+        verdict, rule = await asyncio.to_thread(self.decide, request)  # it may look up a web address
         by_mode = bool(rule and rule.get("mode"))
         if verdict != "ask":
-            said = (("auto" if by_mode else "allowed by your rule") if verdict == "allow"
+            said = (("auto" if by_mode else "you allowed this kind" if rule.get("kinds") else "allowed by your rule") if verdict == "allow"
                     else "read only, so not done" if by_mode else "refused by your policy")
             self.status("approval", f"{said}: {request.summary}")
             return verdict == "allow"
+        if self.turn is None or self.stopping.is_set():
+            return False
         request_id, turn = events.new_id("a"), self.turn
         slot = self.waiting[request_id] = {"request": request, "answer": asyncio.get_running_loop().create_future()}
         why = gate.assess(request, str(self.args.cwd)) if self.mode == "auto" else ""
         expires = time.time() + self.policy.expire_after
         self.emit(events.APPROVAL_REQUEST, events.SYSTEM, id=request_id, turn=turn, tool=request.tool,
                   summary=request.summary, detail=request.detail + (f"\n(auto mode asks because {why})" if why else ""),
-                  risk=request.risk, project=str(self.args.project),
+                  risk=request.risk, project=str(self.args.project), **gate.offer(request, str(self.args.cwd)),
                   expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
         try:
             answer = await asyncio.wait_for(slot["answer"], self.policy.expire_after)
@@ -542,9 +545,12 @@ class Worker:
             self.waiting.pop(request_id, None)
         by, yes = str(answer.get("by") or "local"), answer["decision"] == "approve"
         rule = self.policy.remember(request, str(self.args.project), by) if yes and answer.get("always") else None
+        more = gate.granted(answer, request, str(self.args.cwd))
+        if more:
+            self.grants |= set(more["granted"]["ids"])
         self.emit(events.APPROVAL_DECISION, events.SYSTEM if by == "core" else events.USER, id=request_id, turn=turn,
                   decision={"approve": "approved", "deny": "denied"}.get(answer["decision"], answer["decision"]),
-                  by=by, connection=answer.get("connection"), always=bool(rule),
+                  by=by, connection=answer.get("connection"), always=bool(rule), **more,
                   **({"reason": str(answer["reason"])[:500]} if answer.get("reason") else {}))
         return yes
 
@@ -558,16 +564,20 @@ class Worker:
         slot["answer"].set_result(data)
         return ""
 
+    def settle(self, by: str, connection=None) -> None:
+        """The waiting requests that the mode, or what the user allowed, leaves no question about."""
+        for slot in self.waiting.values():
+            verdict, _ = self.decide(slot["request"])
+            if verdict != "ask" and not slot["answer"].done():
+                slot["answer"].set_result({"decision": "approve" if verdict == "allow" else "deny", "by": by,
+                                           "connection": connection})
+
     async def set_mode(self, data: dict) -> None:
         if data.get("mode") not in gate.MODES:
             return self.error("protocol", f"mode.set needs a mode: {', '.join(gate.MODES)}")
         self.mode, by = data["mode"], str(data.get("by") or "local")
         self.emit(events.SESSION_MODE, events.USER, mode=self.mode, by=by)
-        for slot in self.waiting.values():
-            verdict, _ = self.decide(slot["request"])
-            if verdict != "ask" and not slot["answer"].done():
-                slot["answer"].set_result({"decision": "approve" if verdict == "allow" else "deny", "by": by,
-                                           "connection": data.get("connection")})
+        self.settle(by, data.get("connection"))
         try:
             await self.apply_mode()
         except AgentGone:
@@ -666,6 +676,9 @@ class Worker:
                     self.error("conflict", refused)
             elif kind == events.MODE_SET:
                 asyncio.ensure_future(self.set_mode(data))
+            elif kind == events.GRANTS_SET:
+                self.grants = {k for k in data.get("kinds") or [] if k in gate.KINDS}
+                self.settle(str(data.get("by") or "local"), data.get("connection"))
             elif kind == events.TURN_CONTROL and data.get("action") == "stop":
                 if self.turn is not None and data.get("turn") in (None, self.turn):
                     self.stop()
@@ -725,6 +738,7 @@ def main() -> int:
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--mode", choices=gate.MODES, default="ask")
     parser.add_argument("--approvals", type=Path)
+    parser.add_argument("--grants", default="")
     parser.add_argument("--turns-from", type=int, default=0)
     parser.add_argument("--talk", action="store_true", help="give it the tools that speak with the other agents (team_mcp.py)")
     args = parser.parse_args()

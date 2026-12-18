@@ -17,11 +17,15 @@ Risk tiers
 Modes, switched at any moment, one per session (mode.set)
     read   reading goes ahead; every change and command is refused, without asking
     ask    reading goes ahead; every change and command asks (the default)
-    auto   changes in the project and commands that look harmless go ahead; what `assess` finds
-           risky asks. It reads the command's text, so it is a seat belt, not a sandbox: a script
+    auto   changes in the project, commands that look harmless and reading public web pages go
+           ahead; what `assess` finds risky asks. It reads the command's text, so it is a seat belt, not a sandbox: a script
            the project holds can do anything once it runs.
 Deny rules and a "deny" default hold in every mode, and the hands given in setup are the limit:
 no mode gives the agent a tool it was not given.
+
+Kinds: an answer may also cover every request of the same kind (KINDS), for one agent or for all the
+agents of a chat, until the mode is switched to read or ask. The Portal keeps those (`grants`). What
+deletes, installs, publishes, touches secrets or acts on another machine has no kind: it always asks.
 
 The policy file (approvals.json, beside the Portal's config) is plain JSON, so it can be read
 and edited by hand:
@@ -41,8 +45,9 @@ import json
 import re
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 EXPIRE_AFTER = 30 * 60  # seconds; ADR-0004's example policy
 DETAIL_CHARS = 4_000  # of a diff or a file shown in a request
@@ -62,23 +67,43 @@ DANGEROUS = re.compile(
 
 MODES = ("read", "ask", "auto")
 
-# In auto mode, commands that ask although they are not DANGEROUS, and why.
+# What an answer can cover from then on, and how a person is told of it.
+KINDS = {
+    "edits": "changes to project files",
+    "commands": "commands that look harmless",
+    "web": "reading public web pages",
+    "scripts": "scripts written inside a command (nothing checks what they do)",
+    "network": "commands that use the internet",
+    "local": "addresses on this machine or its network",
+    "outside": "commands that may reach outside the project",
+    "agents": "starting agents",
+}
+# In auto mode, commands that ask although they are not DANGEROUS: the kind ("": none, so it always
+# asks), and why.
 _START = r"(?:^|[\s;&|({\\'\"/])"  # a word that starts a command or follows one
-RISKY = [(re.compile(pattern), why) for pattern, why in [
+RISKY = [(re.compile(pattern), kind, why) for pattern, kind, why in [
     (_START + r"(rm|rmdir|unlink|shred|truncate)\b|\s-delete\b|"
      r"\bgit\b.*\b(rm|restore|checkout|switch|stash|rebase|reset|branch\s+-[dD]|config)\b",
-     "it deletes or discards something"),
-    (_START + r"(curl|wget|ssh|scp|sftp|rsync|nc|ncat|telnet|ftp|gh|docker|podman|kubectl)\b|"
-     r"\bgit\b.*\b(fetch|pull|clone|remote)\b", "it reaches beyond this machine"),
+     "", "it deletes or discards something"),
+    (_START + r"(ssh|scp|sftp|rsync|nc|ncat|telnet|ftp|gh|docker|podman|kubectl)\b",
+     "", "it can act on another machine or service"),
+    (_START + r"(curl|wget)\b|\bgit\b.*\b(fetch|pull|clone|remote)\b", "network", "it reaches beyond this machine"),
     (_START + r"(pip3?|pipx|uv|npm|npx|pnpm|yarn|bun|bunx|cargo|gem|go|apt|apt-get|pacman|yay|paru|dnf|brew)\b"
      r".*\s(install|i|add|get|remove|uninstall|publish|dlx|-[SRU]\w*)\b|" + _START + r"(npx|bunx)\b|"
      r"\bmake\b.*\binstall\b",
-     "it installs or removes software"),
+     "", "it installs or removes software"),
     (_START + r"(eval|exec|source|xargs|env|printenv|(ba|z|fi|da|k)?sh)\b|\$\(|`|[<>]\(|\s-exec(dir)?\b|"
      r"\b(python|perl|ruby|node|bun|deno|php)[\d.]*\s+(-\S+\s+)*-{1,2}(c|e|r|p|eval|print)\b|<<",
-     "it runs something that cannot be checked"),
-    (_START + r"(crontab|at|nohup|setsid|disown|systemd-run)\b", "it leaves something running"),
+     "scripts", "it runs something that cannot be checked"),
+    (_START + r"(crontab|at|nohup|setsid|disown|systemd-run)\b", "", "it leaves something running"),
 ]]
+# `curl ADDRESS | head` only reads a page, if curl is given nothing else and these are all that follows.
+CURL_FLAG = re.compile(r"-[sSLfI]+|--(silent|show-error|location|fail|head|compressed)")
+READERS = {"head", "tail", "grep", "wc", "cat", "cut", "tr", "jq", "echo"}
+MOST_ADDRESS = 300  # characters: a longer web address could be carrying something out
+# What an agent's request to open a page or to search may hold, for it to be told that it is no more.
+PAGE_KEYS = {"url", "prompt", "format", "timeout", "offset"}
+SEARCH_KEYS = {"query", "allowed_domains", "blocked_domains"}
 
 
 @dataclass
@@ -88,6 +113,7 @@ class Request:
     summary: str  # one line a person can approve from
     detail: str  # the diff, the new file, or the command in full
     risk: str  # write, execute or sensitive
+    found: dict = field(default_factory=dict, repr=False, compare=False)  # reasons(), per folder
 
 
 def diff(path: str, old: str, new: str) -> str:
@@ -182,33 +208,151 @@ def describe_agent(call: dict, root: Path) -> Request | None:
                                  str(d.get("newText") or "")) for d in diffs)[:DETAIL_CHARS]
         return Request("edit_file", ", ".join(rels), f"{kind} {_one_line(', '.join(rels), 120)}",
                        detail or title, "write" if plain else "sensitive")
+    if kind == "fetch" and raw:
+        keys = {str(k).lower(): v for k, v in raw.items()}
+        if set(keys) <= PAGE_KEYS and isinstance(keys.get("url"), str):
+            return Request("web_read", keys["url"], f"read {_one_line(keys['url'], MOST_ADDRESS)}",
+                           f"{keys['url']}\n{keys.get('prompt') or ''}".strip()[:DETAIL_CHARS], "execute")
+        if set(keys) <= SEARCH_KEYS and isinstance(keys.get("query"), str):
+            return Request("web_search", keys["query"], f"search the web for {_one_line(keys['query'], 120)}", keys["query"][:DETAIL_CHARS], "execute")
     said = "\n".join(str((c.get("content") or {}).get("text") or "") for c in parts if c.get("type") == "content")
     detail = said.strip() or json.dumps(raw, indent=1)
     return Request("agent_tool", title, title, detail[:DETAIL_CHARS], "sensitive")
 
 
-def assess(request: Request, root: str) -> str:
-    """Why auto mode asks before this, or "" when it goes ahead."""
-    if request.risk == "sensitive":
-        return "it is sensitive"
-    if request.tool == "delegate":
-        return ""
-    if request.tool != "run_command":
-        return "" if request.risk == "write" else "it is not a change to a project file"
-    for pattern, why in RISKY:
-        if pattern.search(request.subject):
-            return why
-    base = Path(root).resolve()
-    for word in re.split(r"[\s=:;|&<>()'\",]+", request.subject):
-        if _sensitive_path(word) or word.rstrip("/").endswith(".git"):
-            return "it touches something that may be secret"
-        if word in ("", "/dev/null"):
+def _address(url: str) -> tuple[str, str] | None:
+    """Why opening this web address is more than reading a public page: the kind, and the words."""
+    import web  # here: it needs the harness, which a policy does not
+
+    try:
+        parts = urlsplit(url)
+        if parts.username or parts.password:
+            return "", "its address holds a name or a password"
+        if re.search(r"(token|secret|key|password|passwd|auth)[^=&]*=", parts.query, re.I):
+            return "", "its address may hold a secret"
+        if len(url) > MOST_ADDRESS:
+            return "", "its address is long enough to carry something out"
+        web.public(url)
+    except (web.WebError, ValueError) as exc:
+        return "local", str(exc).rstrip(".")
+    return None
+
+
+def _web_reads(command: str) -> tuple[list[str], str] | None:
+    """The addresses a command reads with curl, and the rest of it, if reading is all curl does in it."""
+    if "curl" not in command or any(c in command for c in "$`\\\n"):
+        return None
+    lexer = shlex.shlex(re.sub(r"\s2>\s*(&1|/dev/null)(?=\s|$|[|;&])", " ", command), posix=True, punctuation_chars=True)
+    lexer.whitespace_split, lexer.commenters = True, ""
+    try:
+        parts: list[list[str]] = [[]]
+        for word in lexer:
+            if word in ("|", "||", "&&", ";"):
+                parts.append([])
+            elif set(word) <= set("();<>|&"):
+                return None
+            else:
+                parts[-1].append(word)
+    except ValueError:
+        return None
+    urls, rest = [], []
+    for words in filter(None, parts):
+        if words[0] != "curl":
+            if words[0] not in READERS:
+                return None
+            rest.append(shlex.join(words))
             continue
-        if word.startswith("~") or "$" in word or (
+        left, here = words[1:], []
+        while left:
+            word = left.pop(0)
+            if word in ("-m", "--max-time") and left and left[0].isdigit():
+                left.pop(0)
+            elif re.match(r"https?://", word, re.I):
+                here.append(word)
+            elif not CURL_FLAG.fullmatch(word):
+                return None
+        if not here:
+            return None
+        urls += here
+    return urls, "; ".join(rest)
+
+
+def reasons(request: Request, root: str) -> list[tuple[str, str]]:
+    """Everything auto mode asks about in this: each a kind (KINDS; "" for what always asks) and why."""
+    if root not in request.found:
+        request.found[root] = list(_reasons(request, root))
+    return request.found[root]
+
+
+def _reasons(request: Request, root: str):
+    if request.risk == "sensitive":
+        yield "", "it is sensitive"
+        return
+    if request.tool == "delegate":
+        return
+    if request.tool == "web_search":
+        if len(request.subject) > MOST_ADDRESS:
+            yield "", "it is long enough to carry something out"
+        return
+    if request.tool == "web_read":
+        if found := _address(request.subject):
+            yield found
+        return
+    if request.tool != "run_command":
+        if request.risk != "write":
+            yield "", "it is not a change to a project file"
+        return
+    command = request.subject
+    if read := _web_reads(command):
+        urls, command = read
+        yield from filter(None, map(_address, urls))
+    for pattern, kind, why in RISKY:
+        if pattern.search(command):
+            yield kind, why
+    base = Path(root).resolve()
+    secret = any(_sensitive_path(w) for w in re.split(r"[\s=:;|&<>()'\",]+", command))
+    outside = False
+    for word in re.split(r"[\s=:;|&<>()'\",]+", re.sub(r"https?://[^\s'\"]+", "", command)):
+        if _sensitive_path(word) or word.rstrip("/").endswith(".git"):
+            secret = True
+        elif word in ("", "/dev/null"):
+            continue
+        elif word.startswith("~") or "$" in word or (
                 (word.startswith("/") or ".." in word.split("/"))
                 and not (base / word).resolve().is_relative_to(base)):
-            return "it may reach outside the project"
-    return ""
+            outside = True
+    if secret:
+        yield "", "it touches something that may be secret"
+    if outside:
+        yield "outside", "it may reach outside the project"
+
+
+def assess(request: Request, root: str) -> str:
+    """Why auto mode asks before this, or "" when it goes ahead."""
+    return next((why for _, why in reasons(request, root)), "")
+
+
+def kinds(request: Request, root: str) -> list[str]:
+    """The kinds an answer must cover for requests like this one to go ahead; none if they always ask."""
+    plain = {"delegate": "agents", "run_command": "commands", "web_read": "web", "web_search": "web"}
+    if request.tool == "run_command" and _web_reads(request.subject):
+        plain["run_command"] = "web"
+    found = [kind for kind, _ in reasons(request, root)] or [plain.get(request.tool, "edits")]
+    return list(dict.fromkeys(found)) if all(found) else []
+
+
+def offer(request: Request, root: str) -> dict:
+    """What a request says of its kind, so that a client can offer to allow all of it."""
+    found = kinds(request, root)
+    return {"kinds": {"ids": found, "label": " and ".join(KINDS[k] for k in found)}} if found else {}
+
+
+def granted(answer: dict, request: Request, root: str) -> dict:
+    """What an approval covers beyond this one request: {"granted": {scope, ids, label}}, or nothing."""
+    found = offer(request, root).get("kinds")
+    if answer.get("decision") != "approve" or answer.get("scope") not in ("agent", "team") or not found:
+        return {}
+    return {"granted": {"scope": answer["scope"], **found}}
 
 
 def _one_line(text: str, limit: int) -> str:
@@ -255,8 +399,9 @@ class Policy:
         self.deny = [r for r in saved.get("deny", []) if isinstance(r, dict)]
 
     def decide(self, request: Request, root: str, mode: str = "ask",
-               project: str | None = None) -> tuple[str, dict | None]:
-        """("deny" | "allow" | "ask", what decided: the rule, {"mode": mode}, or None).
+               project: str | None = None, grants=()) -> tuple[str, dict | None]:
+        """("deny" | "allow" | "ask", what decided: the rule, {"mode": mode}, {"kinds": [...]}, or None).
+        `grants`: the kinds the user allowed this agent until the mode is switched.
         `root` is where it happens; `project` the folder rules name, when that is another
         (an agent works in a copy of the project: worktree.py)."""
         self.load()  # edited by hand, or by another session's "always"
@@ -273,6 +418,8 @@ class Policy:
             return "deny", None
         if mode == "auto" and not assess(request, root):
             return "allow", {"mode": mode}
+        if grants and (found := kinds(request, root)) and set(found) <= set(grants):
+            return "allow", {"kinds": found}
         return "ask", None
 
     def remember(self, request: Request, root: str, by: str) -> dict | None:

@@ -35,6 +35,24 @@ and come together. Agents you start with `/agent` are yours to follow: he is not
 its name, answered the same way (Alt+O opens its session). Only you can answer. Icarus is not woken
 for it, and sees it only if he checks on his workers.
 
+**Fewer questions**, for when several are at work:
+
+- In auto mode, changes in its copy, harmless commands and reading public web pages go ahead.
+- The card can allow **all of a kind** (`gate.py`'s `KINDS`: scripts written inside a command, commands
+  that use the internet, ...): Alt+K from this agent, Alt+W from every agent of this chat, those started
+  later too. Others that wait for the same go on at once. Nothing checks what an inline script does, so
+  allowing those is trusting the agent with them.
+- It lasts until the mode is switched to read only or asks first (in the chat, for the team).
+- Agents follow the mode of the chat they were started from, unless you gave one its own in its
+  session; give it the chat's mode and it follows again. One with its own mode also goes on when
+  the chat is switched to read only.
+- Deleting, installing, publishing, secrets, `ssh` or `gh`, and landing always ask. So does a web
+  address on this machine or its network, or one that looks as if it carries something out.
+
+**One that could not finish** says why: its replies were cut off, or it used all its steps. A reply
+that is too long is tried again in smaller parts twice before that (`maxOutput` in
+[config.md](config.md) is the most a reply may have).
+
 `workers.chain` (6, ADR-0002's chain depth) is how many rounds of handing out and reading results
 he may go through before you say something; 0 is no limit. Reports that wait are lost if the
 Portal restarts; the agent's session keeps its answer.

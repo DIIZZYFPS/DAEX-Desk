@@ -348,6 +348,22 @@ class OpenAITest(unittest.TestCase):
             p.chat([{"role": "user", "content": "x"}])
         self.assertIn("unreachable", str(caught.exception))  # the TUI's words for it key on this
 
+    def test_a_server_that_refuses_long_replies_is_asked_for_shorter_ones(self):
+        p = providers.make({"kind": "openai", "url": self.model.endpoint, "model": "m"})
+        refuse = providers.ProviderError("max_tokens is too large: this model supports at most 8192 completion tokens", 400, False, "bad_request")
+        real, sent = p._request, []
+
+        def request(method, url, body, *rest, **kw):
+            sent.append(body["max_tokens"])
+            if body["max_tokens"] > 8192:
+                raise refuse
+            return real(method, url, body, *rest, **kw)
+        p._request = request
+        self.model.script = [reply("a"), reply("b")]
+        self.assertEqual(p.chat([{"role": "user", "content": "x"}], max_tokens=16_384).content, "a")
+        p.chat([{"role": "user", "content": "x"}], max_tokens=16_384)
+        self.assertEqual(sent, [16_384, 4_096, 4_096])  # and it is remembered
+
     def test_context_from_llama_cpp_or_the_config(self):
         self.model.gets = {"/props": {"default_generation_settings": {"n_ctx": 8192}}}
         self.assertEqual(providers.make({"kind": "openai", "url": self.model.endpoint}).context_size(), 8192)
@@ -376,6 +392,34 @@ class HarnessRawTest(unittest.TestCase):
             self.assertEqual(second[1]["content"][0]["signature"], "S" * 4000)
         finally:
             fake.close()
+
+
+class CutOffTest(unittest.TestCase):
+    CUT = ("", "thinking on and on", [], "length", 10, 4096)
+
+    def run_with(self, *replies, **more):
+        from harness import Reply
+        script, seen = [Reply(*r) for r in replies], []
+        ran = []
+        tool = Tool("noop", "Does nothing.", {"type": "object", "properties": {}}, lambda: ran.append(1) or "ok")
+        agent = Agent(lambda m, t: (seen.append(list(m)), script.pop(0))[1], tools=[tool], memory=Memory(max_tokens=16_000), **more)
+        return agent.run("write the plan"), agent, seen, ran
+
+    def test_it_is_told_and_goes_on_in_smaller_parts(self):
+        from harness import ToolCall
+        step = ("", "", [ToolCall("c", "noop", "{}")], "tool_calls", 10, 5)
+        half = ("", "", [ToolCall("c", "noop", '{"a": "hal')], "length", 10, 4096)
+        result, agent, seen, ran = self.run_with(step, half, self.CUT, step, self.CUT, ("Done.", "", [], "stop", 10, 5))
+        self.assertEqual((result.reply, result.done, len(ran)), ("Done.", True, 2))  # the half-written call was not run
+        self.assertIn("4,096 tokens", seen[2][-1]["content"])
+        self.assertEqual(seen[2][-1]["role"], "user")
+
+    def test_it_gives_up_after_a_few_and_leaves_no_trace_of_them(self):
+        result, agent, seen, _ = self.run_with(self.CUT, self.CUT, self.CUT)
+        self.assertEqual((result.done, result.reason, len(seen)), (False, "length", 3))
+        self.assertEqual(agent.memory.messages, [])
+        result, _, seen, _ = self.run_with(self.CUT, self.CUT, max_turns=2)
+        self.assertEqual((result.reason, len(seen)), ("length", 2))
 
 
 class MemoryModelTest(unittest.TestCase):

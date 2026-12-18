@@ -176,7 +176,10 @@ forbids it.
 {"v": 1, "type": "approval.decision", "data": {"id": "a_3f9c", "decision": "approve", "always": true}}
 ```
 
-  `always` allows exactly this command or this file in this folder from now on. `reason` is
+  `always` allows exactly this command or this file in this folder from now on. Where the request has
+  `kinds` (`ids`, and a `label` to show), `"scope": "agent"` or `"team"` allows all of that kind, from this
+  agent or from every agent of its chat, until the mode is switched to `read` or `ask`; the
+  `approval.decision` that follows then has `granted`. `reason` is
   told to the agent. The device needs the `approve` permission (`--may chat,read,approve`).
 - The first answer from any client wins. Every follower then gets `approval.decision` with `by`
   (the device's name, `local` for this machine, `core` for an expiry or a stop): close the

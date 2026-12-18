@@ -19,7 +19,7 @@ function harness(cfg: Config | null, size: [number, number] = [160, 48], link = 
   const env: Env = {
     map, size: () => size, aspect: () => 2, now: () => clock, reduced: false, user: "someone", quant: 0xfc, link,
     ask: (t) => asked.push(t), stop: () => calls.push("stop"), forget: () => calls.push("forget"), quit: () => calls.push("quit"),
-    decide: (id, approve, always) => calls.push(`decide ${id} ${approve ? "yes" : "no"}${always ? " always" : ""}`),
+    decide: (id, approve, always, scope) => calls.push(`decide ${id} ${approve ? "yes" : "no"}${always ? " always" : ""}${scope ? ` ${scope}` : ""}`),
     openProject: (name) => calls.push(`open ${name}`),
     decideDevice: (node, allow, approve) => calls.push(`device ${node} ${allow ? "in" : "out"}${approve ? " approve" : ""}`),
     save: () => calls.push("save"),
@@ -89,6 +89,29 @@ describe("approvals", () => {
     expect(s).not.toContain("ICARUS ASKS") // settled: the card is gone
     h.key("n", { altKey: true }) // nothing waits now
     expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual(["decide a_1 yes"])
+  })
+
+  test("all of a kind can be allowed, for one agent or the team", () => {
+    const h = harness(CFG)
+    h.app.recall(null)
+    h.step(5)
+    const ask = { type: "approval", id: "a_k", tool: "run_command", summary: "run `python3 -c 1`", detail: "$ python3 -c 1", risk: "execute", expires: "", kinds: "scripts written inside a command" } as const
+    h.app.onAgent(ask)
+    let s = h.text(h.step(0.5))
+    expect(s).toContain("Or all scripts written inside a command:")
+    expect(s).toContain("Alt+K")
+    expect(s).not.toContain("Alt+W") // his own request: there is no team to speak of
+    h.key("w", { altKey: true })
+    h.key("k", { altKey: true })
+    h.app.onAgent({ type: "decided", id: "a_k", decision: "approved", by: "local", always: false, granted: { scope: "agent", label: "scripts" } })
+    h.app.onAgent({ ...ask, id: "a_t", worker: { session: "s_w", name: "claude-1", title: "Claude Code" } })
+    s = h.text(h.step(0.5))
+    expect(s).toContain("from Claude Code")
+    expect(s).toContain("from the whole team")
+    h.key("w", { altKey: true })
+    expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual(["decide a_k yes agent", "decide a_t yes team"])
+    h.app.onAgent({ type: "decided", id: "a_t", decision: "approved", by: "local", always: false, granted: { scope: "team", label: "scripts" } })
+    expect(h.text(h.step(0.5))).toContain("Also scripts, from the whole team, until the mode is switched.")
   })
 
   test("a sensitive request cannot be allowed for always", () => {
