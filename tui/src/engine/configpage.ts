@@ -6,6 +6,7 @@ import { BODY, DIM, HINT, SOFT, WHITE } from "./chat"
 import type { Grid } from "./grid"
 import type { Key } from "./input"
 import { hex, wrap } from "./util"
+import { shown } from "../keys"
 
 export interface ConfigHost {
   /** the config as daexconfig.py reads it (keys written in it masked), and where it is */
@@ -142,7 +143,7 @@ export class ConfigPage {
     }
     G.str(x, h - 3,
       this.pending ? "saving…"
-      : this.text !== null ? "Enter saves   Esc leaves it   Ctrl+U empties it   text, or JSON: 3, true, null, [..]"
+      : this.text !== null ? shown("Enter saves   Esc leaves it   Ctrl+U empties it   text, or JSON: 3, true, null, [..]")
       : "↑↓ move   Enter change   n new   d remove   Esc back", DIM)
   }
 

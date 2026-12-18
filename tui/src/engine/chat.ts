@@ -2,6 +2,7 @@
 import type { Layout } from "./art"
 import type { Grid } from "./grid"
 import type { LineEditor } from "./input"
+import { shown } from "../keys"
 import { hold, type Span } from "./links"
 import { clamp, hex, plural, shade, wrap, wrapped, type Join } from "./util"
 import TOKENS from "../../../design/tokens.json"
@@ -422,7 +423,7 @@ export class Chat {
     this.dscroll = clamp(this.dscroll, 0, most)
     G.str(X, 3, this.name.toUpperCase(), accent)
     G.str(X + this.name.length + 2, 3, "everything, unfiltered", DIM)
-    G.str(w - 16, 3, "Alt+T closes", DIM)
+    G.str(w - 16, 3, shown("Alt+T closes"), DIM)
     const from = Math.max(0, rows.length - vis - this.dscroll)
     rows.slice(from, from + vis).forEach((q, i) => {
       G.str(X, top + i, q[0].slice(0, W2), q[1])

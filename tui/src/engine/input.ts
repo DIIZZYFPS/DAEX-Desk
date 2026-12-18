@@ -6,6 +6,7 @@ export interface Key {
   ctrlKey?: boolean
   altKey?: boolean
   shiftKey?: boolean
+  typed?: string // the symbol it was, where Option typed one (keys.ts)
 }
 
 export class LineEditor {
@@ -59,6 +60,8 @@ export class LineEditor {
         while (i < s.length && s[i] === " ") i++
         while (i < s.length && s[i] !== " ") i++
         this.cur = i
+      } else if (k === "Delete") {
+        this.text = s.slice(0, this.cur) + s.slice(this.cur).replace(/^ *[^ ]*/, "")
       } else return false
       return true
     }

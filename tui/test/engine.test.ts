@@ -114,6 +114,28 @@ describe("approvals", () => {
     expect(h.text(h.step(0.5))).toContain("Also scripts, from the whole team, until the mode is switched.")
   })
 
+  test("on a Mac the card shows Option keys, and takes what they type", () => {
+    const h = harness(CFG, undefined, undefined, undefined, undefined, undefined, undefined, { keys: { mac: true, symbols: true } })
+    h.app.recall(null)
+    h.step(5)
+    const ask = { type: "approval", tool: "run_command", summary: "run `ls`", detail: "$ ls", risk: "execute", expires: "" } as const
+    h.app.onAgent({ ...ask, id: "a_1" })
+    const s = h.text(h.step(0.5))
+    expect(s).toContain("⌥Y  do it")
+    expect(s).toContain("⌥X  don't")
+    expect(s).not.toContain("Alt+")
+    h.type("sm")
+    h.type("å") // a letter in a word is not "always"
+    expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual([])
+    expect(h.text(h.step(0.2))).toContain("små")
+    h.type("≈")
+    h.type("¥")
+    expect(h.calls.filter((c) => c.startsWith("decide"))).toEqual(["decide a_1 no", "decide a_1 yes"])
+    h.app.onAgent({ type: "decided", id: "a_1", decision: "approved", by: "local", always: false })
+    h.type("¥") // nothing asks: it is the symbol
+    expect(h.text(h.step(0.2))).toContain("små¥")
+  })
+
   test("a sensitive request cannot be allowed for always", () => {
     const h = harness(CFG)
     h.app.recall(null)

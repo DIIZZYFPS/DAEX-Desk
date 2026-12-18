@@ -47,6 +47,25 @@ toggles it).
 | Shift+Tab | the permission mode: read only, asks first, auto. The prompt's box says which |
 | `/` | the commands, as you type: ↑ ↓ choose, Tab completes, Enter runs. A known command is shown in his colour |
 
+**On a Mac** (`src/keys.ts`) Alt is Option and is shown as ⌥. Three shortcuts are on another letter there:
+
+| Elsewhere | Mac | Why |
+|---|---|---|
+| Alt+N, don't | ⌥X (⌥N too, if Option is Meta) | ⌥N waits for a letter to put `~` on |
+| Alt+B, back | ⌥P, or ⌘[ | ⌥← arrives as Alt+B from many terminals |
+| Alt+F, the chat or him | ⌥H | ⌥→ arrives as Alt+F |
+
+- ⌥← ⌥→ move by word and ⌥⌫ deletes one. ⌘← ⌘→ ⌘⌫ ⌘C ⌘V work where the terminal passes Command on
+  (Kitty's keyboard protocol); most others paste and copy by themselves.
+- Option's symbols (`¥` for ⌥Y) count as the shortcut on the U.S., ABC, British and Australian layouts.
+  Those that are letters (å, ø, ß, ç) do so only on an empty line. On other layouts, let Option be
+  Meta: Terminal, Profiles, Keyboard, "Use Option as Meta key"; iTerm2, Profiles, Keys, "Esc+";
+  Ghostty, `macos-option-as-alt = true`.
+- Over SSH, Terminal and iTerm2 are recognised if their variables come along. `DAEX_KEYS` says it
+  otherwise: `mac`, `mac-us` (the symbols count too) or `pc`.
+
+Not tried on a Mac yet: the tests use the bytes terminals are known to send.
+
 Commands: `/new` starts another session with the same project open, `/resume [words]` opens the sessions panel, `/agent name task` hands a task to another agent and `/land` brings its work in ([docs/agents.md](../docs/agents.md)), `/mode read|ask|auto`, `/project`, `/view` switches between the chat and him, `/settings`, `/setup`, `/help`, `/exit` (or `/quit`).
 
 ## How it fits together

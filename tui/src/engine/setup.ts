@@ -6,6 +6,7 @@ import { BODY, DIM, HINT, META, SOFT, WHITE } from "./chat"
 import type { Grid } from "./grid"
 import type { Key } from "./input"
 import { clamp, hex, wrap } from "./util"
+import { shown } from "../keys"
 import { ConfigPage, type ConfigHost } from "./configpage"
 
 export interface Look {
@@ -608,7 +609,7 @@ export class Setup {
       : sub ? `Hosted: what you ask, and what it reads, are sent to ${sub.p.where}.`
       : s.id === "mind" && hosted(this.cfg.provider)?.signIn ? "Hosted: on your ChatGPT plan; what you ask, and what it reads, are sent to OpenAI."
       : s.id === "mind" && hosted(this.cfg.provider) ? `Hosted: what you ask, and what it reads, are sent to ${hosted(this.cfg.provider)!.where}.`
-      : s.note
+      : shown(s.note)
     if (this.msg) {
       const L = wrap(this.msg, cw).slice(0, 3) // what to do about it is often at the end
       L.forEach((line, i) => G.str(x, h - 4 - L.length + i, line, c))

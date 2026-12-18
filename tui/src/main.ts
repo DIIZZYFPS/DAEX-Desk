@@ -9,6 +9,7 @@
 import { FrameBufferRenderable, RGBA, createCliRenderer, createClipboard, createHostClipboard, createRendererClipboardAdapter, createTextAttributes } from "@opentui/core"
 import { LinkProbe } from "./probe"
 import { appendFileSync, readFileSync, statSync } from "node:fs"
+import { execFileSync } from "node:child_process"
 import { userInfo } from "node:os"
 import { join, resolve } from "node:path"
 import MAPS from "../assets/maps.png" with { type: "file" }
@@ -18,6 +19,7 @@ import { detect, listModels } from "./detect"
 import { createApp, type Config, type Machine, type Remembered } from "./engine/app"
 import { bytesFor, link } from "./link"
 import { readPng } from "./png"
+import { fromTerminal, macKeys } from "./keys"
 
 const argv = process.argv.slice(2), arg = (s: string) => argv.includes(s)
 if (arg("--help") || arg("-h")) {
@@ -44,6 +46,15 @@ const remembered = arg("--fresh") ? null : readJson<Remembered>(WINDOW_FILE)
 
 // ---------- the terminal ----------
 const map = readPng(Buffer.from(readFileSync(MAPS)))
+/** the keyboard layout macOS has chosen, by its name; "" if it does not say */
+function macLayout(): string {
+  try {
+    const said = execFileSync("defaults", ["read", "com.apple.HIToolbox", "AppleSelectedInputSources"], { encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"] })
+    return /"KeyboardLayout Name"\s*=\s*"?([^";]+)"?;/.exec(said)?.[1]?.trim() ?? ""
+  } catch {
+    return ""
+  }
+}
 const r = await createCliRenderer({
   exitOnCtrlC: false,
   backgroundColor: "#030304",
@@ -113,6 +124,7 @@ const app = createApp(
     user: userInfo().username,
     quant: L.quant,
     link: L.remote ? `over ${L.remote}` : "",
+    keys: macKeys(process.platform, process.env, macLayout),
     ask: (text) => agent?.ask(text),
     stop: () => agent?.stop(),
     forget: () => agent?.forget(),
@@ -481,11 +493,6 @@ function quit() {
 }
 
 // ---------- keys ----------
-const NAMES: Record<string, string> = {
-  up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", return: "Enter", kpenter: "Enter", linefeed: "Enter",
-  enter: "Enter", escape: "Escape", tab: "Tab", backspace: "Backspace", delete: "Delete", home: "Home", end: "End",
-  pageup: "PageUp", pagedown: "PageDown", space: " ",
-}
 r.keyInput.on("keypress", (k: any) => {
   if (k.ctrl && k.name === "q") return quit()
   if (k.ctrl && !k.shift && k.name === "v") return void pasteFrom("clipboard")
@@ -501,9 +508,10 @@ r.keyInput.on("keypress", (k: any) => {
     stats = !stats
     return wake()
   }
-  const one = k.sequence && [...k.sequence].length === 1 && k.sequence >= " " ? k.sequence : ""
-  const key = NAMES[k.name] ?? (one || ((k.ctrl || k.meta) && k.name?.length === 1 ? k.name : ""))
-  if (key) app.press({ key, ctrlKey: !!k.ctrl, altKey: !!k.meta || !!k.option, shiftKey: !!k.shift })
+  const key = fromTerminal(k)
+  if (key === "paste") return void pasteFrom("clipboard")
+  if (key === "copy") app.copyAgain()
+  else if (key) app.press(key)
   wake()
 })
 r.keyInput.on("paste", (e: any) => {

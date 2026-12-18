@@ -5,6 +5,7 @@ import { Chat, DIM, FAINT, HINT, PANEL, RAISED, SOFT, WHITE, type Entry, type Hi
 import type { MapImage } from "./figure"
 import { Grid, type Cells } from "./grid"
 import { LineEditor, type Key } from "./input"
+import { keyboard, optioned, shortcut, shown } from "../keys"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
 import { called, TeamChat, type Party, type TeamLine } from "./team"
 import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
@@ -88,6 +89,8 @@ export interface Env {
   /** settings were kept: write them and apply */
   save(cfg: Config): void
   setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey" | "signIn" | "config" | "reload" | "agents"> & { detect(): void }
+  /** a Mac's keys, and whether Option's symbols are known; default: neither (keys.ts) */
+  keys?: { mac: boolean; symbols: boolean }
   link: string // "", or "over ssh" and the like, said in the status line
 }
 
@@ -139,6 +142,7 @@ const MARKED = hex("#33466e") // text chosen with the mouse
 const ADDED = hex("#8fca8f"), REMOVED = hex("#e08585"), DANGER = hex("#ff7a5c"), INK = hex("#141416")
 
 export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
+  Object.assign(keyboard, env.keys ?? { mac: false, symbols: false })
   const G = new Grid(), art = new Art(env.map), chat = new Chat(), team = new TeamChat(), editor = new LineEditor()
   chat.log = log
   let setup: Setup | null = null
@@ -405,7 +409,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       for (let i = 0; i < 3; i++) hits.push([x0, y + i, SIDE, m.act])
       y += 4
     }
-    if (list.length > room) put(h - 2, `${list.length - room} more: Alt+S`, DIM)
+    if (list.length > room) put(h - 2, shown(`${list.length - room} more: Alt+S`), DIM)
   }
 
   // ---------- the sessions panel ----------
@@ -454,19 +458,19 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     fresh.delete(id)
     const left = busy
     openSession(id === "new" ? null : id)
-    if (left) say("The one you left is still working. Alt+S shows it.")
+    if (left) say(shown("The one you left is still working. Alt+S shows it."))
   }
   /** from an agent's session to the one it was started from */
   function back() {
-    if (!agent.parent) return say("This is not an agent's session. Alt+S shows the others.")
-    if (sessions && !sessions.some((s) => s.id === agent.parent)) return say("The chat it was started from is gone. Alt+S shows the others.")
+    if (!agent.parent) return say(shown("This is not an agent's session. Alt+S shows the others."))
+    if (sessions && !sessions.some((s) => s.id === agent.parent)) return say(shown("The chat it was started from is gone. Alt+S shows the others."))
     enter(agent.parent)
   }
   function drawBack(x: number, y: number, accent: number) {
     if (!agent.parent || chat.trace) return
     const t = sessions?.find((s) => s.id === agent.parent)?.title ?? "the chat it came from", s = `← ${t.length > 36 ? t.slice(0, 35) + "…" : t}`
     G.str(x, y, s, accent)
-    G.str(x + s.length + 2, y, "Alt+B", DIM)
+    G.str(x + s.length + 2, y, shown("Alt+B"), DIM)
     hits.push([x, y, s.length + 7, back])
   }
   function erase(id: string) {
@@ -514,7 +518,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const put = (y: number, s: string, col: number, bg = PANEL, dx = 0) => G.str(x + dx, y, s.slice(0, W - dx), col, bg)
     put(1, "SESSIONS", accent)
     if (busyNow) put(1, `${busyNow} working`, DIM, PANEL, W - `${busyNow} working`.length)
-    put(2, focus ? `› ${find}${art.t % 1.1 < 0.65 ? "▏" : ""}` : "Alt+S to choose", focus ? WHITE : FAINT)
+    put(2, focus ? `› ${find}${art.t % 1.1 < 0.65 ? "▏" : ""}` : shown("Alt+S to choose"), focus ? WHITE : FAINT)
     if (focus && !find) put(2, "type to find", HINT, PANEL, 4)
 
     const rows: { id?: string; draw: (y: number, bg: number) => void }[] = []
@@ -553,8 +557,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     for (const s of now) {
       if (here(s) || asking.some((q) => q.worker?.session === s.id)) continue // what it needs is on the card already
       const was = before.get(s.id), name = s.title.length > 40 ? s.title.slice(0, 39) + "…" : s.title
-      if (s.waiting && !was?.waiting) say(`“${name}” needs you: Alt+S`), env.bell?.()
-      else if (was?.busy && !s.busy) fresh.add(s.id), say(`“${name}” has finished: Alt+S`), env.bell?.()
+      if (s.waiting && !was?.waiting) say(shown(`“${name}” needs you: Alt+S`)), env.bell?.()
+      else if (was?.busy && !s.busy) fresh.add(s.id), say(shown(`“${name}” has finished: Alt+S`)), env.bell?.()
     }
     sessions = now
   }
@@ -617,10 +621,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const lines = q.detail.split("\n").filter((l) => !/^(---|\+\+\+) /.test(l))
     while (lines.length && !lines.at(-1)) lines.pop()
     const room = clamp(G.h - 14, 2, q.risk === "sensitive" ? 4 : 8)
-    const shown = lines.slice(0, room), more = lines.length - shown.length
+    const part = lines.slice(0, room), more = lines.length - part.length
     // border, summary, blank, the change, its "more" line, blank, keys, border
     const all = q.kinds ? 2 : 0 // the same kind again: what it is, and the keys that allow it
-    const top = bottom - (shown.length + (more > 0 ? 1 : 0) + 6 + all) + 1, y1 = bottom
+    const top = bottom - (part.length + (more > 0 ? 1 : 0) + 6 + all) + 1, y1 = bottom
     if (top < 2) return
     G.clearRect(x, top, x + W, y1 + 1)
     for (let y = top; y <= y1; y++) G.fill(x, x + W, y, bg)
@@ -635,11 +639,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const what = q.tool === "write_file" || !verb ? q.summary : q.summary.replace(/^(run|edit) /, "")
     G.str(x + 2, top + 1, `${verb}${what}`.slice(0, inner), WHITE, bg)
     let y = top + 3
-    for (const l of shown) {
+    for (const l of part) {
       const col = l.startsWith("+") ? ADDED : l.startsWith("-") ? REMOVED : l.startsWith("@@") ? FAINT : SOFT
       G.str(x + 3, y++, l.slice(0, inner - 1), mono ? SOFT : col, bg)
     }
-    if (more > 0 && q.kind === "approval") G.str(x + 3, y, `… ${more} more lines   Alt+T shows the whole change`, FAINT, bg)
+    if (more > 0 && q.kind === "approval") G.str(x + 3, y, shown(`… ${more} more lines   Alt+T shows the whole change`), FAINT, bg)
     // the keys, as buttons
     const keys: [string, string, () => void][] = q.kind === "device"
       ? [
@@ -656,7 +660,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const buttons = (row: [string, string, () => void][], ky: number) => {
       let kx = x + 2
       for (const [k, label, act] of row) {
-        const chip = ` ${k} `, wide = chip.length + 1 + label.length
+        const chip = ` ${shown(k)} `, wide = chip.length + 1 + label.length
         if (kx + wide > x + W - 2) break
         G.str(kx, ky, chip, k === "Alt+Y" ? INK : WHITE, k === "Alt+Y" ? hot : shade(hot, 0.35))
         G.str(kx + chip.length + 1, ky, label, k === "Alt+Y" ? WHITE : SOFT, bg)
@@ -686,7 +690,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       info.push(["Context", SOFT], [`${agent.tokens.toLocaleString("en-US")} tokens`, DIM], [`${pct}% used of ${agent.budget.toLocaleString("en-US")}`, DIM], ["", 0])
       info.push(["Project", SOFT], [folder() || "none open", DIM], ["", 0])
       const w = agent.who, m = agent.model, hostedBy = m && m.local === false ? m.provider || "a provider" : !m && cfg.kind === "anthropic" ? cfg.provider : ""
-      if (w) info.push(["Agent", SOFT], [w.title, DIM], [w.model || "its own choice of model", DIM], ["", 0], ["Hands", SOFT], ["works in its own copy", DIM], [`${modeLabel()}, where it asks (Shift+Tab)`, DIM], ["/land brings its work in", DIM])
+      if (w) info.push(["Agent", SOFT], [w.title, DIM], [w.model || "its own choice of model", DIM], ["", 0], ["Hands", SOFT], ["works in its own copy", DIM], [shown(`${modeLabel()}, where it asks (Shift+Tab)`), DIM], ["/land brings its work in", DIM])
       else info.push(["Model", SOFT], [m?.model || cfg.model, DIM], [hostedBy ? `hosted: sent to ${hostedBy}` : "runs on your machine", DIM])
       const u = agent.usage
       if (!w && u && (u.input || u.output))
@@ -694,7 +698,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (!w) info.push(["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
       const how = mode === "auto" ? "asking if risky" : "asking first"
       if (w) {} // said above
-      else if (mode === "read" && (handsOut() || cfg.hands.length > 1)) info.push(["read only for now (Shift+Tab)", DIM])
+      else if (mode === "read" && (handsOut() || cfg.hands.length > 1)) info.push([shown("read only for now (Shift+Tab)"), DIM])
       else if (handsOut()) info.push([`hands work to agents, ${how}`, DIM])
       else {
         if (cfg.hands.includes("write")) info.push([`changes files, ${how}`, DIM])
@@ -703,16 +707,16 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (env.link) info.push(["", 0], ["Link", SOFT], [env.link, DIM])
     }
     // the other sessions at work, where they can be seen without asking; the whole list is a key away
-    const others = (sessions ?? []).filter((s) => !here(s) && working(s)), shown = h < 40 ? 0 : Math.min(others.length, 3)
+    const others = (sessions ?? []).filter((s) => !here(s) && working(s)), count = h < 40 ? 0 : Math.min(others.length, 3)
     const about: (string | undefined)[] = []
     if (env.openSession) {
-      const rows: [string, number][] = shown ? [["Active agents", SOFT]] : []
-      for (const s of others.slice(0, shown)) {
+      const rows: [string, number][] = count ? [["Active agents", SOFT]] : []
+      for (const s of others.slice(0, count)) {
         about[rows.length] = about[rows.length + 1] = s.id
         rows.push([s.title, WHITE], s.waiting ? [`◆ needs you: ${s.waiting}`, DANGER] : [`  ${s.agent ? `${s.agent} · ` : ""}${s.doing || "thinking"}`, DIM])
       }
-      if (shown) rows.push(["", 0])
-      rows.push([`${others.length > shown ? `${others.length} working · ` : ""}Alt+S sessions`, DIM], ["", 0])
+      if (count) rows.push(["", 0])
+      rows.push([`${others.length > count ? `${others.length} working · ` : ""}${shown("Alt+S sessions")}`, DIM], ["", 0])
       info.unshift(...rows)
     }
     const y0 = h - 2 - info.length
@@ -863,7 +867,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         if (!env.openSession) return busy && env.stop(), env.forget()
         const left = busy
         openSession(null)
-        return say(left ? "A new session. The last one is still working: Alt+S shows it." : "A new session. Alt+S goes back to the last one.")
+        return say(left ? shown("A new session. The last one is still working: Alt+S shows it.") : shown("A new session. Alt+S goes back to the last one."))
       }
       if (cmd === "/resume") {
         editor.take()
@@ -874,7 +878,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (cmd === "/mode") {
         editor.take()
         const arg = s.split(/\s+/)[1]?.toLowerCase()
-        if (!arg) return say(`Now: ${MODES.find((m) => m.id === mode)!.name}. /mode read, ask or auto switches; so does Shift+Tab.`)
+        if (!arg) return say(shown(`Now: ${MODES.find((m) => m.id === mode)!.name}. /mode read, ask or auto switches; so does Shift+Tab.`))
         const to = MODES.find((m) => m.id === arg)
         return to ? setMode(to.id) : say(`${arg} is not a mode: read, ask or auto.`)
       }
@@ -889,7 +893,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/land") {
         editor.take()
-        if (!agent.who || !env.land) return say("Open an agent's session first (Alt+S): /land brings its work into your branch.")
+        if (!agent.who || !env.land) return say(shown("Open an agent's session first (Alt+S): /land brings its work into your branch."))
         return busy ? say("It is still working: land it when it is done.") : env.land()
       }
       if (cmd === "/project") {
@@ -915,7 +919,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/help") {
         editor.take()
-        return say("Shift+Tab mode   Alt+S sessions   Alt+B back from an agent   Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands")
+        return say(shown("Shift+Tab mode   Alt+S sessions   Alt+B back from an agent   Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands"))
       }
       return say(`${cmd} is not a command. Type / to see them.`)
     }
@@ -933,9 +937,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
 
   function press(e: Key): boolean {
-    const k = e.key
     mark = null
     if (setup) return setup.press(e, art.t)
+    e = optioned(e, !!(focus ? find : editor.text))
+    const k = e.key
     // any key skips the introduction, and is not typed
     if (art.introducing) {
       art.skip()
@@ -944,7 +949,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (e.altKey && k.toLowerCase() === "s") return focus ? closePanel() : openPanel(), true
     if (focus && !(e.altKey && k.toLowerCase() !== "d") && !(k === "Tab" && e.shiftKey)) return pressPanel(e)
     if (e.altKey && k.length === 1) {
-      const c = k.toLowerCase()
+      const c = shortcut(k)
       const q = asking[0]
       if (q && (c === "y" || c === "n" || (c === "a" && q.risk !== "sensitive"))) {
         if (q.kind === "device") env.decideDevice?.(q.node!, c !== "n", c === "a")
@@ -963,6 +968,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         art.resetBoxes()
       } else if (c === "c") mono = !mono
       else if (c === "v") chat.raw = !chat.raw
+      else if (e.typed) editor.insert(e.typed) // no shortcut: the symbol itself was meant
       else return false
       return true
     }
@@ -993,8 +999,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   function approvalHint() {
     const q = asking[0]
-    if (q?.kind === "device") return "Alt+Y let it in · Alt+N turn it away"
-    return q?.risk === "sensitive" ? "Alt+Y do it · Alt+N don't" : "Alt+Y do it · Alt+N don't · Alt+A always"
+    if (q?.kind === "device") return shown("Alt+Y let it in · Alt+N turn it away")
+    return q?.risk === "sensitive" ? shown("Alt+Y do it · Alt+N don't") : shown("Alt+Y do it · Alt+N don't · Alt+A always")
   }
 
   /** the chat, or him with the conversation beside him */
@@ -1054,7 +1060,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       const y = top + i, on = i === pick, bg = on ? shade(accent, 0.32) : RAISED
       G.fill(x, x + W, y, bg)
       G.str(x + 2, y, c.name, on ? WHITE : accent, bg)
-      G.str(x + col, y, c.does.slice(0, Math.max(0, W - col - 2)), on ? WHITE : DIM, bg)
+      G.str(x + col, y, shown(c.does).slice(0, Math.max(0, W - col - 2)), on ? WHITE : DIM, bg)
       hits.push([x, y, W, () => (editor.set(c.name), send())])
     })
   }
@@ -1180,7 +1186,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "worker":
         started = true
         if (team.on && ev.state !== "working") say(ev.text.split("\n")[0]!)
-        for (const text of [...ev.text.split("\n"), ...(ev.state === "working" ? ["Alt+S follows it."] : [])]) chat.add({ k: "sys", who: "ICARUS", text })
+        for (const text of [...ev.text.split("\n"), ...(ev.state === "working" ? [shown("Alt+S follows it.")] : [])]) chat.add({ k: "sys", who: "ICARUS", text })
         break
       case "device": {
         const id = `device:${ev.node}`
