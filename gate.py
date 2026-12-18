@@ -14,6 +14,15 @@ Risk tiers
                escalates, publishes or pipes the network into a shell: always asked, whatever
                the allowlist says (the idea of Icarus's capability_registry)
 
+Modes, switched at any moment, one per session (mode.set)
+    read   reading goes ahead; every change and command is refused, without asking
+    ask    reading goes ahead; every change and command asks (the default)
+    auto   changes in the project and commands that look harmless go ahead; what `assess` finds
+           risky asks. It reads the command's text, so it is a seat belt, not a sandbox: a script
+           the project holds can do anything once it runs.
+Deny rules and a "deny" default hold in every mode, and the hands given in setup are the limit:
+no mode gives the agent a tool it was not given.
+
 The policy file (approvals.json, beside the Portal's config) is plain JSON, so it can be read
 and edited by hand:
 
@@ -48,8 +57,28 @@ SENSITIVE_PATHS = [
 DANGEROUS = re.compile(
     r"(\brm\s+-[a-z]*[rf]|\bsudo\b|\bsu\b|\bdd\b|\bmkfs|\bchmod\s+-R|\bchown\b|"
     r"\bgit\s+(push|reset\s+--hard|clean|filter-branch)|\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh|"
-    r">\s*/dev/|\bshutdown\b|\breboot\b|\bsystemctl\b|\bkill(all)?\b|:\(\)\s*\{)"
+    r">\s*/dev/(?!null\b)|\bshutdown\b|\breboot\b|\bsystemctl\b|\bkill(all)?\b|:\(\)\s*\{)"
 )
+
+MODES = ("read", "ask", "auto")
+
+# In auto mode, commands that ask although they are not DANGEROUS, and why.
+_START = r"(?:^|[\s;&|({\\'\"/])"  # a word that starts a command or follows one
+RISKY = [(re.compile(pattern), why) for pattern, why in [
+    (_START + r"(rm|rmdir|unlink|shred|truncate)\b|\s-delete\b|"
+     r"\bgit\b.*\b(rm|restore|checkout|switch|stash|rebase|reset|branch\s+-[dD]|config)\b",
+     "it deletes or discards something"),
+    (_START + r"(curl|wget|ssh|scp|sftp|rsync|nc|ncat|telnet|ftp|gh|docker|podman|kubectl)\b|"
+     r"\bgit\b.*\b(fetch|pull|clone|remote)\b", "it reaches beyond this machine"),
+    (_START + r"(pip3?|pipx|uv|npm|npx|pnpm|yarn|bun|bunx|cargo|gem|go|apt|apt-get|pacman|yay|paru|dnf|brew)\b"
+     r".*\s(install|i|add|get|remove|uninstall|publish|dlx|-[SRU]\w*)\b|" + _START + r"(npx|bunx)\b|"
+     r"\bmake\b.*\binstall\b",
+     "it installs or removes software"),
+    (_START + r"(eval|exec|source|xargs|env|printenv|(ba|z|fi|da|k)?sh)\b|\$\(|`|[<>]\(|\s-exec(dir)?\b|"
+     r"\b(python|perl|ruby|node|bun|deno|php)[\d.]*\s+(-\S+\s+)*-{1,2}(c|e|r|p|eval|print)\b|<<",
+     "it runs something that cannot be checked"),
+    (_START + r"(crontab|at|nohup|setsid|disown|systemd-run)\b", "it leaves something running"),
+]]
 
 
 @dataclass
@@ -104,6 +133,28 @@ def describe(tool: str, args: dict, root: Path) -> Request:
     return Request(tool, rel, summary, detail, "sensitive" if _sensitive_path(rel) else "write")
 
 
+def assess(request: Request, root: str) -> str:
+    """Why auto mode asks before this, or "" when it goes ahead."""
+    if request.risk == "sensitive":
+        return "it is sensitive"
+    if request.tool != "run_command":
+        return "" if request.risk == "write" else "it is not a change to a project file"
+    for pattern, why in RISKY:
+        if pattern.search(request.subject):
+            return why
+    base = Path(root).resolve()
+    for word in re.split(r"[\s=:;|&<>()'\",]+", request.subject):
+        if _sensitive_path(word) or word.rstrip("/").endswith(".git"):
+            return "it touches something that may be secret"
+        if word in ("", "/dev/null"):
+            continue
+        if word.startswith("~") or "$" in word or (
+                (word.startswith("/") or ".." in word.split("/"))
+                and not (base / word).resolve().is_relative_to(base)):
+            return "it may reach outside the project"
+    return ""
+
+
 def _one_line(text: str, limit: int) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -147,17 +198,23 @@ class Policy:
         self.allow = [r for r in saved.get("allow", []) if isinstance(r, dict)]
         self.deny = [r for r in saved.get("deny", []) if isinstance(r, dict)]
 
-    def decide(self, request: Request, root: str) -> tuple[str, dict | None]:
-        """("deny" | "allow" | "ask", the rule that decided, if one did)."""
+    def decide(self, request: Request, root: str, mode: str = "ask") -> tuple[str, dict | None]:
+        """("deny" | "allow" | "ask", what decided: the rule, {"mode": mode}, or None)."""
         self.load()  # edited by hand, or by another session's "always"
         for rule in self.deny:
             if _matches(rule, request, root):
                 return "deny", rule
+        if mode == "read":
+            return "deny", {"mode": mode}
         if request.risk != "sensitive":
             for rule in self.allow:
                 if _matches(rule, request, root):
                     return "allow", rule
-        return ("deny" if self.default == "deny" else "ask"), None
+        if self.default == "deny":
+            return "deny", None
+        if mode == "auto" and not assess(request, root):
+            return "allow", {"mode": mode}
+        return "ask", None
 
     def remember(self, request: Request, root: str, by: str) -> dict | None:
         """Allow exactly this from now on ("always"). Sensitive requests are never remembered."""

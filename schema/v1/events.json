@@ -270,6 +270,22 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "session.mode"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/session_mode"
+              }
+            }
+          }
         }
       ]
     },
@@ -374,6 +390,21 @@
               "type": "boolean"
             }
           }
+        },
+        "mode": {
+          "enum": [
+            "read",
+            "ask",
+            "auto"
+          ],
+          "description": "the session's permission mode (see mode_set)"
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "the turns being answered or queued now"
         }
       }
     },
@@ -565,7 +596,9 @@
             "approval.decision",
             "session.new",
             "project.open",
-            "device.decision"
+            "device.decision",
+            "mode.set",
+            "session.delete"
           ]
         },
         "data": {
@@ -668,6 +701,38 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "mode.set"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/mode_set"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "session.delete"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/session_delete"
+              }
+            }
+          }
         }
       ]
     },
@@ -747,6 +812,10 @@
               }
             }
           }
+        },
+        "new": {
+          "type": "boolean",
+          "description": "true: start a session of its own (with root, that project open in it) instead of following the latest"
         }
       }
     },
@@ -1079,6 +1148,55 @@
           "items": {
             "type": "string"
           }
+        }
+      }
+    },
+    "mode_set": {
+      "description": "Switch the session's permission mode, at once, even during a turn. read: changes and commands are refused; ask: each one asks; auto: the ones that look harmless go ahead and the rest ask. Needs the approve permission. The hands given in the config stay the limit.",
+      "type": "object",
+      "required": [
+        "mode"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "read",
+            "ask",
+            "auto"
+          ]
+        }
+      }
+    },
+    "session_mode": {
+      "description": "The session's permission mode changed.",
+      "type": "object",
+      "required": [
+        "mode",
+        "by"
+      ],
+      "properties": {
+        "mode": {
+          "enum": [
+            "read",
+            "ask",
+            "auto"
+          ]
+        },
+        "by": {
+          "type": "string",
+          "description": "the device, or local"
+        }
+      }
+    },
+    "session_delete": {
+      "description": "Erase a session for good: its events, its window and its conversation, stopping what it is doing. Only this machine may. Connections following it are closed with the reason \"no session\".",
+      "type": "object",
+      "required": [
+        "session"
+      ],
+      "properties": {
+        "session": {
+          "type": "string"
         }
       }
     }

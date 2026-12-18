@@ -2,8 +2,9 @@
 and on the next port the desktop's model for paired devices (model.py).
 
 A connection starts with the client's hello, which names a session to follow: a session id,
-or else the latest session of that surface kind, started with no project open if there is
-none. A session is a conversation, not a folder: any client that may chat opens one of the
+or `new` for one of its own (each TUI window starts one), or else the latest session of that
+surface kind, started with no project open if there is none. A session nobody follows rests:
+its agent ends and it is kept, to be followed again by id. A session is a conversation, not a folder: any client that may chat opens one of the
 listed projects in it (project.open, projects.py). Only this machine may name a folder in its
 hello (`root`), which opens it as a project. The agent's settings are the config's
 (daexconfig.py): when the file changes, each session's agent restarts before its next turn,
@@ -19,6 +20,7 @@ import json
 import logging
 import os
 import signal
+import time
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -28,6 +30,7 @@ from websockets.exceptions import ConnectionClosed
 
 import daexconfig
 import events
+import memory_store
 import projects
 
 from .auth import Caller, Gate, Refused, tailnet_addresses
@@ -40,10 +43,12 @@ from .sessions import Connection, Session, new_row
 log = logging.getLogger("portal")
 HELLO_TIMEOUT = 10.0
 WATCH_EVERY = 5.0  # how often pairing requests are checked against the device records
+REST_AFTER = 60.0  # how long nobody follows a session before its agent ends
 CONFIG_EVERY = 2.0  # how often the config file is looked at for changes
 # What each client event needs the caller to be allowed.
 NEEDS = {events.MESSAGE_USER: "chat", events.SESSION_NEW: "chat", events.TURN_CONTROL: "chat",
-         events.PROJECT_OPEN: "chat", events.APPROVAL_DECISION: "approve"}
+         events.PROJECT_OPEN: "chat", events.APPROVAL_DECISION: "approve",
+         events.MODE_SET: "approve"}  # auto mode approves ahead, so it needs the same
 
 
 def notice(kind: str, data: dict, stream: str = "session:none") -> dict:
@@ -69,6 +74,7 @@ class Portal:
         self.started = events.now()
         self.code = code_version()  # the checkout it runs, so `daex doctor` can tell it is stale
         self._config_seen = _config_mtime()
+        self._tasks: set[asyncio.Task] = set()  # held until done, or they could be collected
 
     # ---- HTTP, and the check before a WebSocket opens ----
     async def process_request(self, connection: ServerConnection, request):
@@ -203,13 +209,68 @@ class Portal:
                 self.tell_local(events.DEVICE_DECISION,
                                 {"node": knock.node, "decision": "gone", "by": "core"})
 
+    async def rest_idle(self) -> None:
+        """End the agents of sessions nobody has followed for a while. One where nothing was
+        ever asked leaves no trace: it was a window opened and closed."""
+        for row in self.log.sessions():  # left by a Portal that stopped before it got to them
+            if row.active < time.time() - 86_400 and self._never_used(row):
+                self._drop(row)
+        while True:
+            await asyncio.sleep(min(WATCH_EVERY, REST_AFTER))
+            for session in list(self.sessions.values()):
+                if not session.idle:
+                    session.idle_since = None
+                    continue
+                if session.idle_since is None:
+                    session.idle_since = time.monotonic()
+                if time.monotonic() - session.idle_since < REST_AFTER:
+                    continue
+                try:
+                    if session.running:
+                        log.info("%s rests: nobody follows it", session.row.id)
+                        await session.rest()
+                    if session.idle and not session.running and self._never_used(session.row):
+                        self.sessions.pop(session.row.id, None)
+                        self._drop(session.row)
+                except Exception:  # one session's trouble must not stop the others' rest
+                    log.exception("resting %s failed", session.row.id)
+
+    def _never_used(self, row) -> bool:
+        return not row.title and not self.log.asked(row.id)
+
+    def _drop(self, row) -> None:
+        self.log.remove_session(row.id)
+        Path(row.memory).unlink(missing_ok=True)
+
+    async def delete_session(self, session_id: str) -> None:
+        """Erase a session: its log, its window and its conversation in the store. The record of
+        approvals stays: it is the audit trail."""
+        row, live = self.log.session(session_id), self.sessions.pop(session_id, None)
+        if row is None:
+            return
+        self.log.remove_session(session_id)  # gone from the list at once
+        if live:
+            row = live.row
+            await live.delete()
+        Path(row.memory).unlink(missing_ok=True)  # after its agent, which may write it last
+        others = {r.conversation for r in self.log.sessions()}
+        await asyncio.to_thread(memory_store.erase, state_dir() / "memory.db", row.id,
+                                row.conversation, others)
+        log.info("%s deleted", session_id)
+
     def listing(self) -> list[dict]:
         out = []
+        listed = projects.load()
         for row in self.log.sessions():
             live = self.sessions.get(row.id)
             out.append({"session": row.id, "conversation": row.conversation, "surface": row.surface,
-                        "root": row.root, "active": row.active,
+                        "root": row.root, "active": row.active, "title": row.title, "mode": row.mode,
+                        "project": _project_name(row.root, listed),
                         "running": bool(live and live.running),
+                        # what it is at, with or without a window: questions being answered, the
+                        # latest step, and the first approval it waits for
+                        "busy": len(live.pending) if live else 0, "doing": live.doing if live else "",
+                        "waiting": next((e["data"]["summary"] for e in self.log.pending_approvals(row.id)), ""),
                         "followers": len(live.connections) if live else 0,
                         "last": self.log.last(f"session:{row.id}")})
         return out
@@ -247,7 +308,8 @@ class Portal:
             **({"model": info["model"]} if isinstance(info.get("model"), dict) else {}),
             "budget": int(info.get("budget") or session.settings.budget),
             "max_turns": session.settings.max_turns,
-            "hands": list(info.get("hands") or session.settings.hands),
+            "hands": list(info.get("hands") or session.settings.hands), "mode": session.row.mode,
+            "turns": sorted(session.pending),
             "connection": connection.id, "last": last}, session.stream))
         session.attach(connection, since if isinstance(since, int) else None)
         if caller.who == "local":  # devices still waiting for an answer
@@ -272,6 +334,13 @@ class Portal:
                 await ws.send(json.dumps(event))
             except ConnectionClosed:
                 return
+        if connection.closing:
+            await ws.close(1008, connection.closing)
+
+    def _deleted(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            log.error("deleting a session failed", exc_info=task.exception())
 
     async def receive(self, session: Session, connection: Connection, raw) -> None:
         try:
@@ -288,6 +357,16 @@ class Portal:
         if event["type"] == events.DEVICE_DECISION:  # the Portal's own business, not the agent's
             refused = self.decide_device(connection, event["data"])
             return connection.put(refused) if refused else None
+        if event["type"] == events.SESSION_DELETE:
+            wanted = str(event["data"].get("session") or "")
+            if connection.who != "local":
+                return connection.put(refusal("protocol", "only this machine may delete a session", session.stream))
+            if self.log.session(wanted) is None:
+                return connection.put(refusal("conflict", f"no session {wanted}", session.stream))
+            task = asyncio.create_task(self.delete_session(wanted))
+            self._tasks.add(task)
+            task.add_done_callback(self._deleted)
+            return None
         try:
             await session.send(connection, event)
         except ValueError as exc:  # a project that is not one of the user's
@@ -313,10 +392,14 @@ class Portal:
             if not folder.is_dir():
                 raise ValueError(f"{folder} is not a folder")
             open_root = (projects.find(str(folder)) or projects.add(folder)).root
+        if hello.get("new") and "chat" not in caller.may:
+            raise ValueError(f"{caller.who} may not start a session")
         if hello.get("session"):
             row = self.log.session(str(hello["session"]))
             if row is None:
                 raise LookupError(f"no session {hello['session']}")
+        elif hello.get("new"):
+            row = new_row(self.log, surface, open_root or "", adopt=False)
         else:
             row = self.log.find(surface)
             if row is None:  # the first conversation: with the named folder open, or none
@@ -325,6 +408,8 @@ class Portal:
             open_root = None  # already open
 
         session = self.sessions.get(row.id)
+        if session is not None:
+            session.idle_since = None  # somebody is coming: not now
         if session is None:
             session = self.sessions[row.id] = Session(row, settings, caps, self.log)
             await session.start()
@@ -332,6 +417,8 @@ class Portal:
             await session.restart(settings)
         elif not session.running:
             await session.start()
+        if session.deleted:
+            raise LookupError(f"no session {row.id}")
         if open_root:  # after any turn already running, as a question would be
             session.open(open_root, caller.who)
         return session
@@ -408,6 +495,7 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
     done = loop.create_future()
     watcher = asyncio.create_task(portal.watch_pairing())
     config_watcher = asyncio.create_task(portal.watch_config())
+    rester = asyncio.create_task(portal.rest_idle())
 
     def stop() -> None:
         loop.call_soon_threadsafe(lambda: done.done() or done.set_result(None))
@@ -431,4 +519,5 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
         lent.close()
     watcher.cancel()
     config_watcher.cancel()
+    rester.cancel()
     await portal.close()

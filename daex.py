@@ -33,7 +33,7 @@ READ_ONLY = ("You can read it but not change it: list folders, find files, searc
 
 HOME_PROMPT = (
     "You are Icarus, the user's assistant on their own computer. No project is open, so there "
-    "are no files to look at: talk about whatever they bring up. {projects}Never state a value "
+    "are no files to look at: talk about whatever they bring up. {projects}{tools}Never state a value "
     "you cannot see in a result, a note or one of your own earlier answers. Save facts worth "
     "keeping with save_note."
 )
@@ -49,7 +49,13 @@ def system_prompt(root, hands=("read",), projects: list[str] | None = None) -> s
         listed = (f"Their projects are {', '.join(projects)}: when they ask about one, open it "
                   "with open_project first, then look things up instead of assuming. "
                   if projects else "")
-        return HOME_PROMPT.format(projects=listed)
+        does = ["read its files"] + (["change them"] if "write" in hands else []) + (
+            ["run commands there"] if "run" in hands else [])
+        does = does[0] if len(does) == 1 else ", ".join(does[:-1]) + " and " + does[-1]
+        # Without this a model asked to write a file here says, and notes, that it never can.
+        tools = (f"Opening a project gives you the tools to {does}; until then they are only "
+                 "not here yet, so open the project instead of saying you cannot. " if projects else "")
+        return HOME_PROMPT.format(projects=listed, tools=tools)
     switch = (" If the talk moves to another of the user's projects, open it with open_project; "
               "if it moves away from projects altogether, answer anyway." if projects else "")
     return _project_prompt(root, hands) + switch
@@ -65,8 +71,10 @@ def _project_prompt(root, hands) -> str:
         can.append("run shell commands in the folder with run_command")
     listed = can[0] + "".join(f", {c}" for c in can[1:-1]) + f", and {can[-1]}"
     return SYSTEM_PROMPT.format(root=root, can=listed + ". " + (
-        "Each change or command waits for the user's approval. If they say no, do not try "
-        "another way to do the same thing; say what you wanted to do and why."))
+        "Call these tools directly instead of asking in words first: the user's approval is "
+        "asked for you when it is needed. If they say no, do not try another way to do the same "
+        "thing; say what you wanted to do and why. The tools you have are the ones given to you "
+        "now, even if a note or an earlier answer says one is missing."))
 
 
 DIM, RESET = ("\033[2m", "\033[0m") if sys.stdout.isatty() else ("", "")

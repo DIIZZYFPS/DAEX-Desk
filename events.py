@@ -25,11 +25,13 @@ TURN_CONTROL = "turn.control"
 APPROVAL_DECISION = "approval.decision"
 SESSION_NEW = "session.new"  # DAEX addition: forget the conversation
 PROJECT_OPEN = "project.open"  # DAEX addition: open one of the user's projects, or none
+MODE_SET = "mode.set"  # DAEX addition: read, ask or auto (gate.MODES), from now on
 DEVICE_DECISION = "device.decision"  # DAEX addition: let a device connect (this machine only)
+SESSION_DELETE = "session.delete"  # DAEX addition: erase a session (this machine only)
 # Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
-CONTROL = {TURN_CONTROL, APPROVAL_DECISION}
+CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET}
 CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW, PROJECT_OPEN,
-                DEVICE_DECISION}
+                DEVICE_DECISION, MODE_SET, SESSION_DELETE}
 
 # Core to client (and message.user, echoed to every connection with the session's turn).
 STATUS = "status"
@@ -38,6 +40,7 @@ ERROR = "error"
 SESSION_RESET = "session.reset"  # DAEX addition: the conversation was forgotten
 APPROVAL_REQUEST = "approval.request"  # and approval.decision, echoed with who answered
 SESSION_PROJECT = "session.project"  # DAEX addition: the project open in the conversation changed
+SESSION_MODE = "session.mode"  # DAEX addition: the permission mode, and who changed it
 DEVICE_REQUEST = "device.request"  # DAEX addition: an unknown device asked to connect
 
 ICARUS = {"kind": "icarus", "name": "Icarus"}

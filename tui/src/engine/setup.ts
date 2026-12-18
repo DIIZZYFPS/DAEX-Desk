@@ -101,7 +101,7 @@ const STEP = [
   { id: "found", ask: "This is what is already here.", note: "Nothing has been changed.", part: "contour", focus: null },
   { id: "you", ask: "What should you be called?", note: "", part: "legs", focus: ["FOOT_R", "FOOT_L"] },
   { id: "mind", ask: "What should it think with?", note: "A server on this machine, or a hosted model. You can change this any time.", part: "head", focus: ["HEAD"] },
-  { id: "hands", ask: "What may it do?", note: "Space gives or takes a hand. Changing files and running commands ask you first, each time, here or on the phone.", part: "arms", focus: ["HAND_L", "HAND_R"] },
+  { id: "hands", ask: "What may it do?", note: "Space gives or takes a hand. Changing files and running commands ask you first, here or on the phone; Shift+Tab switches that.", part: "arms", focus: ["HAND_L", "HAND_R"] },
   { id: "limits", ask: "How much may it take on at once?", note: "Past this it forgets old tool output first. He brightens as it fills.", part: "torso", focus: ["main"] },
   { id: "work", ask: "What may it see?", note: "It reads only the folder you pick. Nothing is opened until you pick it.", part: "wings", focus: ["WING_SHEAR_L", "WING_SHEAR_R"] },
   { id: "look", ask: "How should it look?", note: "", part: "feathers", focus: ["main"] },

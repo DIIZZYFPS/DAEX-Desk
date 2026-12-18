@@ -13,7 +13,7 @@ const CFG: Config = {
 
 function harness(cfg: Config | null, size: [number, number] = [160, 48], link = "", keys: Record<string, boolean> = {}, secrets: string[] = [],
   signIn?: (provider: string) => Promise<{ ok: boolean; email?: string; models?: string[]; problem?: string }>,
-  extra: Partial<Env["setup"]> = {}) {
+  extra: Partial<Env["setup"]> = {}, more: Partial<Env> = {}) {
   let clock = 0
   const asked: string[] = [], calls: string[] = []
   const env: Env = {
@@ -28,6 +28,7 @@ function harness(cfg: Config | null, size: [number, number] = [160, 48], link = 
       detect: () => {}, folder: (p) => p, tilde: (p) => p, hasKey: (ref) => secrets.includes(ref), signIn, ...extra,
       check: async (i) => ({ ok: true, text: `check ${i}` }),
     },
+    ...more,
   }
   const app = createApp(env, cfg ? structuredClone(cfg) : null)
   const step = (secs: number, fps = 30) => {
@@ -140,6 +141,143 @@ describe("projects", () => {
     s = h.text(h.step(0.5))
     expect(s).toContain("Icarus put icarus away. No project is open.")
     expect(s).toContain("no project open")
+  })
+})
+
+describe("permission modes", () => {
+  const HANDS = { ...CFG, hands: ["read", "write", "run"] }
+  test("Shift+Tab goes round them, /mode names one, and the prompt says which it is", () => {
+    const h = harness(HANDS, undefined, undefined, undefined, undefined, undefined, undefined, { setMode: (m) => (h.calls.push(`mode ${m}`), true) })
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "ready", restored: 0, mode: "ask" })
+    h.type("hi")
+    h.key("Enter")
+    expect(h.text(h.step(0.5))).toContain("changes, runs · asks first")
+    h.key("Tab", { shiftKey: true })
+    expect(h.calls).toContain("mode auto")
+    h.app.onAgent({ type: "mode", mode: "auto", by: "local" })
+    expect(h.text(h.step(0.5))).toContain("changes, runs · auto")
+    h.type("/mode re")
+    h.key("Enter")
+    expect(h.calls).toContain("mode read")
+    h.app.onAgent({ type: "mode", mode: "read", by: "pixel-8" })
+    const s = h.text(h.step(0.5))
+    expect(s).toContain("read only for now")
+    expect(s).toContain("Pixel-8 switched to read only.")
+  })
+  test("a mode cannot give what setup did not", () => {
+    const h = harness(CFG, undefined, undefined, undefined, undefined, undefined, undefined, { setMode: (m) => (h.calls.push(`mode ${m}`), true) })
+    h.app.recall(null)
+    h.step(5)
+    h.key("Tab", { shiftKey: true })
+    expect(h.calls).toEqual([])
+    expect(h.text(h.step(0.2))).toContain("only given reading")
+  })
+})
+
+describe("sessions", () => {
+  const one = (id: string, title: string, more = {}) => ({ id, title, project: "daex-desk", active: Date.now() - 120_000, busy: false, doing: "", waiting: "", ...more })
+  const open = (size: [number, number] = [160, 48]) => {
+    let bells = 0
+    const h = harness(CFG, size, undefined, undefined, undefined, undefined, undefined,
+      { openSession: (id) => h.calls.push(`session ${id}`), deleteSession: (id) => h.calls.push(`delete ${id}`), bell: () => bells++ })
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "ready", restored: 0, session: "s_me", project: "daex-desk", root: "/tmp/project", projects: [] })
+    h.type("something else")
+    h.key("Enter")
+    h.app.onAgent({ type: "reply", text: "Yes.", done: true, reason: "answered", turns: 1 })
+    return { ...h, bells: () => bells }
+  }
+
+  test("the panel puts those at work first, typing narrows it, Enter shows one's past without ringing", () => {
+    const h = open()
+    h.app.onSessions([one("s_me", "something else"), one("s_1", "fix the gate"), one("s_2", "draw wings", { project: "icarus", busy: true, doing: "reading art.ts" })])
+    h.key("s", { altKey: true })
+    let s = h.text(h.step(0.3))
+    expect(s).toContain("SESSIONS")
+    expect(s).toContain("1 working")
+    expect(s).toContain("reading art.ts")
+    expect(s.indexOf("draw wings")).toBeLessThan(s.indexOf("fix the gate"))
+    expect(s).toContain("here · daex-desk · 2 min ago")
+    h.type("wing") // goes to the panel, not the prompt
+    s = h.text(h.step(0.2))
+    expect(s).not.toContain("fix the gate")
+    h.key("Enter")
+    expect(h.calls).toEqual(["session s_2"])
+    expect(h.app.log).toEqual([]) // the other session's words are gone
+    h.app.onAgent({ type: "ready", restored: 2, session: "s_2", clear: true, replay: true, project: "icarus", root: "/tmp/icarus", projects: [] })
+    h.app.onAgent({ type: "project", name: "daex-desk", root: "/tmp/project", by: "agent" }) // open then, not now
+    h.app.onAgent({ type: "asked", text: "draw wings" })
+    h.app.onAgent({ type: "approval", id: "a_1", tool: "write_file", summary: "create w", detail: "x", risk: "write", expires: "" })
+    h.app.onAgent({ type: "decided", id: "a_1", decision: "approved", by: "local", always: false })
+    h.app.onAgent({ type: "reply", text: "Drawn.", done: true, reason: "answered", turns: 1 })
+    h.app.onAgent({ type: "asked", text: "and the tail" })
+    h.app.onAgent({ type: "caughtUp", busy: true })
+    s = h.text(h.step(0.5))
+    expect(s).toContain("Drawn.")
+    expect(s).toContain("SESSIONS") // it stays beside the chat, where there is room
+    expect(h.bells()).toBe(0)
+    expect(h.app.busy).toBe(true) // it was still at it
+    h.key("Escape")
+    expect(h.calls).toContain("stop")
+  })
+  test("Delete asks once more, any other key keeps it, and erasing this one starts another", () => {
+    const h = open()
+    h.app.onSessions([one("s_me", "something else"), one("s_1", "fix the gate"), one("s_2", "draw wings")])
+    h.key("s", { altKey: true })
+    h.key("Delete")
+    expect(h.text(h.step(0.2))).toContain("Erase it? Delete again")
+    h.key("Escape")
+    h.key("Delete")
+    expect(h.calls).toEqual([])
+    h.key("Delete")
+    expect(h.calls).toEqual(["delete s_1"])
+    let s = h.text(h.step(0.2))
+    expect(s).not.toMatch(/  fix the gate/)
+    h.type("something")
+    h.key("d", { altKey: true })
+    h.key("d", { altKey: true })
+    expect(h.calls).toEqual(["delete s_1", "session null", "delete s_me"])
+  })
+  test("one working elsewhere shows in the side panel, and says when it needs you or is done", () => {
+    const h = open()
+    h.app.onSessions([one("s_1", "fix the gate", { busy: true, doing: "running tests" })])
+    let s = h.text(h.step(0.3))
+    expect(s).toContain("Active agents")
+    expect(s).toContain("running tests")
+    expect(h.bells()).toBe(0)
+    h.app.onSessions([one("s_1", "fix the gate", { busy: true, waiting: "run `git push`" })])
+    s = h.text(h.step(0.3))
+    expect(s).toContain("needs you: run `git push`")
+    expect(s).toContain("“fix the gate” needs you: Alt+S")
+    h.app.onSessions([one("s_1", "fix the gate")])
+    expect(h.text(h.step(0.3))).toContain("“fix the gate” has finished: Alt+S")
+    expect(h.bells()).toBe(2)
+  })
+  test("many sessions scroll with the choice, on a small window too, and Esc gives the keys back", () => {
+    const h = open([80, 24])
+    h.app.onSessions(Array.from({ length: 60 }, (_, i) => one(`s_${i}`, `task number ${i}.`)))
+    h.type("/resume")
+    h.key("Enter")
+    expect(h.text(h.step(0.3))).toContain("more")
+    for (let i = 0; i < 70; i++) h.key("ArrowDown")
+    expect(h.text(h.step(0.3))).toContain("task number 59.")
+    h.key("Escape")
+    h.type("typed")
+    const s = h.text(h.step(0.3))
+    expect(s).not.toContain("SESSIONS")
+    expect(s).toContain("typed")
+  })
+  test("/new starts another and keeps this one", () => {
+    const h = harness(CFG, undefined, undefined, undefined, undefined, undefined, undefined, { openSession: (id, root) => h.calls.push(`session ${id} ${root}`) })
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "ready", restored: 0, project: "icarus", root: "/tmp/icarus", projects: [] })
+    h.type("/new")
+    h.key("Enter")
+    expect(h.calls).toEqual(["session null /tmp/icarus"]) // with the same project open
   })
 })
 
@@ -316,7 +454,7 @@ describe("chat", () => {
     h.type("/")
     let o = h.step(0.2), s = h.text(o)
     for (const c of ["/new", "/view", "/settings", "/setup", "/help", "/exit"]) expect(s).toContain(c)
-    expect(s).toContain("forget this conversation")
+    expect(s).toContain("this one is kept")
     h.type("se")
     s = h.text(h.step(0.2))
     expect(s).toContain("/settings")

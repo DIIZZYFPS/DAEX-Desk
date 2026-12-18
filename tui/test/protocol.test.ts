@@ -100,10 +100,10 @@ describe("connector and Portal", () => {
     }
   }
 
-  function connect(cursor = false) {
+  function connect(session: string | null = null) {
     const seen: AgentEvent[] = []
     const cfg = testConfig()
-    const conn = new agentMod.AgentConnector(cfg, (e) => seen.push(e), { cursor })
+    const conn = new agentMod.AgentConnector(cfg, (e) => seen.push(e), session)
     const until = async (test: (e: AgentEvent) => boolean, ms = 15_000) => {
       const end = Date.now() + ms
       while (Date.now() < end) {
@@ -146,12 +146,26 @@ describe("connector and Portal", () => {
     conn.close()
   }, 30_000)
 
-  test("two windows follow one session: each sees the other's questions", async () => {
-    const a = connect(), b = connect()
+  test("each window has a session of its own; a window that names one follows it: each sees the other's questions", async () => {
+    const a = connect()
     await a.conn.start()
-    await b.conn.start()
     await a.until(a.type("ready"))
-    await b.until(b.type("ready"))
+    script.push({ delay: 0, text: "only here" })
+    await a.conn.ask("a question of its own")
+    await a.until(a.type("reply"))
+    const [mine] = await agentMod.listSessions()
+    expect(mine).toMatchObject({ title: "a question of its own", project: "project" })
+    const other = connect()
+    await other.conn.start()
+    expect(await other.until(other.type("ready"))).toMatchObject({ restored: 0, clear: true, replay: false })
+    expect((await agentMod.listSessions())[0]!.id).toBe(mine!.id) // the empty one is not offered
+    other.conn.close()
+    const b = connect(mine!.id)
+    await b.conn.start()
+    expect(await b.until(b.type("ready"))).toMatchObject({ clear: true, replay: true })
+    await b.until(b.type("caughtUp"))
+    expect(b.seen.filter((e) => e.type === "asked" || e.type === "reply")).toMatchObject([{ text: "a question of its own" }, { text: "only here" }])
+    a.seen.length = b.seen.length = 0
     script.push({ delay: 0, text: "for both" })
     await b.conn.ask("from the other window")
     expect(await a.until(a.type("asked"))).toEqual({ type: "asked", text: "from the other window" })
@@ -162,8 +176,8 @@ describe("connector and Portal", () => {
     b.conn.close()
   }, 30_000)
 
-  test("an answer that finishes while the window is closed is there when it comes back", async () => {
-    const first = connect(true)
+  test("an answer that finishes while the window is closed is there when its session is opened again", async () => {
+    const first = connect()
     await first.conn.start()
     await first.until(first.type("ready"))
     script.push({ delay: 1_500, text: "answered while you were away" })
@@ -171,10 +185,45 @@ describe("connector and Portal", () => {
     await first.until(first.type("infer"))
     first.conn.close() // the window closes mid-answer
     await Bun.sleep(2_500)
-    const again = connect(true)
+    const again = connect((await agentMod.listSessions())[0]!.id)
     await again.conn.start()
     expect(await again.until((e) => e.type === "reply")).toMatchObject({ text: "answered while you were away" })
     again.conn.close()
+  }, 30_000)
+
+  test("a session left while answering goes on, and can be gone back to, stopped and deleted", async () => {
+    const { conn, seen, until, type } = connect()
+    await conn.start()
+    await until(type("ready"))
+    script.push({ delay: 6_000, text: "too late" })
+    await conn.ask("a long job")
+    await until(type("infer"))
+    await conn.openSession(null) // another, in the same window
+    const job = (await agentMod.listSessions()).find((s) => s.title === "a long job")!
+    expect(job).toMatchObject({ busy: true, doing: "thinking", waiting: "" })
+    seen.length = 0
+    await conn.openSession(job.id)
+    expect(await until(type("caughtUp"))).toEqual({ type: "caughtUp", busy: true })
+    conn.stop()
+    await until(type("stopped"))
+    seen.length = 0
+    conn.deleteSession(job.id)
+    await until(type("gone")) // let go, and on in a new one
+    expect(await until(type("ready"))).toMatchObject({ clear: true, replay: false })
+    expect((await agentMod.listSessions()).some((s) => s.id === job.id)).toBe(false)
+    conn.close()
+  }, 30_000)
+
+  test("a mode is switched, and going to another session leaves it behind", async () => {
+    const { conn, seen, until, type } = connect()
+    await conn.start()
+    expect(await until(type("ready"))).toMatchObject({ mode: "ask" })
+    expect(conn.setMode("auto")).toBe(true)
+    expect(await until(type("mode"))).toEqual({ type: "mode", mode: "auto", by: "local" })
+    seen.length = 0
+    await conn.openSession(null)
+    expect(await until(type("ready"))).toMatchObject({ mode: "ask", clear: true, replay: false })
+    conn.close()
   }, 30_000)
 
   test("forget starts a new conversation", async () => {

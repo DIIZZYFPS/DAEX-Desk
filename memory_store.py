@@ -121,6 +121,32 @@ def _around(text: str, words: list[str], limit: int) -> str:
     return ("…" if start else "") + piece + ("…" if start + limit < len(text) else "")
 
 
+def erase(path: Path, session: str, conversation: str, keep: set[str] = frozenset()) -> None:
+    """Delete what a session said and found: its conversation, and the earlier ones it held,
+    except those in `keep` (other sessions'). Notes meant for every conversation stay."""
+    if not Path(path).exists():
+        return
+    db = _connect(path)
+    try:
+        db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        held = {conversation} | {r[0] for r in db.execute(
+            "SELECT DISTINCT conversation FROM entries WHERE session = ?", (session,))}
+        for c in held - set(keep):
+            # The full-text tables only index the others' rows: each entry is taken out by its text.
+            db.execute("INSERT INTO entries_fts(entries_fts, rowid, title, content) "
+                       "SELECT 'delete', id, title, content FROM entries WHERE conversation = ?", (c,))
+            db.execute("INSERT INTO notes_fts(notes_fts, rowid, content) "
+                       "SELECT 'delete', id, content FROM notes WHERE conversation = ?", (c,))
+            db.execute("DELETE FROM vectors WHERE entry_id IN (SELECT id FROM entries WHERE conversation = ?)", (c,))
+            for table, column in (("entries", "conversation"), ("notes", "conversation"),
+                                  ("summaries", "conversation"), ("conversations", "id")):
+                db.execute(f"DELETE FROM {table} WHERE {column} = ?", (c,))
+        db.execute("COMMIT")
+    finally:
+        db.close()
+
+
 class Embedder:
     """An OpenAI-style /embeddings endpoint. Quiet when it is down: search goes on without it."""
 

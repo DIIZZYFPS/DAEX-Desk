@@ -7,14 +7,22 @@ import { Grid, type Cells } from "./grid"
 import { LineEditor, type Key } from "./input"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
 import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
-import type { ModelInfo, Usage } from "../protocol"
+import type { Mode, ModelInfo, Usage } from "../protocol"
 import TOKENS from "../../../design/tokens.json"
 
 export type { Config, Machine, Key, Entry }
 
+/** a session, whether or not a window is on it: `doing` is its latest step, `waiting` the approval it needs */
+export interface SessionInfo { id: string; title: string; project: string | null; active: number; busy: boolean; doing: string; waiting: string }
+
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
-  | { type: "ready"; restored: number; budget?: number; model?: ModelInfo; project?: string | null; root?: string | null; projects?: { name: string; root: string }[] }
+  | { type: "ready"; restored: number; budget?: number; model?: ModelInfo; project?: string | null; root?: string | null; projects?: { name: string; root: string }[]; mode?: Mode; session?: string
+      clear?: boolean // another session than the one shown
+      replay?: boolean } // its past follows, up to caughtUp
+  | { type: "caughtUp"; busy: boolean } // busy: it is still answering
+  | { type: "gone" } // the session was deleted from another window; a new one follows
+  | { type: "mode"; mode: Mode; by: string } // the permission mode was switched, by anyone
   | { type: "project"; name: string | null; root: string | null; by: string; projects?: { name: string; root: string }[] } // opened or put away, by anyone
   | { type: "device"; node: string; login: string | null; address: string } // an unknown device asks to connect
   | { type: "deviceDecided"; node: string; decision: string; by: string }
@@ -46,6 +54,12 @@ export interface Env {
   decide(id: string, approve: boolean, always?: boolean): void
   /** open a project in the conversation, by name, or none */
   openProject?(name: string | null): void
+  /** switch the permission mode; false when there is no session to switch it in */
+  setMode?(mode: Mode): boolean
+  /** erase a session for good */
+  deleteSession?(id: string): void
+  /** go back to a session, or start another (null) with this folder open; this one is kept */
+  openSession?(id: string | null, root?: string | null): void
   /** let a device that asked connect, or turn it away */
   decideDevice?(node: string, allow: boolean, approve?: boolean): void
   /** call for attention outside the window (the terminal bell); optional */
@@ -66,11 +80,14 @@ export interface Remembered {
   raw: boolean
   mono: boolean
   him?: boolean // the conversation beside him, instead of the chat
+  panel?: boolean // the sessions, in the side panel
 }
 
 /** the slash commands, as the prompt suggests and completes them */
 export const COMMANDS: { name: string; does: string; alias?: string }[] = [
-  { name: "/new", does: "forget this conversation and start fresh" },
+  { name: "/new", does: "start another session; this one is kept" },
+  { name: "/resume", does: "the sessions: go back, delete  (Alt+S)", alias: "/sessions" },
+  { name: "/mode", does: "read only, ask first, or auto  (Shift+Tab)" },
   { name: "/project", does: "open one of your projects, or none: /project name" },
   { name: "/view", does: "switch between the chat and him  (Alt+F)" },
   { name: "/settings", does: "how he looks, the model, the folder, the limits" },
@@ -79,6 +96,17 @@ export const COMMANDS: { name: string; does: string; alias?: string }[] = [
   { name: "/exit", does: "quit", alias: "/quit" },
 ]
 const command = (word: string) => COMMANDS.find((c) => c.name === word || c.alias === word)
+
+/** the permission modes, in the order Shift+Tab goes through them */
+const MODES: { id: Mode; name: string; does: string }[] = [
+  { id: "read", name: "read only", does: "he reads freely; changes and commands are refused" },
+  { id: "ask", name: "asks first", does: "he reads freely; every change and command asks you" },
+  { id: "auto", name: "auto", does: "harmless changes and commands go ahead; risky ones ask" },
+]
+const ago = (at: number) => {
+  const m = Math.max(0, (Date.now() - at) / 60_000)
+  return m < 1 ? "just now" : m < 60 ? `${Math.floor(m)} min ago` : m < 1440 ? `${Math.floor(m / 60)} h ago` : `${Math.floor(m / 1440)} d ago`
+}
 
 const AWAY_MINUTES = 15
 const MONO = hex("#b9b5ad")
@@ -93,9 +121,17 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   let busy = false, voiceUntil = -1, flash: [string, number] = ["", -99], askedAt = 0
   // during a conversation the chat has the screen and he keeps the side panel; `him` puts him back beside it
   let him = false
+  let mode: Mode = "ask"
+  let sessions: SessionInfo[] | null = null // as last listed; null until then
+  const fresh = new Set<string>() // finished while this window was on another, and not looked at since
+  // the sessions panel: `panel` keeps it in the side panel, `focus` gives it the keys (and shows it anywhere).
+  // `sel` is the chosen session's id, or "new"; `sure` the one a second Delete erases
+  let panel = false, focus = false, find = "", sel = "new", sure = ""
+  // a session's past is being shown again: its events are history, and `past` the project open at that point of it
+  let replaying = false, past: string | null = null
   let pick = 0, picked = "" // the suggested command under the arrow, for the line it was chosen on
   // project: the one open in the conversation (null: none); undefined until the agent says
-  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; model?: ModelInfo; usage?: Usage; project?: string | null; root?: string | null; projects: { name: string; root: string }[] } = {
+  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; model?: ModelInfo; usage?: Usage; project?: string | null; root?: string | null; session?: string; projects: { name: string; root: string }[] } = {
     state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8, projects: [],
   }
   // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
@@ -148,7 +184,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function greeting(): string {
     if (agent.state === "down" && agent.error) return agent.error
     if ((first || !chat.log.length) && cfg)
-      return folder() ? `I have you, ${cfg.you}. I can read ${folder()}, and nothing else.` : `I have you, ${cfg.you}. No project is open: ask about anything, or /project opens one.`
+      return folder() ? (cfg.hands.length > 1 ? `I have you, ${cfg.you}. ${folder()} is open.` : `I have you, ${cfg.you}. I can read ${folder()}, and nothing else.`) : `I have you, ${cfg.you}. No project is open: ask about anything, or /project opens one.`
     const asked = chat.log.filter((m) => m.k === "say" && m.who === "you").length
     if (asked && !started) return `${numw(asked)} question${asked > 1 ? "s" : ""} so far. Enter on an empty line shows them.`
     return ""
@@ -157,13 +193,165 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (!cfg) return ""
     const pct = agent.tokens ? `context ${Math.round((agent.tokens / agent.budget) * 100)}%` : ""
     const where = agent.project === undefined ? env.setup.tilde(cfg.root) : agent.root ? env.setup.tilde(agent.root) : "no project"
-    return [where, cfg.model, pct, env.link].filter(Boolean).join(" · ")
+    return [where, cfg.model, pct, chat.full ? "" : modeLabel(), env.link].filter(Boolean).join(" · ")
+  }
+
+  /** what he may do, in a word or two: setup's hands are the limit, the mode what they do now */
+  function modeLabel(): string {
+    if (!cfg || cfg.hands.length < 2) return "reads only"
+    if (mode === "read") return "read only"
+    const can = cfg.hands.includes("run") ? (cfg.hands.includes("write") ? "changes, runs" : "runs commands") : "changes files"
+    return `${can} · ${mode === "auto" ? "auto" : "asks first"}`
+  }
+  function setMode(to: Mode) {
+    if (!cfg || cfg.hands.length < 2) return say("He was only given reading. /settings gives him changing files and running commands.")
+    if (!env.setMode?.(to)) return say("Not connected yet: the mode was not switched.")
+    const m = MODES.find((x) => x.id === to)!
+    say(`${m.name[0]!.toUpperCase() + m.name.slice(1)}: ${m.does}.`)
+  }
+  /** leave this session for another, or a new one; what is shown goes with it */
+  function openSession(id: string | null) {
+    if (!env.openSession) return
+    chat.clear()
+    asking = asking.filter((q) => q.kind === "device")
+    busy = started = false
+    first = !id
+    askedAt = agent.tokens = 0
+    agent.usage = undefined
+    art.want.burn = 0
+    mode = "ask"
+    agent.session = id ?? undefined
+    env.openSession(id, agent.project === undefined ? cfg?.root : agent.root)
+  }
+
+  // ---------- the sessions panel ----------
+  const here = (s: SessionInfo) => s.id === agent.session
+  const working = (s: SessionInfo) => s.busy || !!s.waiting
+  const panelShown = () => focus || (panel && chat.side && !chat.trace)
+  /** what the panel lists: those at work first, whatever the order they were used in */
+  function listed(): SessionInfo[] {
+    const q = find.toLowerCase(), all = (sessions ?? []).filter((s) => `${s.title} ${s.project ?? ""}`.toLowerCase().includes(q))
+    return [...all.filter(working), ...all.filter((s) => !working(s))]
+  }
+  function openPanel(filter = "") {
+    if (!env.openSession) return say("Sessions come with the Portal.")
+    panel = focus = true
+    find = filter
+    sure = ""
+    const all = listed()
+    sel = (all.find((s) => !here(s)) ?? all[0])?.id ?? "new"
+  }
+  function closePanel() {
+    focus = false
+    panel = false
+    find = sure = ""
+  }
+  /** back to the prompt; the panel stays where there is room for it */
+  function leavePanel() {
+    focus = false
+    find = sure = ""
+  }
+  function enter(id: string) {
+    leavePanel()
+    if (id === agent.session) return
+    fresh.delete(id)
+    const left = busy
+    openSession(id === "new" ? null : id)
+    if (left) say("The one you left is still working. Alt+S shows it.")
+  }
+  function erase(id: string) {
+    const s = sessions?.find((x) => x.id === id)
+    if (!s) return
+    if (sure !== id) return void (sure = id)
+    const all = listed(), i = all.findIndex((x) => x.id === id)
+    sel = (all[i + 1] ?? all[i - 1])?.id ?? "new"
+    sure = ""
+    sessions = sessions!.filter((x) => x.id !== id)
+    if (here(s)) openSession(null) // this window goes on in a new one
+    env.deleteSession?.(id)
+    say(`Deleted: ${s.title}`)
+  }
+  function pressPanel(e: Key): boolean {
+    const k = e.key, ids = ["new", ...listed().map((s) => s.id)]
+    const del = k === "Delete" || (e.altKey && k.toLowerCase() === "d")
+    if (!del && sure) {
+      sure = ""
+      if (k === "Escape") return true // only says no to deleting
+    }
+    const move = (d: number) => (sel = ids[clamp(Math.max(0, ids.indexOf(sel)) + d, 0, ids.length - 1)]!)
+    if (del) erase(sel)
+    else if (k === "Escape") find ? (find = "") : leavePanel()
+    else if (k === "ArrowUp") move(-1)
+    else if (k === "ArrowDown") move(1)
+    else if (k === "PageUp") move(-5)
+    else if (k === "PageDown") move(5)
+    else if (k === "Enter") enter(ids.includes(sel) ? sel : ids[1] ?? "new")
+    else if (k === "Backspace") find = find.slice(0, -1)
+    else if ([...k].length === 1 && !e.ctrlKey && !e.altKey) {
+      find += k
+      sel = listed()[0]?.id ?? "new"
+    } else return k === "Tab"
+    return true
+  }
+  function drawSessions(accent: number) {
+    const { w, h } = G, wide = Math.min(SIDE, w - 4), x0 = w - wide, x = x0 + 2, W = wide - 4
+    G.clearRect(x0, 0, w, h)
+    for (let y = 0; y < h; y++) {
+      G.fill(x0, w, y, PANEL)
+      hits.push([x0, y, wide, () => {}]) // what is under it is not clicked through it
+    }
+    const all = listed(), at = all.filter(working).length
+    const put = (y: number, s: string, col: number, bg = PANEL, dx = 0) => G.str(x + dx, y, s.slice(0, W - dx), col, bg)
+    put(1, "SESSIONS", accent)
+    if (at) put(1, `${at} working`, DIM, PANEL, W - `${at} working`.length)
+    put(2, focus ? `› ${find}${art.t % 1.1 < 0.65 ? "▏" : ""}` : "Alt+S to choose", focus ? WHITE : FAINT)
+    if (focus && !find) put(2, "type to find", HINT, PANEL, 4)
+
+    const rows: { id?: string; draw: (y: number, bg: number) => void }[] = []
+    const gap = () => rows.push({ draw: () => {} })
+    const head = (s: string) => rows.push({ draw: (y) => put(y, s, SOFT) })
+    rows.push({ id: "new", draw: (y, bg) => put(y, "+ new session", focus && sel === "new" ? WHITE : accent, bg) })
+    all.forEach((s, i) => {
+      if (i === 0 || i === at) gap(), head(i < at ? "Active" : "Earlier")
+      const mark = s.waiting ? "◆" : s.busy ? "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[env.reduced ? 0 : ((art.t * 8) | 0) % 10]! : fresh.has(s.id) ? "●" : here(s) ? "▸" : " "
+      rows.push({ id: s.id, draw: (y, bg) => (put(y, mark, s.waiting ? DANGER : accent, bg), put(y, s.title, here(s) || (focus && sel === s.id) ? WHITE : SOFT, bg, 2)) })
+      rows.push({ id: s.id, draw: (y, bg) =>
+        sure === s.id ? put(y, `${s.busy ? "Stop and erase" : "Erase"} it? Delete again`, DANGER, bg, 2)
+        : s.waiting ? put(y, `needs you: ${s.waiting}`, DANGER, bg, 2)
+        : put(y, s.busy ? s.doing || "thinking" : `${fresh.has(s.id) ? "finished · " : ""}${here(s) ? "here · " : ""}${s.project ?? "no project"} · ${ago(s.active)}`, DIM, bg, 2) })
+    })
+    if (!all.length) gap(), head(sessions === null ? "listing…" : find ? "none like that" : "none yet")
+
+    const top = 4, vis = Math.max(2, h - 3 - top)
+    const a = rows.findIndex((r) => r.id === sel), b = rows.findLastIndex((r) => r.id === sel)
+    // the chosen one is kept in view, with a little after it
+    const from = focus && a >= 0 ? clamp(b + 3 - vis, 0, Math.max(0, Math.min(a, rows.length - vis))) : 0
+    rows.slice(from, from + vis).forEach((r, i) => {
+      const y = top + i, bg = focus && r.id === sel ? shade(accent, 0.32) : PANEL
+      if (r.id && bg !== PANEL) G.clearRect(x0 + 1, y, w - 1, y + 1), G.fill(x0 + 1, w - 1, y, bg)
+      r.draw(y, bg)
+      const id = r.id
+      if (id) hits.push([x0, y, wide, () => enter(id)])
+    })
+    if (rows.length > from + vis) put(h - 3, `↓ ${Math.ceil((rows.length - from - vis) / 2)} more`, FAINT)
+    put(h - 2, focus ? "enter open · del erase · alt+s hide" : "", DIM)
+  }
+  /** the sessions, as the host lists them every few seconds: says what changed in the ones not on screen */
+  function onSessions(now: SessionInfo[]) {
+    const before = new Map((sessions ?? []).map((s) => [s.id, s]))
+    for (const s of now) {
+      if (here(s)) continue
+      const was = before.get(s.id), name = s.title.length > 40 ? s.title.slice(0, 39) + "…" : s.title
+      if (s.waiting && !was?.waiting) say(`“${name}” needs you: Alt+S`), env.bell?.()
+      else if (was?.busy && !s.busy) fresh.add(s.id), say(`“${name}” has finished: Alt+S`), env.bell?.()
+    }
+    sessions = now
   }
 
   function drawHome() {
     const { w, h } = G, x = Math.max(4, (w >> 1) - 30), g = greeting(), accent = accentNow()
     if (g) wrap(g, 60).forEach((q, i, A) => G.str(x + 2, h - 4 - A.length - 1 + i, q, agent.state === "down" ? hex("#c9a06a") : WHITE))
-    editor.draw(G, x, h - 4, 62, true, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder() || "anything"}` : "", "", commandMark(accent))
+    editor.draw(G, x, h - 4, 62, !focus, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder() || "anything"}` : "", "", commandMark(accent))
     G.str(x + 2, h - 2, status().slice(0, 58), FAINT)
     drawCommands(x, h - 6, accent)
     drawApproval(x, h - 6, 62, accent)
@@ -172,15 +360,19 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const accentNow = () => (mono ? MONO : SCHEMES[look().scheme]?.ui ?? SCHEMES.ash!.ui)
 
   function drawText(R: Layout) {
+    drawWords(R)
+    if (panelShown()) drawSessions(accentNow())
+  }
+  function drawWords(R: Layout) {
     const { h } = G, accent = accentNow(), full = chat.full && !!R.chat
     if (!full) G.str(4, 1, "ICARUS", accent)
     if (art.t - flash[1] < 3.5) G.str(R.chat ? R.chat.x + (full ? 3 : 2) : Math.max(4, (G.w >> 1) - 28), full ? h - 8 : h - 5, flash[0].slice(0, G.w - 8), DIM)
     if (!R.chat) return drawHome()
     chat.draw(G, R, {
-      accent, t: art.t, busy, hits, editor, inputOn: true,
+      accent, t: art.t, busy, hits, editor, inputOn: !focus,
       hint: asking.length ? approvalHint() : busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder() || "anything"}`,
       status: status(), model: cfg?.model, side: full && chat.side, lead: commandMark(accent),
-      hands: !cfg || cfg.hands.length < 2 ? "reads only" : cfg.hands.includes("run") ? "changes, runs · asks first" : "changes files · asks first",
+      hands: modeLabel(),
     })
     if (full && chat.side && !chat.trace) drawSide(accent)
     if (!chat.trace) drawCommands(R.chat.x, full ? h - 8 : h - 4, accent)
@@ -265,9 +457,26 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (u && (u.input || u.output))
         info.push([`${short(u.input)} in${u.cached ? ` (${short(u.cached)} cached)` : ""} · ${short(u.output)} out`, DIM])
       info.push(["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
-      if (cfg.hands.includes("write")) info.push(["changes files, asking first", DIM])
-      if (cfg.hands.includes("run")) info.push(["runs commands, asking first", DIM])
+      const how = mode === "auto" ? "asking if risky" : "asking first"
+      if (mode === "read" && cfg.hands.length > 1) info.push(["read only for now (Shift+Tab)", DIM])
+      else {
+        if (cfg.hands.includes("write")) info.push([`changes files, ${how}`, DIM])
+        if (cfg.hands.includes("run")) info.push([`runs commands, ${how}`, DIM])
+      }
       if (env.link) info.push(["", 0], ["Link", SOFT], [env.link, DIM])
+    }
+    // the other sessions at work, where they can be seen without asking; the whole list is a key away
+    const others = (sessions ?? []).filter((s) => !here(s) && working(s)), shown = h < 40 ? 0 : Math.min(others.length, 3)
+    const about: (string | undefined)[] = []
+    if (env.openSession) {
+      const rows: [string, number][] = shown ? [["Active agents", SOFT]] : []
+      for (const s of others.slice(0, shown)) {
+        about[rows.length] = about[rows.length + 1] = s.id
+        rows.push([s.title, WHITE], s.waiting ? [`◆ needs you: ${s.waiting}`, DANGER] : [`  ${s.doing || "thinking"}`, DIM])
+      }
+      if (shown) rows.push(["", 0])
+      rows.push([`${others.length > shown ? `${others.length} working · ` : ""}Alt+S sessions`, DIM], ["", 0])
+      info.unshift(...rows)
     }
     const y0 = h - 2 - info.length
     // he keeps to the rows between the words: his dots and the brackets that track him
@@ -275,7 +484,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     G.clearRect(x0, y0 - 1, w, h)
     text(1, "ICARUS", accent)
     text(2, !cfg ? "" : agent.project === undefined ? env.setup.tilde(cfg.root) : agent.root ? env.setup.tilde(agent.root) : "no project open", FAINT)
-    info.forEach(([s, col], i) => text(y0 + i, s, col))
+    info.forEach(([s, col], i) => {
+      text(y0 + i, s, col)
+      const id = about[i]
+      if (id) hits.push([x0, y0 + i, SIDE, () => enter(id)])
+    })
   }
 
   /**
@@ -408,9 +621,21 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       const cmd = command(s.split(/\s+/)[0]!)?.name ?? s.split(/\s+/)[0]!
       if (cmd === "/new") {
         editor.take()
-        if (busy) env.stop()
-        env.forget()
-        return
+        if (!env.openSession) return busy && env.stop(), env.forget()
+        const left = busy
+        openSession(null)
+        return say(left ? "A new session. The last one is still working: Alt+S shows it." : "A new session. Alt+S goes back to the last one.")
+      }
+      if (cmd === "/resume") {
+        editor.take()
+        return openPanel(s.split(/\s+/).slice(1).join(" "))
+      }
+      if (cmd === "/mode") {
+        editor.take()
+        const arg = s.split(/\s+/)[1]?.toLowerCase()
+        if (!arg) return say(`Now: ${MODES.find((m) => m.id === mode)!.name}. /mode read, ask or auto switches; so does Shift+Tab.`)
+        const to = MODES.find((m) => m.id === arg)
+        return to ? setMode(to.id) : say(`${arg} is not a mode: read, ask or auto.`)
       }
       if (cmd === "/project") {
         editor.take()
@@ -435,7 +660,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/help") {
         editor.take()
-        return say("Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands")
+        return say("Shift+Tab mode   Alt+S sessions   Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands")
       }
       return say(`${cmd} is not a command. Type / to see them.`)
     }
@@ -459,6 +684,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       art.skip()
       return true
     }
+    if (e.altKey && k.toLowerCase() === "s") return focus ? closePanel() : openPanel(), true
+    if (focus && !(e.altKey && k.toLowerCase() !== "d") && !(k === "Tab" && e.shiftKey)) return pressPanel(e)
     if (e.altKey && k.length === 1) {
       const c = k.toLowerCase()
       const q = asking[0]
@@ -486,6 +713,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       else started = false // an empty line: back to where it began, him whole and the prompt under him
       return true
     }
+    if (k === "Tab" && e.shiftKey) return setMode(MODES[(MODES.findIndex((m) => m.id === mode) + 1) % MODES.length]!.id), true
     // a line that is a command being typed: the arrows choose from the suggestions, Tab completes, Enter runs
     const sug = suggestions()
     if (sug.length) {
@@ -513,6 +741,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   /** commands matching a line that is only a command being typed */
   function suggestions(): { name: string; does: string }[] {
     const s = editor.text
+    const to = s.match(/^\/mode\s+(\S*)$/i)
+    if (to) {
+      if (picked !== s) pick = 0
+      const all = MODES.filter((m) => m.id.startsWith(to[1]!.toLowerCase())).map((m) => ({ name: `/mode ${m.id}`, does: m.does }))
+      pick = Math.min(pick, Math.max(0, all.length - 1))
+      return all
+    }
     const arg = s.match(/^\/project\s+(\S*)$/i)
     if (arg) {
       if (picked !== s) pick = 0
@@ -524,7 +759,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     }
     if (!/^\/\S*$/.test(s)) return []
     if (picked !== s) pick = 0
-    const q = s.toLowerCase(), all = COMMANDS.filter((c) => c.name.startsWith(q) || c.alias?.startsWith(q))
+    const q = s.toLowerCase(), all = [...COMMANDS.filter((c) => c.name.startsWith(q)), ...COMMANDS.filter((c) => !c.name.startsWith(q) && c.alias?.startsWith(q))]
     pick = Math.min(pick, Math.max(0, all.length - 1))
     return all.length ? all : COMMANDS.filter((c) => c.name.includes(q.slice(1)))
   }
@@ -559,8 +794,31 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         if (ev.budget) agent.budget = ev.budget // sized by the agent when the setup leaves it to the model
         if (ev.model) agent.model = ev.model
         if (ev.project !== undefined) (agent.project = ev.project), (agent.root = ev.root ?? null), (agent.projects = ev.projects ?? [])
-        // the agent remembers nothing: do not show a conversation it cannot continue
-        if (!ev.restored && chat.log.length && !busy) chat.clear()
+        if (ev.mode) mode = ev.mode
+        if (ev.session) agent.session = ev.session
+        replaying = !!ev.replay
+        past = null
+        // another session, or an agent that remembers nothing: do not show a conversation it
+        // cannot continue. A question typed before it was ready is already this session's
+        if ((ev.clear ?? !ev.restored) && chat.log.length && !busy) chat.clear()
+        break
+      case "caughtUp":
+        replaying = false
+        busy = busy || ev.busy
+        started = chat.log.length > 0
+        chat.scroll = 0
+        if (started && !him) chat.openFull(-1)
+        break
+      case "gone":
+        chat.clear()
+        asking = asking.filter((q) => q.kind === "device")
+        busy = started = false
+        agent.tokens = 0
+        say("That session was deleted. This is a new one.")
+        break
+      case "mode":
+        if (!replaying) mode = ev.mode // the hello said the mode it is in now
+        if (ev.by !== "local") chat.add({ k: "sys", who: "ICARUS", text: `${ev.by[0]!.toUpperCase() + ev.by.slice(1)} switched to ${MODES.find((m) => m.id === ev.mode)?.name ?? ev.mode}.` })
         break
       case "asked":
         started = true
@@ -582,7 +840,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "reply":
         busy = false
         chat.add({ k: "say", who: "ICARUS", text: ev.text || "(nothing)", done: ev.done, reason: ev.reason, secs: askedAt ? (env.now() - askedAt) / 1000 : undefined })
-        voiceUntil = art.t + clamp(ev.text.split(/\s+/).length * 0.12, 1.2, 6)
+        if (!replaying) voiceUntil = art.t + clamp(ev.text.split(/\s+/).length * 0.12, 1.2, 6)
         break
       case "error":
         busy = false
@@ -598,13 +856,16 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         asking.push({ id: ev.id, kind: "approval", tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0 })
         // the change itself is the step's output: Alt+T shows it whole; the card above the prompt asks
         chat.add({ k: "tool", who: "ICARUS", text: `asks to ${ev.summary}`, raw: `${ev.tool} (${ev.risk})`, out: ev.detail, chars: ev.detail.length })
-        env.bell?.()
+        if (!replaying) env.bell?.()
         break
       case "project": {
-        const was = agent.project
-        agent.project = ev.name
-        agent.root = ev.root
-        if (ev.projects) agent.projects = ev.projects
+        const was = replaying ? past : agent.project
+        past = ev.name
+        if (!replaying) {
+          agent.project = ev.name
+          agent.root = ev.root
+          if (ev.projects) agent.projects = ev.projects
+        }
         if (ev.name === was) {
           // asked from here for what was so already: say so, rather than nothing
           if (ev.by === "local") chat.add({ k: "sys", who: "ICARUS", text: ev.name ? `${ev.name} is already open.` : "No project is open." })
@@ -656,7 +917,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         agent.tokens = 0
         art.want.burn = 0
         started = false
-        say("A fresh conversation.")
+        if (!replaying) say("A fresh conversation.")
         break
       case "down":
         if (busy) chat.add({ k: "sys", who: "ICARUS", text: ev.message })
@@ -669,13 +930,14 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   // ---------- leaving and coming back. He does not stop, so nothing restarts ----------
   function remember(): Remembered {
-    return { at: Date.now(), draft: editor.text, history: editor.history.slice(-100), scroll: chat.scroll, started, raw: chat.raw, mono, him }
+    return { at: Date.now(), draft: editor.text, history: editor.history.slice(-100), scroll: chat.scroll, started, raw: chat.raw, mono, him, panel }
   }
   function recall(m: Partial<Remembered> | null) {
     editor.history = m?.history ?? []
     mono = !!m?.mono
     chat.raw = !!m?.raw
     him = !!m?.him
+    panel = !!m?.panel
     const away = m?.at ? (Date.now() - m.at) / 60000 : Infinity
     if (away <= AWAY_MINUTES) {
       // a short absence puts you back exactly where you were
@@ -688,7 +950,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   /** how much is moving, so the host knows how often to bother drawing */
   const pace = (): "live" | "rest" =>
-    art.live || setup?.live || busy || art.t - flash[1] < 3.6 || Math.abs(chat.drawer - (chat.open ? 1 : 0)) > 0.02 || (RS && Math.abs(RS.x - layout().x) > 0.5)
+    art.live || setup?.live || busy || focus || (panelShown() && sessions?.some(working)) || art.t - flash[1] < 3.6 || Math.abs(chat.drawer - (chat.open ? 1 : 0)) > 0.02 || (RS && Math.abs(RS.x - layout().x) > 0.5)
       ? "live"
       : "rest"
 
@@ -710,6 +972,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         return
       }
       if (art.introducing) art.skip()
+      if (focus) return void (find += s.replace(/\s+/g, " ").trim())
       editor.insert(s.replace(/\r\n?/g, "\n").replace(/\n+$/, "").replace(/\n/g, " "))
     },
     click: (c: number, y: number) => {
@@ -720,9 +983,14 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         }
     },
     point: (c: number, y: number) => (art.mouse = [c, y, art.t]),
-    wheel: (d: number) => (setup ? setup.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }, art.t) : chat.page(-d * 3)),
+    wheel: (d: number) => (focus && !setup ? pressPanel({ key: d > 0 ? "ArrowDown" : "ArrowUp" }) : setup ? setup.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }, art.t) : chat.page(-d * 3)),
     resize,
     onAgent,
+    onSessions,
+    /** the list is looked at, or something in it is moving: worth asking for often */
+    get watching() {
+      return panelShown() || !!sessions?.some(working)
+    },
     remember,
     recall,
     pace,

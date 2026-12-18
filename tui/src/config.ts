@@ -16,7 +16,6 @@ export const STATE_DIR = stateDir()
 export const CONFIG_FILE = join(CONFIG_DIR, "config.json")
 export const SECRETS_FILE = join(CONFIG_DIR, "secrets.json")
 export const WINDOW_FILE = join(STATE_DIR, "window.json")
-export const TRANSCRIPT_FILE = join(STATE_DIR, "transcript.json")
 export const MEMORY_FILE = join(STATE_DIR, "agent-memory.json")
 export const ANTHROPIC_URL = "https://api.anthropic.com"
 export const CHATGPT_URL = "https://api.openai.com/v1" // a ChatGPT plan, signed in: no key

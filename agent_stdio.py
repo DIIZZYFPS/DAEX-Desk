@@ -3,7 +3,7 @@
     python agent_stdio.py [--root <folder>] [--config FILE] [--endpoint URL] [--budget N] [--max-turns N]
                           [--memory FILE] [--session ID] [--conversation ID]
                           [--store DB] [--embedder URL] [--compaction extractive|summary]
-                          [--hands read,write,run] [--approvals FILE] [--projects FILE]
+                          [--hands read,write,run] [--mode read|ask|auto] [--approvals FILE] [--projects FILE]
 
 One JSON event per line each way; schema/v1/events.json defines them, events.py builds them.
 
@@ -15,12 +15,14 @@ In:   hello          first: the client's surface and caps (they choose the promp
       approval.decision  {"id", "decision": "approve"|"deny", "always"?, "reason"?, "by"?}
                      answers a waiting approval.request; the first answer wins.
                      Control events skip the queue. SIGINT stops the running turn too.
+      mode.set       {"mode": "read"|"ask"|"auto", "by"?} the permission mode (gate.py), at once:
+                     a request already waiting is settled if the new mode settles it
       session.new    forget the conversation
       project.open   {"project": name or folder | null, "by"?} open that one of --projects, or
                      none; after the turns before it, like a question
 Out:  hello (the session is ready), status (thinking, tool, context, memory, approval),
       approval.request, approval.decision (how a request ended, and who said so),
-      session.project (the open project changed), message.final, error, session.reset.
+      session.project (the open project changed), session.mode, message.final, error, session.reset.
       A turn ends with message.final or an error that names it.
 
 The conversation is not tied to a folder. Without --root it starts with no project open: the
@@ -152,7 +154,12 @@ class Approvals:
         session = self.session
         root = str(session.root)
         request = gate.describe(tool.name, args, session.root)
-        verdict, rule = self.policy.decide(request, root)
+        verdict, rule = self.policy.decide(request, root, session.mode)
+        by_mode = bool(rule and rule.get("mode"))
+        if verdict == "deny" and by_mode:
+            session.emit(events.STATUS, turn=session.turn, kind="approval",
+                         text=f"read only, so not done: {request.summary}")
+            return READ_ONLY_REFUSAL
         if verdict == "deny":
             why = f" (rule: {rule.get('match')})" if rule else ""
             session.emit(events.STATUS, turn=session.turn, kind="approval",
@@ -161,16 +168,18 @@ class Approvals:
                     "it another way; say what you wanted to do.")
         if verdict == "allow":
             session.emit(events.STATUS, turn=session.turn, kind="approval",
-                         text=f"allowed by your rule: {request.summary}")
+                         text=f"{'auto' if by_mode else 'allowed by your rule'}: {request.summary}")
             return None
 
         request_id = events.new_id("a")
-        slot = {"done": threading.Event(), "answer": None}
+        why = gate.assess(request, root) if session.mode == "auto" else ""
+        slot = {"done": threading.Event(), "answer": None, "request": request, "root": root}
         with self.lock:
             self.waiting[request_id] = slot
         expires = time.time() + self.policy.expire_after
         session.emit(events.APPROVAL_REQUEST, events.SYSTEM, id=request_id, turn=session.turn,
-                     tool=tool.name, summary=request.summary, detail=request.detail,
+                     tool=tool.name, summary=request.summary,
+                     detail=request.detail + (f"\n(auto mode asks because {why})" if why else ""),
                      risk=request.risk, project=root,
                      expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
         try:
@@ -222,6 +231,24 @@ class Approvals:
             slot["done"].set()
         return None
 
+    def mode_changed(self, by: str, connection=None) -> None:
+        """From the stdin thread: settle the waiting requests the new mode leaves no question about."""
+        with self.lock:
+            waiting = [(i, s) for i, s in self.waiting.items() if s["answer"] is None]
+        for request_id, slot in waiting:
+            verdict, _ = self.policy.decide(slot["request"], slot["root"], self.session.mode)
+            if verdict != "ask":
+                self.answer({"id": request_id, "decision": "approve" if verdict == "allow" else "deny",
+                             "by": by, "connection": connection,
+                             **({"reason": "the session is read only now"} if verdict == "deny" else {})})
+
+
+# The mode can change at any moment, so the model must not remember it as a fact about itself.
+READ_ONLY_REFUSAL = (
+    "Not run: the user has this session in read-only mode. Do not try another way. Say what you "
+    "wanted to do, and that they can switch modes (Shift+Tab or /mode). They may switch at any "
+    "moment, so do not save this as a note, and call the tool again when they ask again."
+)
 
 PREFILL_SAMPLE_TOKENS = 512  # a request recomputing fewer tokens says little about speed
 
@@ -244,6 +271,7 @@ class Session:
         self.n_ctx = n_ctx  # the model's context, if the server says
         self.prefill_tps: float | None = None  # measured; sizes an automatic budget
         self.hands = {h for h in (args.hands or "read").split(",") if h in HANDS} | {"read"}
+        self.mode = args.mode
         self.fragment = fragment(surface, caps)
         self.approvals = Approvals(self, gate.Policy(args.approvals))
         self.agent = self._make_agent()
@@ -321,8 +349,10 @@ class Session:
         if self.root is not None and projects._same(found.root, str(self.root)):
             return f"{found.name} is already open."
         self.switch(Path(found.root), "agent")
-        return (f"Opened {found.name} ({found.root}). Its files are yours to look at now; "
-                "paths are relative to its folder.")
+        # The tools are named: a model that just said it had none of them goes by that otherwise.
+        names = ", ".join(n for n in self.agent.tools if n not in ("open_project", "save_note", "recall"))
+        return (f"Opened {found.name} ({found.root}). You now have these tools for it: {names}. "
+                "Paths are relative to its folder.")
 
     def switch(self, root: Path | None, by: str) -> None:
         """Open another project, or none, keeping the conversation; tell everyone following."""
@@ -334,6 +364,17 @@ class Session:
                   project=self.project, root=str(self.root) if self.root else None, by=by,
                   turn=self.turn,
                   projects=[{"name": p.name, "root": p.root} for p in self.projects()])
+
+    def set_mode(self, data: dict) -> str | None:
+        """From the stdin thread, at once. None if taken; otherwise why it was refused."""
+        mode = data.get("mode")
+        if mode not in gate.MODES:
+            return f"mode.set needs a mode: {', '.join(gate.MODES)}"
+        by = str(data.get("by") or "local")
+        self.mode = mode
+        self.emit(events.SESSION_MODE, events.USER, mode=mode, by=by)
+        self.approvals.mode_changed(by, data.get("connection"))
+        return None
 
     def open_request(self, data: dict) -> None:
         """A client's project.open (the Portal checked it may): a listed folder, or none."""
@@ -545,6 +586,12 @@ class Inbox:
             if refused:
                 self._reject("conflict", refused)
             return
+        if event["type"] == events.MODE_SET:
+            refused = (self.session.set_mode(data) if self.session
+                       else "no session yet: send hello first")
+            if refused:
+                self._reject("protocol", refused)
+            return
         what = data.get("action") if event["type"] == events.TURN_CONTROL else event["type"]
         self._reject("unsupported", f"{what} is not supported yet", data.get("turn"))
 
@@ -583,6 +630,8 @@ def main() -> int:
                         help="how the turns a trim drops are summarised (default: the config's)")
     parser.add_argument("--hands", default="read",
                         help="what the agent may do: read, write, run (comma-separated)")
+    parser.add_argument("--mode", choices=gate.MODES, default="ask",
+                        help="what changes and commands do: refused, asked about, or assessed")
     parser.add_argument("--approvals", type=Path, help="the approvals policy (gate.py)")
     parser.add_argument("--projects", type=Path, help="the projects list (default: projects.py's)")
     parser.add_argument("--turns-from", type=int, default=0,
@@ -644,7 +693,7 @@ def main() -> int:
                  root=str(session.root) if session.root else None, project=session.project,
                  projects=[{"name": p.name, "root": p.root} for p in session.projects()],
                  endpoint=model.url, model=model.describe(),
-                 budget=session.agent.memory.max_tokens, hands=sorted(session.hands),
+                 budget=session.agent.memory.max_tokens, hands=sorted(session.hands), mode=session.mode,
                  max_turns=args.max_turns, restored=restored)
 
     while True:

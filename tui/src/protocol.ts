@@ -23,7 +23,9 @@ export interface Project { name: string; root: string }
 /** what answers: its provider's name in the config, and whether it runs here or is hosted */
 export interface ModelInfo { provider?: string; kind?: string; model?: string; local?: boolean }
 export interface Usage { input: number; cached: number; output: number }
-export interface CoreHello { session: string; conversation: string; surface: string; root: string | null; project?: string | null; projects?: Project[]; restored: number; connection?: string; last?: number; endpoint?: string; model?: ModelInfo; budget?: number; max_turns?: number; hands?: string[] }
+export interface CoreHello { session: string; conversation: string; surface: string; root: string | null; project?: string | null; projects?: Project[]; restored: number; connection?: string; last?: number; endpoint?: string; model?: ModelInfo; budget?: number; max_turns?: number; hands?: string[]; mode?: Mode; turns?: number[] }
+/** what changes and commands do: refused, asked about, or only the risky ones asked about */
+export type Mode = "read" | "ask" | "auto"
 /** a question taken by the session, sent to everyone following it */
 export interface MessageUserEcho { turn: number; text: string; ref?: number | string | null; connection?: string | null }
 export interface Status {
@@ -57,6 +59,7 @@ export interface ClientHello {
   surface: "text" | "voice" | "mobile"
   caps: Record<string, unknown>
   session?: string
+  new?: boolean // a session of its own, rather than the latest
   root?: string
   since?: number
   agent?: { endpoint?: string; budget?: number; max_turns?: number; hands?: string[] }
@@ -69,6 +72,8 @@ export type ClientEvent =
   | { type: "session.new"; data: Record<string, never> }
   | { type: "approval.decision"; data: { id: string; decision: "approve" | "deny"; always?: boolean; reason?: string } }
   | { type: "project.open"; data: { project: string | null } }
+  | { type: "mode.set"; data: { mode: Mode } }
+  | { type: "session.delete"; data: { session: string } }
   | { type: "device.decision"; data: { node: string; decision: "allow" | "deny"; approve?: boolean } }
 
 /** one line to send: the client's events carry no id, the core numbers only its own */
@@ -101,6 +106,8 @@ export function toAgentEvent(e: Envelope): Translated {
     case "hello":
       return { event: { type: "ready", restored: Number((d as CoreHello).restored) || 0, budget: Number((d as CoreHello).budget) || undefined,
         ...((d as CoreHello).model && { model: (d as CoreHello).model }),
+        ...((d as CoreHello).session && { session: (d as CoreHello).session }),
+        ...((d as CoreHello).mode && { mode: (d as CoreHello).mode }),
         ...("project" in d && { project: (d as CoreHello).project ?? null, root: (d as CoreHello).root ?? null, projects: (d as CoreHello).projects ?? [] }) } }
     case "status": {
       const s = d as Status
@@ -129,6 +136,8 @@ export function toAgentEvent(e: Envelope): Translated {
       const x = d as SessionProject
       return { event: { type: "project", name: x.project, root: x.root, by: x.by, projects: x.projects } }
     }
+    case "session.mode":
+      return { event: { type: "mode", mode: d.mode, by: String(d.by ?? "local") } }
     case "device.request": {
       const x = d as DeviceRequest
       return { event: { type: "device", node: x.node, login: x.login ?? null, address: x.address } }

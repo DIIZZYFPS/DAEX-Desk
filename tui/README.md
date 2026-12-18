@@ -9,7 +9,8 @@ ADR-0005). Team views, projects and approvals are left out for now.
 
 ```sh
 bun install
-bun src/main.ts              # first run: setup. After that: the chat
+bun src/main.ts              # first run: setup. After that: a new session
+bun src/main.ts --continue   # go back to the latest session
 bun src/main.ts ../Icarus    # read another folder, this time only
 bun run build                # dist/daex-tui, one binary with the map inside
 bun test                     # the engine, driven without a terminal
@@ -37,9 +38,11 @@ toggles it).
 | PgUp PgDn, wheel | scroll the chat, or the trace when it is open |
 | ↑ ↓ | earlier lines you sent |
 | Alt+L | beside him: beside the text, or larger and behind it. Alt+C no colour, Alt+V raw |
+| Alt+S | the sessions, on the right: those at work first, with what each is doing. Type to find, ↑ ↓ choose, Enter opens, Delete (or Alt+D) twice erases one for good, Esc goes back to the prompt, Alt+S again hides it |
+| Shift+Tab | the permission mode: read only, asks first, auto. The prompt's box says which |
 | `/` | the commands, as you type: ↑ ↓ choose, Tab completes, Enter runs. A known command is shown in his colour |
 
-Commands: `/new` forgets this conversation, `/view` switches between the chat and him, `/settings`, `/setup`, `/help`, `/exit` (or `/quit`).
+Commands: `/new` starts another session with the same project open, `/resume [words]` opens the sessions panel, `/mode read|ask|auto`, `/project`, `/view` switches between the chat and him, `/settings`, `/setup`, `/help`, `/exit` (or `/quit`).
 
 ## How it fits together
 
@@ -63,13 +66,14 @@ The agent runs in the Portal (`portal/` at the repo root, ADR-0003), not in this
 TUI follows a session there over a WebSocket, in the DAEX event protocol (`src/protocol.ts` here,
 `events.py` and `schema/v1/events.json` at the root). If the Portal is not running, the TUI starts
 it: with its systemd unit when one is installed (`python -m portal unit`), otherwise as a process
-of its own that outlives the window, logging to `~/.local/state/daex/portal.log`. So an answer
-being worked on when the window closes is there when it opens again: the TUI keeps a cursor
-(`portal-cursor.json`: the session and the last event seen) and catches up from it.
+of its own that outlives the window, logging to `~/.local/state/daex/portal.log`. Each
+window starts a session of its own. Closing it ends the session's agent once any answer being
+worked on is done (it shows under "Active agents" in the side panel meanwhile); the session is kept, and `/resume` or `--continue` shows it whole again from the
+Portal's log, that answer included.
 
 The TUI says `hello` (a text surface without Markdown, which picks the short-reply prompt, plus
 the folder), asks with `message.user`, stops with `turn.control`, and
-forgets with `session.new`. It gets back the session's events: questions (its own, and those from
+switches the permission mode with `mode.set`. It gets back the session's events: questions (its own, and those from
 another device following the same session, which it shows too), `status` (thinking, each tool
 step, context), `message.final`, `error` and `session.reset`. A stop skips the queue and reaches
 the agent mid-request; the question is forgotten as Ctrl-C does in `daex.py`. Work lines
@@ -86,9 +90,8 @@ A compiled binary finds the Portal and the agent there too.
   Deleting it undoes setup.
 - `~/.config/daex/secrets.json` (0600): a key typed in setup. The config names it (`secret:anthropic`),
   and the key is never drawn: only its last four characters show while it is typed.
-- The conversation lives in the Portal (`~/.local/state/daex/portal.db` and `sessions/`), per folder.
-  `transcript.json` is what this window showed, and `portal-cursor.json` where it left off. Opening
-  the TUI again continues it; `/new` forgets it. A pre-Portal `agent-memory.json` is taken over once.
+- The conversation lives in the Portal (`~/.local/state/daex/portal.db` and `sessions/`), one per
+  session. A session where nothing was asked is not kept. A pre-Portal `agent-memory.json` is taken over once.
 - `~/.local/state/daex/window.json`: the draft, scroll and sent lines. Back within 15 minutes
   you are where you left off; later, the intro plays and you arrive at rest.
 

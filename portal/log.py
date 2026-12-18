@@ -23,6 +23,8 @@ class SessionRow:
     memory: str  # the worker's conversation file
     created: float
     active: float
+    title: str = ""  # its first question, to pick it from a list by; "" until one is asked
+    mode: str = "ask"  # the permission mode (gate.MODES)
 
 
 class Log:
@@ -43,7 +45,14 @@ class Log:
                 requested TEXT NOT NULL, expires TEXT NOT NULL,
                 decision TEXT, by TEXT, connection TEXT, decided TEXT, always INTEGER);
         """)
-
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(sessions)")}
+        if "title" not in have:  # a log from before sessions were kept apart
+            self.db.execute("ALTER TABLE sessions ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+            for (session_id,) in self.db.execute("SELECT id FROM sessions").fetchall():
+                self.db.execute("UPDATE sessions SET title = ? WHERE id = ?",
+                                (self._first_question(session_id), session_id))
+        if "mode" not in have:
+            self.db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'ask'")
         path.chmod(0o600)
 
     def close(self) -> None:
@@ -51,9 +60,33 @@ class Log:
 
     # ---- sessions ----
     def add_session(self, row: SessionRow) -> None:
-        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?)",
+        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (row.id, row.conversation, row.surface, row.root, row.memory,
-                         row.created, row.active))
+                         row.created, row.active, row.title, row.mode))
+
+    def remove_session(self, session_id: str) -> None:
+        self.db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        self.db.execute("DELETE FROM events WHERE stream = ?", (f"session:{session_id}",))
+
+    def asked(self, session_id: str) -> bool:
+        """Whether anything was ever asked in it: if not, it was a window opened and closed."""
+        return self.db.execute("SELECT 1 FROM events WHERE stream = ? AND type = 'message.user' LIMIT 1",
+                               (f"session:{session_id}",)).fetchone() is not None
+
+    def _first_question(self, session_id: str) -> str:
+        """Of the conversation it holds now: what came before a reset is not it."""
+        stream = f"session:{session_id}"
+        found = self.db.execute(
+            "SELECT body FROM events WHERE stream = ? AND type = 'message.user' AND id > "
+            "(SELECT COALESCE(MAX(id), 0) FROM events WHERE stream = ? AND type = 'session.reset') "
+            "ORDER BY id LIMIT 1", (stream, stream)).fetchone()
+        return title_of(json.loads(found[0])["data"].get("text", "")) if found else ""
+
+    def set_title(self, session_id: str, title: str) -> None:
+        self.db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, session_id))
+
+    def set_mode(self, session_id: str, mode: str) -> None:
+        self.db.execute("UPDATE sessions SET mode = ? WHERE id = ?", (mode, session_id))
 
     def session(self, session_id: str) -> SessionRow | None:
         found = self.db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -131,6 +164,11 @@ class Log:
         rows = self.db.execute("SELECT body FROM events WHERE stream = ? AND id > ? ORDER BY id",
                                (stream, after))
         return [json.loads(body) for (body,) in rows]
+
+
+def title_of(text: str) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= 80 else text[:79] + "…"
 
 
 def _now() -> str:

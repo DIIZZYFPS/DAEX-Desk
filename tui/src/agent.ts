@@ -6,9 +6,9 @@ import { spawn } from "node:child_process"
 import { existsSync, mkdirSync, openSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join, resolve } from "node:path"
-import { configDir, readJson, stateDir, tilde, writeJson } from "./config"
-import type { AgentEvent, Config } from "./engine/app"
-import { decode, encode, toAgentEvent, TUI_HELLO, type ClientEvent } from "./protocol"
+import { configDir, readJson, stateDir, tilde } from "./config"
+import type { AgentEvent, Config, SessionInfo } from "./engine/app"
+import { decode, encode, toAgentEvent, TUI_HELLO, type ClientEvent, type Envelope, type Mode } from "./protocol"
 
 const MODULES = ["harness.py", "tools.py", "client.py", "daex.py", "events.py", "agent_stdio.py", "portal/__main__.py"]
 const RETRIES = [500, 1_000, 2_000, 4_000] // reconnecting after a drop, in ms
@@ -16,7 +16,6 @@ const RETRIES = [500, 1_000, 2_000, 4_000] // reconnecting after a drop, in ms
 /** where the Portal listens: DAEX_PORTAL_PORT (tests), else the config's portal.port */
 export const portalPort = () =>
   Number(process.env.DAEX_PORTAL_PORT) || Number(readJson<{ portal?: { port?: number } }>(join(configDir(), "config.json"))?.portal?.port) || 8795
-const CURSOR_FILE = () => join(stateDir(), "portal-cursor.json")
 /** the Portal this window started, if it did (tests stop it) */
 export let startedPortal: number | null = null
 
@@ -83,10 +82,18 @@ export async function ensurePortal(): Promise<{ port: number; token: string } | 
   }
 }
 
-interface Cursor {
-  root: string
-  session: string
-  last: number
+/** the sessions where something was asked, the latest first. With `start`, the Portal is started if it has to be */
+export async function listSessions(start = false): Promise<SessionInfo[]> {
+  const portal = start ? await ensurePortal() : { port: portalPort(), token: readFileSync(join(configDir(), "portal-token"), "utf8").trim() }
+  if ("problem" in portal) throw new Error(portal.problem)
+  const r = await fetch(`http://127.0.0.1:${portal.port}/v1/sessions`, {
+    headers: { Authorization: `Bearer ${portal.token}` }, signal: AbortSignal.timeout(5_000),
+  })
+  if (!r.ok) throw new Error(`the Portal answered ${r.status}`)
+  const { sessions } = (await r.json()) as { sessions: any[] }
+  return sessions
+    .filter((s) => s.surface === TUI_HELLO.surface && s.title)
+    .map((s) => ({ id: s.session, title: s.title, project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? "") }))
 }
 
 export class AgentConnector {
@@ -106,12 +113,18 @@ export class AgentConnector {
   private lastId = 0 // events are numbered per stream; a repeat is dropped
   private retry = 0
   private since: number | undefined // what the hello asked to catch up from
+  private replayTo = 0 // events up to this id are a session's past, being shown again
+  private running: number[] = [] // the turns a session gone back to was still answering
+  private root: string | null // the project a new session starts with
 
   constructor(
     private cfg: Config,
     private onEvent: (e: AgentEvent) => void,
-    private opts: { cursor?: boolean } = {},
-  ) {}
+    /** the session to go back to; without it, this window starts one of its own */
+    private wanted: string | null = null,
+  ) {
+    this.root = cfg.root
+  }
 
   get alive() {
     return !!this.ws && this.ws.readyState <= WebSocket.OPEN
@@ -125,21 +138,19 @@ export class AgentConnector {
     this.open(portal.port, portal.token)
   }
 
-  private open(port: number, token: string, fresh = false) {
+  private open(port: number, token: string) {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/v1/stream`, { headers: { Authorization: `Bearer ${token}` } } as any)
     this.ws = ws
     this.ready = false
     ws.onopen = () => {
-      // Follow where this window left off: the same session, from the last event it saw.
-      const saved = this.opts.cursor === false || fresh ? null : readJson<Cursor>(CURSOR_FILE())
-      const resume = this.session ? { session: this.session, since: this.lastId }
-        : saved && saved.root === this.cfg.root ? { session: saved.session, since: saved.last } : {}
-      const c = this.cfg
-      this.since = "since" in resume ? resume.since : undefined
-      // Resuming follows the conversation as it is, with whatever project is open in it now; a
-      // new start names the setup's folder, which the Portal opens in the conversation. The
-      // agent's settings are the config's: the Portal reads the file, and follows its changes.
-      ws.send(encode({ type: "hello", data: { ...TUI_HELLO, ...("session" in resume ? resume : { root: c.root }) } }))
+      // After a drop: the same session, from the last event seen. Going back to one: all of it,
+      // from its first event. Otherwise a session of this window's own, with the folder open in
+      // it. The agent's settings are the config's: the Portal reads the file and its changes.
+      const follow = this.session ? { session: this.session, since: this.lastId }
+        : this.wanted ? { session: this.wanted, since: 0 }
+        : { new: true, ...(this.root && { root: this.root }) }
+      this.since = "since" in follow ? follow.since : undefined
+      ws.send(encode({ type: "hello", data: { ...TUI_HELLO, ...follow } }))
     }
     ws.onmessage = (m) => this.line(String(m.data))
     ws.onclose = (ev) => {
@@ -147,7 +158,13 @@ export class AgentConnector {
       this.ws = null
       this.ready = false
       if (this.closing) return
-      if (!this.connection && /no session/.test(ev.reason) && !fresh) return this.open(port, token, true) // the saved session is gone
+      if (/no session/.test(ev.reason) && (this.session || this.wanted)) {
+        if (this.session) this.onEvent({ type: "gone" })
+        this.idle()
+        this.session = "" // it is gone: a new one
+        this.wanted = null
+        return this.open(port, token)
+      }
       if (this.retry < RETRIES.length) {
         // The Portal keeps answering while the window is away: come back and catch up.
         const wait = RETRIES[this.retry++]
@@ -168,7 +185,9 @@ export class AgentConnector {
       this.ready = true
       this.retry = 0
       this.connection = d.connection
+      const clear = this.session !== d.session // a new session, or another: what was shown is not its
       this.session = d.session
+      this.wanted = null
       if (e.stream !== this.stream) this.lastId = 0
       this.stream = e.stream
       // Caught up from `since` (the replay follows), or new here: from the latest event on.
@@ -176,14 +195,33 @@ export class AgentConnector {
       for (const q of this.queue.splice(0)) this.ws?.send(q)
       // with the project open in the session now, which Icarus may have changed while this window was away
       const t = toAgentEvent(e)
-      if ("event" in t) this.onEvent(t.event)
-      this.saveCursor()
+      this.replayTo = clear && this.since !== undefined ? Number(d.last ?? 0) : 0
+      this.running = this.replayTo ? (d.turns ?? []) : []
+      if ("event" in t) this.onEvent({ ...t.event, clear, replay: this.replayTo > 0 } as AgentEvent)
       return
     }
     if (e.id > 0 && e.stream === this.stream) {
       if (e.id <= this.lastId) return // delivered twice
       this.lastId = e.id
+      // The past has been shown. Its very last event can be one the Portal leaves out, so a
+      // later one ends it too.
+      if (this.replayTo && e.id >= this.replayTo) {
+        const last = e.id === this.replayTo
+        this.replayTo = 0
+        if (last) this.take(e)
+        // still at it: its answer is this window's to wait for, and to stop
+        this.busy = this.running.length > 0
+        this.mine = new Set(this.running)
+        this.current = this.running[0] ?? null
+        this.onEvent({ type: "caughtUp", busy: this.busy })
+        if (last) return
+      }
     }
+    this.take(e)
+  }
+
+  private take(e: Envelope) {
+    const d = e.data as any
     if (e.type === "message.user") {
       if (d.connection === this.connection && this.asked.delete(d.ref)) {
         this.mine.add(d.turn)
@@ -194,21 +232,16 @@ export class AgentConnector {
     const t = toAgentEvent(e)
     if ("fatal" in t) return void this.note(t.fatal)
     if ("ignored" in t) return void (e.type === "error" && this.note(t.ignored))
-    if (t.ends && this.mine.delete(d.turn)) this.busy = this.mine.size > 0
+    if (t.ends && this.mine.delete(d.turn)) {
+      this.busy = this.mine.size > 0
+      if (this.current === d.turn) this.current = this.mine.values().next().value ?? null
+    }
     this.onEvent(t.event)
-    if (e.type === "message.final" || e.type === "session.reset" || e.type === "error") this.saveCursor()
   }
 
   private note(line: string) {
     this.notes.push(line)
     if (this.notes.length > 20) this.notes.shift()
-  }
-
-  private saveCursor() {
-    if (this.opts.cursor === false || !this.session) return
-    try {
-      writeJson(CURSOR_FILE(), { root: this.cfg.root, session: this.session, last: this.lastId } satisfies Cursor)
-    } catch {}
   }
 
   private send(e: ClientEvent) {
@@ -245,17 +278,35 @@ export class AgentConnector {
     if (this.ready && this.ws?.readyState === WebSocket.OPEN)
       this.ws.send(encode({ type: "device.decision", data: { node, decision: allow ? "allow" : "deny", ...(approve && { approve }) } }))
   }
+  /** switch the permission mode. A control event: it holds for the running turn too */
+  setMode(mode: Mode): boolean {
+    if (!this.ready || this.ws?.readyState !== WebSocket.OPEN) return false
+    this.ws.send(encode({ type: "mode.set", data: { mode } }))
+    return true
+  }
+  /** leave this session, which is kept, for another (by id), or for a new one with this folder open */
+  async openSession(id: string | null, root: string | null = this.cfg.root) {
+    this.close()
+    this.session = ""
+    this.wanted = id
+    this.root = root
+    this.idle()
+    this.retry = 0
+    await this.start()
+  }
+  private idle() {
+    this.asked.clear()
+    this.mine.clear()
+    this.current = null
+    this.busy = false
+  }
+  /** erase a session for good, stopping what it is doing */
+  deleteSession(id: string) {
+    this.send({ type: "session.delete", data: { session: id } })
+  }
   forget() {
     if (this.alive) this.send({ type: "session.new", data: {} })
     else this.onEvent({ type: "reset" })
-  }
-  /** after the model, the folder or the limits changed */
-  async restart(cfg: Config) {
-    const folder = cfg.root !== this.cfg.root
-    this.cfg = cfg
-    this.close()
-    if (folder) this.session = "" // another folder is another session
-    await this.start()
   }
   /** leave the session; the Portal and its agent keep running */
   close() {
@@ -284,7 +335,7 @@ export async function tryAgent(cfg: Config): Promise<{ ok: boolean; detail: stri
     const conn = new AgentConnector(cfg, (e) => {
       if (e.type === "ready") finish({ ok: true, detail: "" })
       else if (e.type === "down") finish({ ok: false, detail: e.message })
-    }, { cursor: false })
+    })
     const timer = setTimeout(() => finish({ ok: false, detail: "it did not say it was ready within 30 seconds" }), 30_000)
     conn.start()
   })

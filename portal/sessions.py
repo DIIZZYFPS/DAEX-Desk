@@ -19,7 +19,7 @@ import events
 import projects
 
 from .config import REPO, Settings, approvals_file, state_dir
-from .log import Log, SessionRow
+from .log import Log, SessionRow, title_of
 
 log = logging.getLogger("portal")
 LEGACY_MEMORY = "agent-memory.json"  # the TUI's conversation file before the Portal
@@ -31,6 +31,7 @@ class Connection:
     who: str
     may: set[str]
     surface: str
+    closing: str = ""  # why the Portal closes it, once what is queued has been sent
     outbox: "asyncio.Queue[dict | None]" = field(default_factory=asyncio.Queue)
 
     def put(self, event: dict) -> None:
@@ -47,10 +48,13 @@ class Session:
         self.connections: dict[str, Connection] = {}
         self.pending: set[int] = set()  # turns taken and not yet ended
         self.info: dict = {}  # the worker's own hello
+        self.doing = ""  # the latest step of the running turn, for the list of sessions
+        self.deleted = False  # nothing is logged or started for it any more
         self._proc: asyncio.subprocess.Process | None = None
         self._ready: asyncio.Future | None = None
         self._lock = asyncio.Lock()
         self.stale = False  # the settings changed during a turn: restart once it is over
+        self.idle_since: float | None = None  # nobody follows it and nothing is running (Portal.rest_idle)
         self.last_turn = 0  # turns go on being numbered from here when the worker restarts
 
     # ---- the worker ----
@@ -60,7 +64,7 @@ class Session:
 
     async def start(self) -> None:
         async with self._lock:
-            if self.running:
+            if self.running or self.deleted:
                 return
             s = self.settings
             self._proc = await asyncio.create_subprocess_exec(
@@ -72,6 +76,7 @@ class Session:
                 "--session", self.row.id, "--conversation", self.row.conversation,
                 "--store", str(state_dir() / "memory.db"),
                 "--hands", ",".join(s.hands), "--approvals", str(approvals_file()),
+                "--mode", self.row.mode,
                 "--turns-from", str(self.last_turn),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
@@ -98,14 +103,36 @@ class Session:
         await self.stop()
         await self.start()
 
+    @property
+    def idle(self) -> bool:
+        return not self.connections and not self.pending
+
+    async def rest(self) -> None:
+        """End the worker of a session nobody follows. The session stays, and the next client
+        or question starts it again where it was."""
+        async with self._lock:  # a start waits for this one to be gone
+            proc = self._proc
+            if not self.idle or proc is None or proc.returncode is not None:
+                return
+            self._proc = None  # not running from here on: nothing more is written to it
+            await _end(proc)
+
+    async def delete(self) -> None:
+        """For good: whoever follows it is let go, and what it is doing is stopped."""
+        self.deleted = True
+        for connection in list(self.connections.values()):
+            connection.closing = "no session"
+            connection.put(None)
+        async with self._lock:
+            if self.running:
+                if self.pending:
+                    self._write({"type": events.TURN_CONTROL, "data": {"action": "stop"}})
+                await _end(self._proc)
+
     async def stop(self) -> None:
         proc = self._proc
         if proc and proc.returncode is None:
-            proc.stdin.close()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                proc.kill()
+            await _end(proc)
 
     def _write(self, event: dict) -> None:
         if self.running:
@@ -116,6 +143,7 @@ class Session:
             log.debug("%s worker: %s", self.row.id, line.decode(errors="replace").rstrip())
 
     async def _read(self, proc) -> None:
+        ready = self._ready  # this worker's own: another may have started by the time it ends
         async for line in proc.stdout:
             try:
                 event = json.loads(line)
@@ -134,8 +162,10 @@ class Session:
         # The worker is gone. Turns it was answering will get no answer: say so.
         code = await proc.wait()
         log.info("%s worker exited with %s", self.row.id, code)
-        if self._ready and not self._ready.done():
-            self._ready.set_exception(RuntimeError(f"the agent exited with {code}"))
+        if ready and not ready.done():
+            ready.set_exception(RuntimeError(f"the agent exited with {code}"))
+        if self._proc is not None and self._proc is not proc:
+            return  # what is pending now is the next worker's
         for turn in sorted(self.pending):
             self.publish(_error(self, turn, "internal", "the agent stopped while answering"))
         for request in self.log.pending_approvals(self.row.id):  # nobody can act on them now
@@ -148,14 +178,22 @@ class Session:
     # ---- events out ----
     def publish(self, event: dict) -> None:
         """Log an event from the worker under this session's stream, then send it to all."""
+        if self.deleted:
+            return
         data = event.get("data", {})
         kind = event.get("type")
+        if kind == events.STATUS and data.get("kind") != "context":
+            self.doing = str(data.get("text") or "")
         if kind == events.MESSAGE_USER:
             self.pending.add(data.get("turn"))
             if isinstance(data.get("turn"), int):
                 self.last_turn = max(self.last_turn, data["turn"])
+            if not self.row.title:
+                self.row.title = title_of(data.get("text", ""))
+                self.log.set_title(self.row.id, self.row.title)
         elif kind in (events.MESSAGE_FINAL, events.ERROR) and data.get("turn") is not None:
             self.pending.discard(data.get("turn"))
+            self.doing = ""
             if self.stale and not self.pending:
                 asyncio.get_running_loop().create_task(self.restart(self.settings))
         if kind == events.ERROR and data.get("turn") is None:
@@ -163,6 +201,11 @@ class Session:
             return self.broadcast({**self._envelope(event), "id": 0})
         if kind == events.SESSION_RESET:
             self.row.conversation = data.get("conversation", self.row.conversation)
+            self.row.title = ""
+            self.log.set_title(self.row.id, "")
+        if kind == events.SESSION_MODE:  # a worker started again goes on in it
+            self.row.mode = data["mode"]
+            self.log.set_mode(self.row.id, self.row.mode)
         if kind == events.SESSION_PROJECT:  # a worker started again opens it at once
             self.row.root = data.get("root") or ""
             self.log.set_root(self.row.id, self.row.root)
@@ -192,12 +235,19 @@ class Session:
         # Requests still waiting reach every client that joins (ADR-0003 section 6): those
         # the replay below would not bring, because they are older than `since` or the client
         # starts from now.
-        for event in self.log.pending_approvals(self.row.id):
+        waiting = self.log.pending_approvals(self.row.id)
+        for event in waiting:
             if since is None or event["id"] <= since:
                 connection.put(event)
         if since is not None:
-            for event in self.log.since(self.stream, since):
-                connection.put(event)
+            replay = self.log.since(self.stream, since)
+            # A request the Portal stopped under never got its decision event: sent again, it
+            # would look as if it still waited.
+            live = {e["data"]["id"] for e in waiting} | {
+                e["data"].get("id") for e in replay if e["type"] == events.APPROVAL_DECISION}
+            for event in replay:
+                if event["type"] != events.APPROVAL_REQUEST or event["data"]["id"] in live:
+                    connection.put(event)
         self.connections[connection.id] = connection
         return last
 
@@ -214,7 +264,7 @@ class Session:
         data.pop("_turn", None)
         if event["type"] == events.MESSAGE_USER:
             data["connection"] = connection.id
-        if event["type"] == events.APPROVAL_DECISION:  # the audit trail: who answered, from where
+        if event["type"] in (events.APPROVAL_DECISION, events.MODE_SET):  # the audit trail: who answered, from where
             data["by"], data["connection"] = connection.who, connection.id
         if event["type"] == events.PROJECT_OPEN:
             data = {"project": resolve_project(data.get("project"), connection.who == "local"),
@@ -222,6 +272,15 @@ class Session:
         if not self.running:
             await self.start()
         self._write({"type": event["type"], "data": data})
+
+
+async def _end(proc) -> None:
+    """Its stdin closes, so it leaves by itself; killed if it does not."""
+    proc.stdin.close()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        proc.kill()
 
 
 def resolve_project(wanted, local: bool) -> str | None:
@@ -245,14 +304,14 @@ def _error(session: Session, turn, code: str, message: str) -> dict:
             "data": {"turn": turn, "code": code, "message": message}}
 
 
-def new_row(log_: Log, surface: str, root: str) -> SessionRow:
+def new_row(log_: Log, surface: str, root: str, adopt: bool = True) -> SessionRow:
     """A new session for this folder and surface kind, continuing the TUI's pre-Portal
-    conversation if there is one for this folder."""
+    conversation if there is one for this folder (unless not to `adopt` it)."""
     session_id, conversation = events.new_id("s"), events.new_id("c")
     memory = state_dir() / "sessions" / f"{session_id}.json"
     memory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     legacy = state_dir() / LEGACY_MEMORY
-    if surface == "text" and legacy.exists():
+    if adopt and surface == "text" and legacy.exists():
         try:
             if json.loads(legacy.read_text()).get("root") == root:
                 shutil.copyfile(legacy, memory)

@@ -1,6 +1,7 @@
 // DAEX in a terminal, on OpenTUI: a chat with the agent, with Icarus falling beside it.
 //
-//   bun src/main.ts [folder]     chat about that folder this time (default: the one set up)
+//   bun src/main.ts [folder]     a new session, about that folder (default: the one set up)
+//     --continue                 go back to the latest session instead (/resume picks any)
 //     --setup                    run setup again          --fresh   ignore the remembered window
 //     --still                    no motion                --stats   timing and output in a corner
 //
@@ -11,16 +12,16 @@ import { appendFileSync, readFileSync, statSync } from "node:fs"
 import { userInfo } from "node:os"
 import { join, resolve } from "node:path"
 import MAPS from "../assets/maps.png" with { type: "file" }
-import { AgentConnector, locateAgent, tryAgent } from "./agent"
-import { CONFIG_FILE, TRANSCRIPT_FILE, WINDOW_FILE, hasSecret, loadConfig, persist, readJson, resolveKey, tilde, writeJson } from "./config"
+import { AgentConnector, listSessions, locateAgent, tryAgent } from "./agent"
+import { CONFIG_FILE, WINDOW_FILE, hasSecret, loadConfig, persist, readJson, resolveKey, tilde, writeJson } from "./config"
 import { detect, listModels } from "./detect"
-import { createApp, type Config, type Entry, type Machine, type Remembered } from "./engine/app"
+import { createApp, type Config, type Machine, type Remembered } from "./engine/app"
 import { bytesFor, link } from "./link"
 import { readPng } from "./png"
 
 const argv = process.argv.slice(2), arg = (s: string) => argv.includes(s)
 if (arg("--help") || arg("-h")) {
-  console.log(readFileSync(import.meta.path, "utf8").split("\n").slice(0, 8).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
+  console.log(readFileSync(import.meta.path, "utf8").split("\n").slice(0, 9).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
   process.exit(0)
 }
 if (!process.stdout.isTTY || !process.stdin.isTTY) {
@@ -43,9 +44,6 @@ if (folderArg && cfg) {
   }
 }
 const savedRoot = loadConfig()?.root
-type Transcript = { root: string; log: Entry[] }
-const transcript = readJson<Transcript>(TRANSCRIPT_FILE)
-const log = cfg && transcript?.root === cfg.root ? transcript.log : []
 const remembered = arg("--fresh") ? null : readJson<Remembered>(WINDOW_FILE)
 
 // ---------- the terminal ----------
@@ -76,21 +74,13 @@ const MEASURED = { live: 30, rest: 30, blur: 2 }
 
 let machine: Machine | null = null, detecting = false
 let agent: AgentConnector | null = null
-const startAgent = (c: Config) => {
+const startAgent = (c: Config, session: string | null = null) => {
   agent?.close()
   agent = new AgentConnector(c, (e) => {
     app.onAgent(e)
-    if (e.type === "reply" || e.type === "reset") saveTranscript()
     wake()
-  })
+  }, session)
   agent.start()
-}
-const saveTranscript = () => {
-  const c = app.config
-  if (!c) return
-  try {
-    writeJson(TRANSCRIPT_FILE, { root: c.root, log: app.log.slice(-400) })
-  } catch {}
 }
 
 const app = createApp(
@@ -111,6 +101,15 @@ const app = createApp(
     forget: () => agent?.forget(),
     decide: (id, approve, always) => agent?.decide(id, approve, always),
     openProject: (name) => agent?.openProject(name),
+    setMode: (mode) => agent?.setMode(mode) ?? false,
+    openSession: (id, root) => {
+      agent?.openSession(id, root)
+      pollSessions(500)
+    },
+    deleteSession: (id) => {
+      agent?.deleteSession(id)
+      pollSessions(1_500)
+    },
     decideDevice: (node, allow, approve) => agent?.decideDevice(node, allow, approve),
     // a request waits for you: the bell marks the tab or window in most terminals, even when another one is in front
     bell: () => {
@@ -222,12 +221,30 @@ const app = createApp(
     },
   },
   cfg,
-  log,
 )
 if (cfg) {
   app.recall(remembered)
-  startAgent(cfg)
+  const c = cfg
+  if (arg("--continue")) listSessions(true).then((s) => startAgent(c, s[0]?.id ?? null), () => startAgent(c))
+  else startAgent(c)
 }
+
+// what the other sessions are doing: often while it is looked at or something works, else now and then
+let polling: Timer | null = null
+function pollSessions(wait: number) {
+  if (polling) clearTimeout(polling)
+  const mine = (polling = setTimeout(async () => {
+    const now = await listSessions().catch(() => null) // the Portal is away: the list stays as it was
+    if (polling !== mine) return // asked again meanwhile: that one is newer
+    if (now && app.config && !app.inSetup) {
+      app.onSessions(now)
+      if (app.watching) wake()
+    }
+    pollSessions(app.watching ? 1_500 : 5_000)
+  }, wait))
+  polling.unref()
+}
+pollSessions(1_000)
 
 /** run daexcli.py with --json, and its JSON lines (signing in waits for the browser) */
 async function daexText(args: string[], ms = 30_000): Promise<string> {

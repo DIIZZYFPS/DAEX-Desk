@@ -29,7 +29,10 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
   (`/project` in the TUI, `project.open` from the phone) or the agent (`open_project`) opens one
 - `gate.py`: execution gating: every change or command is shown as a diff or command and waits
   for an approval from the TUI or the phone, unless the policy in `~/.config/daex/approvals.json`
-  allows or forbids it; `python -m portal approvals` lists who approved what
+  allows or forbids it; `python -m portal approvals` lists who approved what. Each session has a
+  mode, switched with Shift+Tab: read only, ask first (the default), or auto, where harmless
+  changes and commands go ahead and risky ones ask. Auto reads the command's text: a seat belt,
+  not a sandbox
 - `daexconfig.py`, `schema/v1/config.json`: the one config, read by everything (the TUI reads
   the same file); version 1 configs are migrated
 - `providers.py`: the model clients: `openai` (any OpenAI-compatible server), `anthropic`

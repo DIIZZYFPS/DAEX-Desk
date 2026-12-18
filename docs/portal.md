@@ -64,6 +64,15 @@ Every message is one JSON object per WebSocket text frame.
    - `since`: the last event id you stored. Omit on first connect.
    - `session`: a session id from `/v1/sessions`, to follow that one. Without it: the latest
      session of this surface kind, or a new one with no project open if there is none yet.
+     `/v1/sessions` gives each one's `title` (its first question; empty until one is asked),
+     `project`, `active` and `mode`, to pick from, and what it is at whether or not anyone
+     follows it: `busy` (questions being answered), `doing` (the latest step) and `waiting` (the
+     approval it needs). Only the desktop can delete one; whoever follows it is closed with the
+     reason "no session". `"since": 0` replays its past.
+   - `new`: `true` starts a session of its own instead. Each TUI window does, so the latest
+     text session is usually the desktop's latest window. A session nobody follows rests after a
+     minute (its agent ends; the next `hello` or question starts it again where it was), and one
+     where nothing was ever asked is removed: if a stored id is refused, connect without it.
 
 2. **The Portal answers with its own `hello`** (envelope `id` 0):
    `{"session", "conversation", "root", "project", "projects", "connection", "last", ...}`.
@@ -173,6 +182,19 @@ forbids it.
   whatever its `since`, so a phone that was asleep finds it waiting. At `expires` (30 minutes by
   default) it ends as `expired`, which counts as no; stopping the turn ends it as `cancelled`.
 - Every request and answer is kept on the desktop: `python -m portal approvals` lists them.
+
+**Modes.** A session has a permission `mode`, in the core `hello`: `read` (changes and commands
+are refused, without asking), `ask` (each one asks; every session starts so) or `auto` (what looks
+harmless goes ahead, with a `status` line of kind `approval`; the risky ones ask, and `detail` ends
+with why). Switch it at any moment, even during a turn:
+
+```json
+{"v": 1, "type": "mode.set", "data": {"mode": "auto"}}
+```
+
+It needs the `approve` permission. Every follower gets `session.mode` with `mode` and `by`; a
+request already waiting is settled if the new mode leaves nothing to ask. Deny rules hold in every
+mode, and `hands` is the limit: no mode gives the agent a tool the setup did not.
 
 Declare `"approvals": true` in your `hello` caps when the app can answer them.
 
