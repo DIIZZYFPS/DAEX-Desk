@@ -6,7 +6,7 @@
 //     --still                    no motion                --stats   timing and output in a corner
 //
 // Ctrl+C stops an answer, or leaves when there is none. Ctrl+Q always leaves.
-import { FrameBufferRenderable, RGBA, createCliRenderer, createTextAttributes } from "@opentui/core"
+import { FrameBufferRenderable, RGBA, createCliRenderer, createClipboard, createHostClipboard, createRendererClipboardAdapter, createTextAttributes } from "@opentui/core"
 import { LinkProbe } from "./probe"
 import { appendFileSync, readFileSync, statSync } from "node:fs"
 import { userInfo } from "node:os"
@@ -53,6 +53,27 @@ const r = await createCliRenderer({
   enableMouseMovement: !L.remote, // pointer movement is input traffic on a remote link
   exitSignals: [],
 })
+
+// ---------- the clipboard ----------
+const hostClipboard = createHostClipboard(), clipboard = createClipboard({ host: hostClipboard, terminal: createRendererClipboardAdapter(r) })
+/** through the terminal where it can, so it is still there after DAEX closes; over SSH that is the only right one */
+async function copy(text: string): Promise<boolean> {
+  try {
+    if (r.capabilities?.osc52_support === "supported" && r.copyToClipboardOSC52(text)) return true
+    const did = await clipboard.writeText(text, { destination: L.remote ? "terminal-only" : "all-available" })
+    return did.host.status === "written" || did.terminal.status === "attempted"
+  } catch {
+    return false
+  }
+}
+/** Ctrl+V and the middle button: terminals that hand them to the program do not paste by themselves */
+async function pasteFrom(selection: "clipboard" | "primary") {
+  if (L.remote) return app.say("Paste with your terminal's own keys, such as Ctrl+Shift+V: the clipboard is on its side."), wake()
+  const got = await hostClipboard.read({ preferredTypes: ["text/plain;charset=utf-8", "text/plain"], selection }).catch(() => null)
+  if (got?.status === "read") app.paste(new TextDecoder().decode(got.representation.bytes))
+  else if (selection === "clipboard") app.say(got?.status === "empty" ? "There is no text on the clipboard." : "The clipboard could not be read: try your terminal's own keys, such as Ctrl+Shift+V.")
+  wake()
+}
 
 // over SSH the link is measured, and pacing follows what it can carry (see probe.ts). An explicit DAEX_TUI_KBPS wins
 const probe = L.remote && !process.env.DAEX_TUI_KBPS
@@ -112,6 +133,7 @@ const app = createApp(
     },
     land: () => agent?.land(),
     decideDevice: (node, allow, approve) => agent?.decideDevice(node, allow, approve),
+    copy: (text) => copy(text).finally(() => wake()),
     // only http(s) addresses get here (links.ts). They come from a model, so never through a shell
     openLink: (url) => {
       const open = process.platform === "darwin" ? ["open", url] : process.platform === "win32" ? ["rundll32", "url.dll,FileProtocolHandler", url] : ["xdg-open", url]
@@ -121,7 +143,8 @@ const app = createApp(
           Bun.spawn(open, { stdin: "ignore", stdout: "ignore", stderr: "ignore" }).unref()
           return "opened"
         } catch {} // no opener here
-      return r.copyToClipboardOSC52(url) ? "copied" : "" // the clipboard where the terminal is
+      void copy(url)
+      return "copied"
     },
     // a request waits for you: the bell marks the tab or window in most terminals, even when another one is in front
     bell: () => {
@@ -288,7 +311,18 @@ const fb = new FrameBufferRenderable(r, {
   width: r.width,
   height: r.height,
   onMouseDown: (e) => {
-    app.click(e.x, e.y)
+    if (e.button === 1) return void pasteFrom("primary") // as a middle click does elsewhere on Linux
+    if (e.button !== 0) return
+    app.grab(e.x, e.y)
+    wake()
+  },
+  onMouseDrag: (e) => {
+    app.drag(e.x, e.y)
+    wake()
+  },
+  onMouseUp: (e) => {
+    if (e.button !== 0) return
+    app.drop(e.x, e.y)
     wake()
   },
   onMouseMove: (e) => app.point(e.x, e.y),
@@ -438,7 +472,9 @@ const NAMES: Record<string, string> = {
 }
 r.keyInput.on("keypress", (k: any) => {
   if (k.ctrl && k.name === "q") return quit()
+  if (k.ctrl && !k.shift && k.name === "v") return void pasteFrom("clipboard")
   if (k.ctrl && k.name === "c") {
+    if (app.copyAgain()) return wake() // text is chosen: this means copy, not leave
     if (app.busy) {
       agent?.stop()
       return wake()

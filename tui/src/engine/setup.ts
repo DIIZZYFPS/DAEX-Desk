@@ -555,6 +555,15 @@ export class Setup {
   }
 
   /** returns true when the key was used */
+  /** text from the clipboard, where something is being typed */
+  paste(s: string) {
+    if (this.settings && this.page) return this.page.paste(s)
+    if (!s || this.run) return
+    if (this.text === null) return void (this.msg = "Nothing is being typed here: Enter opens what can be.")
+    this.msg = ""
+    const address = /^https?:\/\//
+    this.text = (address.test(s) && address.test(this.text) ? s : this.text + s).slice(0, 2000) // one address takes another's place
+  }
   press(e: Key, t: number): boolean {
     const k = e.key, s = this.step, S = this.settings, opts = this.rows()
     this.msg = ""
@@ -654,8 +663,9 @@ export class Setup {
           this.text = null
           next()
         }
-      } else if (k === "Backspace") this.text = this.text.slice(0, -1)
-      else if (k.length === 1 && !e.ctrlKey) this.text = (this.text + k).slice(0, 400)
+      } else if (e.ctrlKey && k === "u") this.text = ""
+      else if (k === "Backspace") this.text = this.text.slice(0, -1)
+      else if (k.length === 1 && !e.ctrlKey) this.text = (this.text + k).slice(0, 2000)
       return true
     }
     if (k === "ArrowDown") this.sel = Math.min(opts.length - 1, this.sel + 1)

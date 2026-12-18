@@ -105,10 +105,10 @@ def config_cmd(args) -> int:
         if action == "set":
             value = daexconfig.parse_value(args.value)
             # a key typed where a provider's key goes: into secrets.json, the config names it
-            if len(parts) == 3 and parts[0] == "providers" and parts[2] == "key" and isinstance(value, str) \
-                    and value and not daexconfig.is_reference(value):
-                daexconfig.set_secret(parts[1], value)
-                value = moved = f"secret:{parts[1]}"
+            name = "tavily" if parts == ["web", "key"] else parts[1] if len(parts) == 3 and parts[0] == "providers" and parts[2] == "key" else ""
+            if name and isinstance(value, str) and value and not daexconfig.is_reference(value):
+                daexconfig.set_secret(name, value)
+                value = moved = f"secret:{name}"
             daexconfig.set_path(cfg, args.key, value)
         else:
             daexconfig.unset_path(cfg, args.key)

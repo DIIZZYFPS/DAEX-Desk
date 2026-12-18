@@ -757,6 +757,73 @@ describe("setup", () => {
   })
 })
 
+describe("text chosen with the mouse", () => {
+  const open = (text: string, ok = true) => {
+    const copied: string[] = []
+    const h = harness(CFG, [160, 48], undefined, undefined, undefined, undefined, undefined, { copy: async (s) => (copied.push(s), ok), openSession: (id) => h.calls.push(`session ${id}`) })
+    h.app.recall(null)
+    h.step(5)
+    h.type("hi")
+    h.key("Enter")
+    h.app.onAgent({ type: "ready", restored: 0, session: "s_me" })
+    h.app.onAgent({ type: "reply", text, done: true, reason: "answered", turns: 1 })
+    const find = (t: string): [number, number] => {
+      const rows = h.text(h.step(0.4)).split("\n"), y = rows.findIndex((r) => r.includes(t))
+      return [rows[y]!.indexOf(t), y]
+    }
+    const pull = (a: [number, number], b: [number, number]) => (h.app.grab(...a), h.app.drag(...b), h.app.drop(...b))
+    return { ...h, copied, find, pull }
+  }
+  const URL = `https://example.com/${"long/".repeat(30)}end`
+
+  test("a drag copies the words as they were written: wrapped rows joined, margins and marks left out", async () => {
+    const long = "one two three ".repeat(12).trim()
+    const h = open(`Start 😀 here.\n${long}\n\n${URL}\n\n\`\`\`\nif x:\n    go()\n\`\`\`\n- item\nLast.`)
+    const a = h.find("Start"), [bx, by] = h.find("Last.")
+    h.pull(a, [bx + 4, by])
+    expect(h.copied).toEqual([`Start 😀 here.\n${long}\n\n${URL}\n\n  if x:\n      go()\n- item\nLast.`])
+    await Bun.sleep(1)
+    const o = h.step(0.1)
+    expect(h.text(o)).toContain("Copied 9 lines.")
+    expect(o.bg[a[1] * o.w + a[0]]).toBe(0x33466e)
+    expect(o.bg[a[1] * o.w + a[0] - 1]).not.toBe(0x33466e)
+    expect(h.app.copyAgain()).toBe(true) // Ctrl+C
+    expect(h.copied.length).toBe(2)
+    expect(h.app.copyAgain()).toBe(false) // and then it means leaving again
+    h.pull([bx + 4, by], a) // upwards is the same
+    expect(h.copied[2]).toBe(h.copied[0]!)
+    h.key("x")
+    expect(h.step(0.1).bg[a[1] * 160 + a[0]]).not.toBe(0x33466e)
+  })
+  test("part of a line, and the side panel by itself; a press without a drag is still a click", () => {
+    const h = open("The quick brown fox.")
+    const [x, y] = h.find("quick")
+    h.pull([x, y], [x + 4, y])
+    expect(h.copied).toEqual(["quick"])
+    const [px, py] = h.find("Context")
+    h.pull([px, py], [0, py + 1]) // dragged out of the panel
+    expect(h.copied[1]).toMatch(/^Context/)
+    expect(h.copied[1]).not.toContain("fox")
+    h.app.onSessions([{ id: "s_2", title: "other", project: null, active: Date.now(), busy: true, doing: "", waiting: "" }])
+    const [sx, sy] = h.find("other")
+    h.app.grab(sx, sy)
+    expect(h.calls).toEqual([])
+    h.app.drop(sx, sy)
+    expect(h.calls).toEqual(["session s_2"])
+    expect(h.copied.length).toBe(2)
+  })
+  test("in settings too, and it says so when the clipboard cannot be reached", async () => {
+    const h = open("x", false)
+    h.type("/settings")
+    h.key("Enter")
+    const [x, y] = h.find("test-model")
+    h.pull([x, y], [x + 9, y])
+    expect(h.copied).toEqual(["test-model"])
+    await Bun.sleep(1)
+    expect(h.text(h.step(0.1))).toContain("could not be copied")
+  })
+})
+
 describe("settings › config", () => {
   /** a config file and daexconfig's checks, in memory */
   function fakeConfig(view: Config) {
@@ -789,6 +856,39 @@ describe("settings › config", () => {
     await Bun.sleep(2)
     return h.text(h.step(0.2))
   }
+
+  test("a paste is a value, never keys: it opens the setting chosen, takes the old value's place, and waits for Enter", async () => {
+    const f = fakeConfig(CFG)
+    const h = harness(CFG, [160, 48], "", {}, [], undefined, { config: f.host, reload: f.reload })
+    h.app.recall(null)
+    h.step(5)
+    h.type("/settings")
+    h.key("Enter")
+    for (let i = 0; i < 9; i++) h.key("ArrowDown")
+    h.key("Enter")
+    await settle(h)
+    h.app.paste("dnd-new\n") // d removes a setting and n adds one, when they are typed
+    expect(h.text(h.step(0.2))).toContain("› dnd-new")
+    expect(f.sets).toEqual([])
+    h.key("Enter")
+    await settle(h)
+    expect(f.sets).toEqual([["you", "dnd-new"]])
+    h.key("Enter")
+    h.app.paste("  Ann ")
+    h.type("a")
+    h.app.paste("bel") // what was typed stays
+    h.key("Enter")
+    await settle(h)
+    expect(f.sets.at(-1)).toEqual(["you", "Annabel"])
+    h.key("Enter")
+    h.key("u", { ctrlKey: true })
+    h.type("X")
+    h.key("Enter")
+    await settle(h)
+    expect(f.sets.at(-1)).toEqual(["you", "X"])
+    h.key("d", { ctrlKey: true })
+    expect(f.sets.length).toBe(3)
+  })
 
   test("every setting by name; a bad value is refused with the reason, a good one saved and kept", async () => {
     const f = fakeConfig(CFG)

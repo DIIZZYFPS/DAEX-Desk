@@ -27,26 +27,34 @@ export const rgb = (r: number, g: number, b: number) =>
 export const shade = (c: number, k: number) => rgb(((c >> 16) & 255) * k, ((c >> 8) & 255) * k, (c & 255) * k)
 
 /** Word wrap that keeps the text's own line breaks and breaks words longer than a line. */
-export function wrap(s: string, n: number): string[] {
-  const out: string[] = []
+export const wrap = (s: string, n: number): string[] => wrapped(s, n).map(([q]) => q)
+
+/** how a row follows the one before it: a line of its own, after a space, or straight on (a broken word) */
+export type Join = 0 | 1 | 2
+/** wrap, saying how to put the rows together again */
+export function wrapped(s: string, n: number): [string, Join][] {
+  const out: [string, Join][] = []
   n = Math.max(4, n)
   for (const para of s.replace(/\t/g, "  ").split("\n")) {
-    let line = ""
+    let line: string | null = null, join: Join = 0 // null: nothing on the row yet; "" is the start of an indent
     for (let word of para.split(" ")) {
       while (word.length > n) {
-        if (line) {
-          out.push(line)
-          line = ""
+        if (line?.trim()) {
+          out.push([line, join])
+          join = 1
         }
-        out.push(word.slice(0, n))
+        line = null
+        out.push([word.slice(0, n), join])
         word = word.slice(n)
+        join = 2
       }
-      if ((line ? line.length + 1 : 0) + word.length > n) {
-        out.push(line)
+      if (line !== null && line.length + 1 + word.length > n) {
+        out.push([line, join])
         line = word
-      } else line = line ? line + " " + word : word
+        join = 1
+      } else line = line === null ? word : line + " " + word
     }
-    out.push(line)
+    out.push([line ?? "", join])
   }
   return out
 }

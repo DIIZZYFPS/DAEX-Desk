@@ -5,6 +5,8 @@ import { clamp, mix } from "./util"
 const BIT = [1, 8, 2, 16, 4, 32, 64, 128]
 export const VOID = 0x030304
 export const NONE = -1
+/** drawn around words, not part of them: bars, the edge of the prompt, the cursor */
+const FRAME = new Set([..."┃╹▀▎▏"].map((c) => c.charCodeAt(0)))
 
 /**
  * One cell holds one narrow glyph. Control characters become spaces; anything outside the
@@ -55,6 +57,11 @@ export class Grid {
   tb = new Int32Array(0)
   lk = new Uint16Array(0) // the link a text cell belongs to: its place in urls, from 1
   private urls: string[] = []
+  private cp = new Uint32Array(0) // the character meant, where a cell can only show a mark for it
+  /** while the figure is drawn: his brackets and labels are not words to choose or copy */
+  drawing = false
+  /** how the text on a row follows the row above (util.Join), for copying it whole */
+  join = new Uint8Array(0)
   /** columns from `panel[0]` on have this background behind the art too: a side panel. Cleared each frame */
   panel: [x: number, bg: number] | null = null
   /** the art as last composed, blank under text: a text-only frame lays the words over it again */
@@ -87,6 +94,8 @@ export class Grid {
     this.tf = new Uint32Array(n)
     this.tb = new Int32Array(n)
     this.lk = new Uint16Array(n)
+    this.cp = new Uint32Array(n)
+    this.join = new Uint8Array(h)
     this.urls = []
     this.out = { w, h, ch: new Uint16Array(n), fg: new Uint32Array(n), bg: new Uint32Array(n), lk: new Uint16Array(n) }
   }
@@ -104,6 +113,7 @@ export class Grid {
     this.tc.fill(0)
     this.tb.fill(NONE)
     this.lk.fill(0)
+    this.join.fill(0)
     this.urls = []
     this.mute.fill(0)
     const fade = 0.78 ** (dt * 60), pL = this.pL // per second, never per frame
@@ -141,7 +151,9 @@ export class Grid {
     r |= 0
     if (c < 0 || r < 0 || c >= this.w || r >= this.h) return
     const i = r * this.w + c
-    this.tc[i] = cellCode(s.codePointAt(0) ?? 32)
+    const code = s.codePointAt(0) ?? 32
+    this.tc[i] = cellCode(code)
+    this.cp[i] = this.drawing ? 0 : code
     this.tf[i] = col
     this.tb[i] = bg
     this.lk[i] = 0
@@ -152,6 +164,28 @@ export class Grid {
     if (r < 0 || r >= this.h) return
     const id = this.urls.push(url)
     for (let q = Math.max(0, c); q < Math.min(this.w, c + n); q++) this.lk[r * this.w + q] = id
+  }
+  /** the first and last cell with words between two columns of a row, or null */
+  words(r: number, from: number, to: number): [number, number] | null {
+    const on = (q: number) => {
+      const k = this.tc[r * this.w + q]!
+      return k > 32 && !FRAME.has(k) && this.cp[r * this.w + q] !== 0
+    }
+    let a = Math.max(0, from), b = Math.min(this.w, to) - 1
+    while (a <= b && !on(a)) a++
+    while (b >= a && !on(b)) b--
+    return a <= b ? [a, b] : null
+  }
+  /** the words between two columns of a row, as they were written, at the column they stand in */
+  read(r: number, from: number, to: number): string {
+    const at = this.words(r, from, to)
+    if (!at) return ""
+    let s = " ".repeat(at[0] - Math.max(0, from))
+    for (let q = at[0]; q <= at[1]; q++) {
+      const i = r * this.w + q, k = this.tc[i]!
+      s += k <= 32 || FRAME.has(k) ? " " : String.fromCodePoint(this.cp[i] || 32)
+    }
+    return s
   }
   linkAt(c: number, r: number): string | undefined {
     const i = r * this.w + c
@@ -203,6 +237,7 @@ export class Grid {
     this.tc.fill(0)
     this.tb.fill(NONE)
     this.lk.fill(0)
+    this.join.fill(0)
     this.urls = []
   }
   /** the words over the art as last composed; cheap, and it sends only what the words changed */

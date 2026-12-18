@@ -38,6 +38,7 @@ export class ConfigPage {
   top = 0
   text: string | null = null // a value (or for a new one, "path = value") being typed
   adding = false
+  private asWas = false // the value is as it was when opened: what is pasted takes its place
   msg = ""
   problems: string[] = []
   loading = true
@@ -141,7 +142,7 @@ export class ConfigPage {
     }
     G.str(x, h - 3,
       this.pending ? "saving…"
-      : this.text !== null ? "Enter saves   Esc leaves it   text, or JSON: 3, true, null, [..]"
+      : this.text !== null ? "Enter saves   Esc leaves it   Ctrl+U empties it   text, or JSON: 3, true, null, [..]"
       : "↑↓ move   Enter change   n new   d remove   Esc back", DIM)
   }
 
@@ -152,11 +153,25 @@ export class ConfigPage {
     if (t % 1.1 < 0.65) G.chr(x + 2 + shown.length, r, "▏", WHITE)
   }
 
+  /** text from the clipboard: into what is being typed, else as a new value for the setting chosen, kept by Enter */
+  paste(s: string) {
+    if (this.pending || !s) return
+    if (this.text === null) {
+      if (!this.rows[this.sel]) return
+      this.msg = ""
+      this.problems = []
+      this.asWas = true
+    }
+    this.text = ((this.asWas ? "" : this.text ?? "") + s).slice(0, 2000)
+    this.asWas = false
+  }
+
   /** true when the key was used */
   press(e: Key): boolean {
     const k = e.key
     if (this.pending) return true
     if (this.text !== null) {
+      this.asWas = false
       if (k === "Escape") {
         this.text = null
         this.adding = false
@@ -170,7 +185,8 @@ export class ConfigPage {
           const row = this.rows[this.sel]
           if (row) this.apply(row.path, this.text)
         }
-      } else if (k === "Backspace") this.text = this.text.slice(0, -1)
+      } else if (e.ctrlKey && k === "u") this.text = ""
+      else if (k === "Backspace") this.text = this.text.slice(0, -1)
       else if (k.length === 1 && !e.ctrlKey) this.text = (this.text + k).slice(0, 2000)
       return true
     }
@@ -188,8 +204,10 @@ export class ConfigPage {
       if (row) {
         this.problems = []
         this.text = typed(row.value)
+        this.asWas = true
       }
-    } else if (k === "n") {
+    } else if (e.ctrlKey || e.altKey) return true // not the letters below
+    else if (k === "n") {
       this.problems = []
       this.adding = true
       this.text = ""
@@ -228,7 +246,7 @@ const NOTES: Record<string, string> = {
   "workers.copyMB": "The largest folder copied for an agent when it is not under git; 0 is no limit.",
   "providers.*.timeout": "Seconds to wait for an answer, the server's queue included (300).",
   "web.search": "tavily (needs a key), searxng (your own server, at web.url) or off. Reading pages needs neither.",
-  "web.key": "Tavily's key: secret:NAME or env:VAR. daex config key set tavily keeps one.",
+  "web.key": "Tavily's key. One typed or pasted here is moved to secrets.json; or secret:NAME, env:VAR.",
   "web.url": "The address of your SearXNG server, with json among its search.formats.",
   "portal.port": "The Portal's port; the model it lends is on the next. Restart the Portal after a change.",
   "portal.lendModel": "local, any or off: which main model paired devices may use.",

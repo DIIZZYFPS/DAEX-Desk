@@ -88,6 +88,12 @@ class ConfigCommandTest(Sandbox, unittest.TestCase):
         self.assertEqual(self.daex("config", "get", "agent.maxTurns"), (0, "4\n"))
         self.assertEqual(self.daex("config", "set", "version", "3")[0], 1)
 
+    def test_a_search_key_typed_in_the_tui_goes_to_the_secrets_too(self):
+        code, out = self.daex("config", "set", "web.key", "tvly-typed-in-the-tui", "--json")
+        self.assertEqual((code, json.loads(out)["moved"]), (0, "secret:tavily"))
+        self.assertNotIn("tvly-typed", daexconfig.config_file().read_text())
+        self.assertEqual(daexconfig.secrets(), {"tavily": "tvly-typed-in-the-tui"})
+
     def test_set_for_programs_answers_in_json_and_never_writes_a_key(self):
         code, out = self.daex("config", "set", "agent.maxTurns", "0", "--json")
         self.assertEqual((code, json.loads(out)), (1, {"ok": False, "problems": ["agent.maxTurns must be 1 or more"], "moved": None}))

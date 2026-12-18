@@ -41,6 +41,8 @@ toggles it).
 | Alt+L | beside him: beside the text, or larger and behind it. Alt+C no colour, Alt+V raw |
 | Alt+S | the sessions, on the right: those at work first, with what each is doing. Type to find, ↑ ↓ choose, Enter opens, Delete (or Alt+D) twice erases one for good, Esc goes back to the prompt, Alt+S again hides it. A chat and the agents started from it are kept together |
 | Alt+B, or Esc on an empty line | in an agent's session: back to the chat it was started from (so does `/back`, and a click on its name at the top) |
+| drag over text | chooses it and copies it when you let go; Ctrl+C copies it again. Shift+drag leaves it to your terminal |
+| Ctrl+V, middle click | pastes, in the prompt and in settings; your terminal's own keys (Ctrl+Shift+V, Cmd+V) do too, and are the ones to use over SSH |
 | click a link | opens it in your browser; over SSH it goes to the clipboard, if your terminal allows that |
 | Shift+Tab | the permission mode: read only, asks first, auto. The prompt's box says which |
 | `/` | the commands, as you type: ↑ ↓ choose, Tab completes, Enter runs. A known command is shown in his colour |

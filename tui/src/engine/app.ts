@@ -71,6 +71,8 @@ export interface Env {
   decideDevice?(node: string, allow: boolean, approve?: boolean): void
   /** open a web address in the browser, or put it on the clipboard where there is none. "": neither could be done */
   openLink?(url: string): "opened" | "copied" | ""
+  /** put text on the clipboard; whether it got there */
+  copy?(text: string): Promise<boolean>
   /** call for attention outside the window (the terminal bell); optional */
   bell?(): void
   /** the folder a new session starts with ("": none); default: the config's */
@@ -125,6 +127,7 @@ const ago = (at: number) => {
 const AWAY_MINUTES = 15
 const MONO = hex("#b9b5ad")
 // approvals: the card must not be missed, and a sensitive one must not be mistaken for a plain one
+const MARKED = hex("#33466e") // text chosen with the mouse
 const ADDED = hex("#8fca8f"), REMOVED = hex("#e08585"), DANGER = hex("#ff7a5c"), INK = hex("#141416")
 
 export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
@@ -171,10 +174,83 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const R: Layout = { ...layout(), ...RS!, x: Math.round(RS!.x) }
     if (!(!setup && art.bare)) {
       hits = []
-      if (setup) setup.draw(G, R, art.t, hits)
+      if (setup) drawSetup(R)
       else drawText(R)
     }
-    return G.composeText()
+    return drawMark(G.composeText())
+  }
+
+  function drawSetup(R: Layout) {
+    setup!.draw(G, R, art.t, hits)
+    if (art.t - flash[1] < 3.5) G.str(4, G.h - 2, flash[0].slice(0, G.w - 8), DIM)
+  }
+
+  // ---------- text chosen with the mouse: dragged over, copied when let go ----------
+  type Mark = { from: [number, number]; to: [number, number]; x0: number; x1: number; text: string | null } // text: once copied
+  let mark: Mark | null = null, held: [number, number] | null = null
+  /** its rows, each with the columns chosen. It stays in the part of the window it began in: the words or the side panel */
+  function markRows(m: Mark): [y: number, from: number, to: number][] {
+    const [a, b] = m.from[1] < m.to[1] || (m.from[1] === m.to[1] && m.from[0] <= m.to[0]) ? [m.from, m.to] : [m.to, m.from]
+    return Array.from({ length: b[1] - a[1] + 1 }, (_, i) => {
+      const y = a[1] + i
+      return [y, y === a[1] ? Math.max(m.x0, a[0]) : m.x0, y === b[1] ? Math.min(m.x1, b[0] + 1) : m.x1]
+    })
+  }
+  /** the words as they were written: rows that were only wrapped are one line again, and the margin is left out */
+  function markText(m: Mark): string {
+    const main = m.x0 === 0, rows = markRows(m).map(([y, from, to], i) => ({ s: G.read(y, from, to), join: main && i ? G.join[y]! : 0 }))
+    const margin = Math.min(...rows.slice(1).filter((r) => r.s && !r.join).map((r) => r.s.search(/\S/)))
+    let out = ""
+    rows.forEach((r, i) => {
+      if (!i) out = r.s.trimStart()
+      else if (r.join) out += (r.join === 1 ? " " : "") + r.s.trimStart()
+      else out += "\n" + r.s.slice(Number.isFinite(margin) ? margin : 0)
+    })
+    return out.replace(/^\n+|\s+$/g, "")
+  }
+  function drawMark(o: Cells): Cells {
+    if (!mark) return o
+    if (mark.text !== null && markText(mark) !== mark.text) return (mark = null), o // other words stand there now
+    for (const [y, from, to] of markRows(mark)) {
+      const at = G.words(y, from, to)
+      if (at) for (let x = at[0]; x <= at[1]; x++) o.bg[y * o.w + x] = MARKED
+    }
+    return o
+  }
+  function copyMark(text: string) {
+    const n = text.split("\n").length
+    env.copy?.(text).then((ok) => say(ok ? `Copied${n > 1 ? ` ${n} lines` : ""}.` : "It could not be copied: hold Shift while dragging, and your terminal selects instead."))
+  }
+  function grab(c: number, y: number) {
+    mark = null
+    held = [c, y]
+  }
+  function drag(c: number, y: number) {
+    if (!held || (!mark && c === held[0] && y === held[1])) return
+    const edge = !setup && (panelShown() || (chat.side && !chat.trace)) ? G.w - Math.min(SIDE, G.w - 4) : G.w, side = held[0] >= edge
+    // the conversation ends before the figure and the brackets around him
+    const R = setup || chat.open ? null : layout().chat, words = R ? Math.min(edge, R.x + R.w) : edge
+    mark = { from: held, to: [clamp(c, 0, G.w - 1), clamp(y, 0, G.h - 1)], x0: side ? edge : 0, x1: side ? G.w : words, text: null }
+  }
+  /** let go: a click if nothing was dragged over, else it is copied */
+  function drop(c: number, y: number) {
+    const was = held
+    held = null
+    if (!was) return
+    if (!mark) return click(c, y)
+    const text = markText(mark)
+    if (!text) return void (mark = null)
+    mark.text = text
+    copyMark(text)
+  }
+  function click(c: number, y: number) {
+    const url = G.linkAt(c, y)
+    if (url && env.openLink) {
+      const did = env.openLink(url)
+      return say(did === "opened" ? `Opening ${url}` : did ? `Copied: ${url}` : `It could not be opened from here: ${url}`)
+    }
+    for (const [a, b, n, act] of [...hits].reverse())
+      if (y === b && c >= a && c < a + n) return act()
   }
 
   // ---------- layout: where the conversation is and what is left for him ----------
@@ -573,8 +649,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     RS = RS ? { x: RS.x + (R0.x - RS.x) * e, w: RS.w + (R0.w - RS.w) * e, k: RS.k + (R0.k - RS.k) * e } : { x: R0.x, w: R0.w, k: R0.k }
     const R: Layout = { ...R0, ...RS, x: Math.round(RS.x) }
     const { w, h } = G, accent = accentNow()
+    G.drawing = true
     art.drawAir(G, R)
     art.draw_(G, R, dt, accent)
+    G.drawing = false
     // beside the text he stands clear of it; behind it, he is muted
     if (R.chat) {
       const a = R.behind ? R.chat.x + R.chat.w + 2 : R.x
@@ -608,7 +686,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       // text arrives through a dither, not all at once
       const show = clamp((art.hold - 0.9) / 0.7), pre = show < 1 ? G.tc.slice() : null
       hits = []
-      if (setup) setup.draw(G, R, art.t, hits)
+      if (setup) drawSetup(R)
       else drawText(R)
       if (pre)
         for (let i = 0; i < w * h; i++)
@@ -618,7 +696,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
           }
     }
     const S = SCHEMES[look().scheme] ?? SCHEMES.ash!
-    return G.compose(S.ramp, S.burn, !!R.chat, env.quant)
+    return drawMark(G.compose(S.ramp, S.burn, !!R.chat, env.quant))
   }
 
   // ---------- setup and settings ----------
@@ -745,6 +823,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   function press(e: Key): boolean {
     const k = e.key
+    mark = null
     if (setup) return setup.press(e, art.t)
     // any key skips the introduction, and is not typed
     if (art.introducing) {
@@ -1057,25 +1136,23 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     frame,
     press,
     paste: (s: string) => {
-      if (setup) {
-        for (const c of s.replace(/\s+/g, " ")) setup.press({ key: c }, art.t)
-        return
-      }
+      mark = null
+      if (setup) return setup.paste(s.replace(/\s+/g, " ").trim())
       if (art.introducing) art.skip()
       if (focus) return void (find += s.replace(/\s+/g, " ").trim())
       editor.insert(s.replace(/\r\n?/g, "\n").replace(/\n+$/, "").replace(/\n/g, " "))
     },
-    click: (c: number, y: number) => {
-      const url = G.linkAt(c, y)
-      if (url && env.openLink) {
-        const did = env.openLink(url)
-        return say(did === "opened" ? `Opening ${url}` : did ? `Copied: ${url}` : `It could not be opened from here: ${url}`)
-      }
-      for (const [a, b, n, act] of [...hits].reverse())
-        if (y === b && c >= a && c < a + n) {
-          act()
-          return
-        }
+    click,
+    grab,
+    drag,
+    drop,
+    say,
+    /** copy what is chosen once more, and let it go; false when nothing is */
+    copyAgain: () => {
+      const text = mark?.text
+      mark = null
+      if (text) copyMark(text)
+      return !!text
     },
     point: (c: number, y: number) => (art.mouse = [c, y, art.t]),
     wheel: (d: number) => (focus && !setup ? pressPanel({ key: d > 0 ? "ArrowDown" : "ArrowUp" }) : setup ? setup.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }, art.t) : chat.page(-d * 3)),
