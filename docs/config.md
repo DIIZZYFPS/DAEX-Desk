@@ -93,7 +93,9 @@ wrote before) is read as version 2 and rewritten as it on the next save, or with
   `temperature` (not sent to Claude, which thinks), `compaction` (`extractive` or `model`).
 - **agents**, **workers**: the other coding agents work can be handed to, and how many may work
   at once (`workers.max`, 0: no limit); `workers.chain` is how many rounds of work Icarus may
-  hand out before you say something (0: no limit). None need an entry to start with: [agents.md](agents.md).
+  hand out before you say something (0: no limit). `talk` (`true`) lets agents on one project ask each
+  other things, `messages` how many times in ten minutes (0: no limit), `wait` how many seconds for an
+  answer. None need an entry to start with: [agents.md](agents.md).
 - **web**: how Icarus searches. `search` is `tavily` (hosted; `daex config key set tavily` keeps its
   key), `searxng` (your own server at `url`, with `json` among its `search.formats`) or `off`.
   Reading a page works without any of it. He opens only public addresses that you, a search, a

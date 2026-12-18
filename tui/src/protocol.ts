@@ -30,7 +30,7 @@ export interface Who { name: string; title: string; model?: string }
 /** an agent a task can be handed to */
 export interface AgentInfo { name: string; title: string; installed: boolean }
 /** a worker was started, or not; its work landed, or not */
-export interface WorkerStatus { session: string | null; agent: string; state: "working" | "failed" | "landed"; text: string; task?: string; branch?: string }
+export interface WorkerStatus { session: string | null; agent: string; state: "working" | "failed" | "landed" | "paused"; text: string; task?: string; branch?: string }
 /** what changes and commands do: refused, asked about, or only the risky ones asked about */
 export type Mode = "read" | "ask" | "auto"
 /** a question taken by the session, sent to everyone following it */
@@ -45,7 +45,9 @@ export interface Status {
 export interface MessageFinal { turn: Turn; text: string; done: boolean; reason: string; turns: number }
 export type ErrorCode = "stopped" | "model" | "internal" | "protocol" | "unsupported" | "fatal" | "conflict"
 /** an action waiting for a person; the first approval.decision from any client wins */
-export interface ApprovalRequest { id: string; turn: Turn; tool: string; summary: string; detail: string; risk: "write" | "execute" | "sensitive"; project: string; expires: string }
+export interface ApprovalRequest { id: string; turn: Turn; tool: string; summary: string; detail: string; risk: "write" | "execute" | "sensitive"; project: string; expires: string; worker?: AskingWorker }
+/** set where an agent asks in the chat it was started from; its own session has the request itself */
+export interface AskingWorker { session: string; name: string; title: string }
 /** how a request ended, sent to every follower */
 /** the project open in the conversation changed (null: none is open) */
 export interface SessionProject { project: string | null; root: string | null; by: string; projects?: Project[] }
@@ -83,6 +85,8 @@ export type ClientEvent =
   | { type: "session.delete"; data: { session: string } }
   | { type: "worker.start"; data: { agent: string; task: string; project?: string; mode?: Mode } }
   | { type: "worker.land"; data: Record<string, never> }
+  | { type: "team.open"; data: { open: boolean } }
+  | { type: "team.say"; data: { to: string; text: string } }
   | { type: "device.decision"; data: { node: string; decision: "allow" | "deny"; approve?: boolean } }
 
 /** one line to send: the client's events carry no id, the core numbers only its own */
@@ -102,6 +106,8 @@ export function decode(line: string): Envelope | null {
   if (!m.data || typeof m.data !== "object") return null
   return m as Envelope
 }
+
+const party = (p: any) => ({ name: String(p?.name ?? ""), session: p?.session ? String(p.session) : null })
 
 export type Translated =
   | { event: AgentEvent; ends?: boolean } // ends: the running turn is over
@@ -153,7 +159,11 @@ export function toAgentEvent(e: Envelope): Translated {
     case "worker.status":
       return { event: { type: "worker", session: d.session ?? null, state: (d as WorkerStatus).state, text: String(d.text ?? "") } }
     case "team.report":
-      return { event: { type: "report", from: ((d.messages ?? []) as any[]).map((m) => ({ title: String(m.title), name: String(m.name), done: m.kind === "done" })) } }
+      return { event: { type: "report", from: ((d.messages ?? []) as any[]).map((m) => ({ title: String(m.title), name: String(m.name), kind: String(m.kind), text: String(m.text ?? "") })) } }
+    case "team.channel":
+      return { event: { type: "channel", root: String(d.root ?? "") } }
+    case "team.message":
+      return { event: { type: "said", line: { id: e.id, at: Date.parse(e.ts), kind: String(d.kind), from: party(d.from), to: party(d.to), text: String(d.text ?? ""), files: Number(d.changes?.files?.length ?? 0), approval: !!d.approval } } }
     case "device.request": {
       const x = d as DeviceRequest
       return { event: { type: "device", node: x.node, login: x.login ?? null, address: x.address } }
@@ -164,7 +174,7 @@ export function toAgentEvent(e: Envelope): Translated {
     }
     case "approval.request": {
       const r = d as ApprovalRequest
-      return { event: { type: "approval", id: r.id, tool: r.tool, summary: r.summary, detail: r.detail, risk: r.risk, expires: r.expires } }
+      return { event: { type: "approval", id: r.id, tool: r.tool, summary: r.summary, detail: r.detail, risk: r.risk, expires: r.expires, ...(r.worker && { worker: r.worker }) } }
     }
     case "approval.decision": {
       const x = d as ApprovalDecided

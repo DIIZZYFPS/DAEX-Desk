@@ -4,17 +4,22 @@
     run COMMAND     asks to run it (to the end)    slow             works until it is cancelled
     plan            offers a plan to carry out, and ends its turn if that is refused
     die             its process ends               recall           says how many prompts it has had
+    ask TO TEXT     team_send, to the end          note TO TEXT     likewise; "team" uses that tool
+    notes TO WORDS  a note of each word
 """
 
 import json
 import os
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 lock, waiting, cancelled = threading.Lock(), {}, threading.Event()
 state = Path(os.environ["FAKE_STATE"])  # its sessions, kept as a real agent keeps them
 cwd = mode = None
+servers = []
 number = 100
 
 
@@ -43,11 +48,33 @@ def leave(tool) -> bool:
     return (done[1] or {}).get("outcome", {}).get("optionId") == "y"
 
 
+def team(tool, **args) -> str:
+    """A call to the MCP server it was given, after asking leave for it as Claude Code does."""
+    if not leave(call("team", "other", f"mcp__daex-team__{tool}", raw=args)):
+        return "no leave"
+    s = servers[0]
+    server = subprocess.Popen([s["command"], *s["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, **{e["name"]: e["value"] for e in s["env"]}})
+    answer = {}
+    for i, (method, params) in enumerate([("initialize", {"protocolVersion": "2025-06-18"}), ("tools/list", {}),
+                                          ("tools/call", {"name": tool, "arguments": args})]):
+        print(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}), file=server.stdin, flush=True)
+        answer = json.loads(server.stdout.readline())["result"]
+    server.stdin.close()
+    server.wait(5)
+    return answer["content"][0]["text"]
+
+
 def prompt(id_, text):
     cancelled.clear()
     seen = json.loads(state.read_text()) if state.exists() else []
     state.write_text(json.dumps([*seen, text]))
-    words = text.split("The task:\n")[-1].split()
+    words = text.split("The task:\n")[-1].split("\n\n")[0].split()
+    if "question from" in text:
+        words = words[1:] if words[0] == "slowly" and not time.sleep(3) else words
+    if "Left for you" in text:
+        update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": text.split("by the user:]")[1]})
+        words = []
     update(sessionUpdate="usage_update", used=500, size=2000)
     update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "Looking "})
     update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "first."})
@@ -81,6 +108,14 @@ def prompt(id_, text):
         elif word == "die":
             print("out of luck", file=sys.stderr, flush=True)
             os._exit(3)
+        elif word in ("ask", "note"):
+            reply = team("team_send", kind=word, to=rest[0], text=" ".join(rest[1:]))
+            break
+        elif word == "notes":  # one of each word that follows
+            reply = "\n".join(team("team_send", kind="note", to=rest[0], text=t) for t in rest[1:])
+            break
+        elif word == "team":
+            reply = team("team")
         elif word == "recall":
             reply = f"{len(seen) + 1} prompts in mode {mode}; env {os.environ.get('FAKE_KEY')}."
     update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": reply})
@@ -102,10 +137,10 @@ for line in sys.stdin:
     elif method == "session/new" and "--signed-out" in sys.argv:
         send(id=m["id"], error={"code": -32000, "message": "Authentication required"})
     elif method == "session/new":
-        cwd = params["cwd"]
+        cwd, servers = params["cwd"], params["mcpServers"]
         send(id=m["id"], result={"sessionId": "f1", "modes": modes})
     elif method == "session/load":
-        cwd = params["cwd"]
+        cwd, servers = params["cwd"], params["mcpServers"]
         update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "the past"})
         send(id=m["id"], result={"modes": modes})
     elif method == "session/set_mode":

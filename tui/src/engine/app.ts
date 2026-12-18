@@ -6,15 +6,16 @@ import type { MapImage } from "./figure"
 import { Grid, type Cells } from "./grid"
 import { LineEditor, type Key } from "./input"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
+import { called, TeamChat, type Party, type TeamLine } from "./team"
 import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
-import type { AgentInfo, Mode, ModelInfo, Usage, Who } from "../protocol"
+import type { AgentInfo, AskingWorker, Mode, ModelInfo, Usage, Who } from "../protocol"
 import TOKENS from "../../../design/tokens.json"
 
 export type { Config, Machine, Key, Entry }
 
 /** a session, whether or not a window is on it: `doing` is its latest step, `waiting` the approval it needs */
 export interface SessionInfo { id: string; title: string; project: string | null; active: number; busy: boolean; doing: string; waiting: string
-  agent?: string; parent?: string } // another agent than Icarus, and the session it was started from
+  agent?: string; parent?: string; name?: string; root?: string } // another agent than Icarus, the session it was started from, what the others call it, and its project
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
@@ -25,19 +26,21 @@ export type AgentEvent =
   | { type: "gone" } // the session was deleted from another window; a new one follows
   | { type: "mode"; mode: Mode; by: string } // the permission mode was switched, by anyone
   | { type: "project"; name: string | null; root: string | null; by: string; projects?: { name: string; root: string }[] } // opened or put away, by anyone
-  | { type: "worker"; session: string | null; state: "working" | "failed" | "landed"; text: string } // another agent took a task, or its work landed
+  | { type: "worker"; session: string | null; state: "working" | "failed" | "landed" | "paused"; text: string } // another agent took a task, or its work landed
+  | { type: "channel"; root: string } // the project whose team chat follows
+  | { type: "said"; line: TeamLine } // something said on it
   | { type: "device"; node: string; login: string | null; address: string } // an unknown device asks to connect
   | { type: "deviceDecided"; node: string; decision: string; by: string }
-  | { type: "asked"; text: string } // a question from another device following the session
+  | { type: "asked"; text: string; waits?: boolean } // a question from another device following the session; waits: asked on the team chat, and this window waits for the answer too
   | { type: "infer" }
   | { type: "step"; name: string; args: string; phrase: string; output: string; chars: number }
   | { type: "context"; tokens: number; budget: number; high: number; trims: number; usage?: Usage }
   | { type: "reply"; text: string; done: boolean; reason: string; turns: number; more?: boolean } // more: another question is still being answered
   | { type: "error"; message: string; more?: boolean }
   | { type: "stopped"; more?: boolean }
-  | { type: "report"; from: { title: string; name: string; done: boolean }[] } // agents he gave work to reported, and he is reading it
+  | { type: "report"; from: { title: string; name: string; kind: string; text: string }[] } // agents he gave work to reported, and he is reading it
   | { type: "reset" }
-  | { type: "approval"; id: string; tool: string; summary: string; detail: string; risk: string; expires: string } // it waits for you
+  | { type: "approval"; id: string; tool: string; summary: string; detail: string; risk: string; expires: string; worker?: AskingWorker } // it waits for you; worker: an agent started from here does
   | { type: "decided"; id: string; decision: string; by: string; always: boolean } // how a request ended, wherever it was answered
   | { type: "down"; message: string } // the agent process is gone, or never started
 
@@ -65,6 +68,10 @@ export interface Env {
   openSession?(id: string | null, root?: string | null): void
   /** hand a task to another agent, by name */
   startWorker?(name: string, task: string): void
+  /** follow the open project's team chat, or no longer */
+  openTeam?(open: boolean): void
+  /** say something there, to icarus or an agent by name */
+  teamSay?(to: string, text: string): void
   /** bring the work of the agent in this session into the project's branch */
   land?(): void
   /** let a device that asked connect, or turn it away */
@@ -101,6 +108,7 @@ export const COMMANDS: { name: string; does: string; alias?: string }[] = [
   { name: "/new", does: "start another session; this one is kept" },
   { name: "/resume", does: "the sessions: go back, delete  (Alt+S)", alias: "/sessions" },
   { name: "/back", does: "from an agent's session to the chat it came from  (Alt+B)" },
+  { name: "/team", does: "what the agents on this project say to each other  (Alt+G)" },
   { name: "/agent", does: "hand a task to another agent: /agent name task" },
   { name: "/land", does: "bring an agent's work into your branch" },
   { name: "/mode", does: "read only, ask first, or auto  (Shift+Tab)" },
@@ -131,7 +139,7 @@ const MARKED = hex("#33466e") // text chosen with the mouse
 const ADDED = hex("#8fca8f"), REMOVED = hex("#e08585"), DANGER = hex("#ff7a5c"), INK = hex("#141416")
 
 export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
-  const G = new Grid(), art = new Art(env.map), chat = new Chat(), editor = new LineEditor()
+  const G = new Grid(), art = new Art(env.map), chat = new Chat(), team = new TeamChat(), editor = new LineEditor()
   chat.log = log
   let setup: Setup | null = null
   let started = false, mono = false, first = false
@@ -153,7 +161,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
   // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
   // An approval (a change or a command), or a device asking to connect (id "device:<node>").
-  type Asking = { id: string; kind: "approval" | "device"; tool: string; summary: string; detail: string; risk: string; expires: number; node?: string }
+  type Asking = { id: string; kind: "approval" | "device"; tool: string; summary: string; detail: string; risk: string; expires: number; node?: string; worker?: AskingWorker }
   let asking: Asking[] = []
   let hits: Hit[] = [], last = env.now(), RS: { x: number; w: number; k: number } | null = null
   const look = () => (setup ? setup.cfg.look : cfg?.look) ?? { scheme: "ash", space: "share" as const, fall: 2, boxes: "focus" as const }
@@ -161,6 +169,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   /** who answers here: Icarus, or the agent this session belongs to */
   const name = () => agent.who?.title ?? "Icarus"
   const model = () => (agent.who ? agent.who.model ?? "" : cfg?.model)
+  /** the whole width is words: the chat, or the team's */
+  const wide = () => !setup && (team.on || (started && !him))
   const startsIn = () => env.folder?.() ?? cfg?.root ?? ""
   // what the conversation can look at: the open project, or the setup's folder until the agent says
   const folder = () =>
@@ -168,7 +178,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   function textFrame(): Cells {
     if (chat.wants) (him = false), (chat.wants = false)
-    chat.full = started && !setup && !him
+    chat.full = wide()
     chat.side = chat.full && G.w >= 120
     G.beginText()
     const R: Layout = { ...layout(), ...RS!, x: Math.round(RS!.x) }
@@ -257,9 +267,9 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const SIDE = 42 // the full chat's side panel, where he stays small; only on windows of 120 and wider
   function layout(): Layout {
     const { w } = G
-    if (!setup && (art.draw < 1 || art.fallAmt < 1 || art.hold < 0.9)) return { sp: "rest", chat: null, x: 0, w, behind: false, k: 1 }
+    if (!setup && !team.on && (art.draw < 1 || art.fallAmt < 1 || art.hold < 0.9)) return { sp: "rest", chat: null, x: 0, w, behind: false, k: 1 }
     // crop draws him so large that a remote link gets a frame every few seconds: there, he shares
-    const sp = !setup && !started ? "rest" : env.link && look().space === "crop" ? "share" : look().space
+    const sp = !setup && !started && !team.on ? "rest" : env.link && look().space === "crop" ? "share" : look().space
     if (sp === "rest") return { sp, chat: null, x: 0, w, behind: false, k: 1 }
     // the full chat: the conversation takes the width, and he keeps a side panel if there is room for one
     if (chat.full) {
@@ -310,6 +320,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   /** leave this session for another, or a new one; what is shown goes with it */
   function openSession(id: string | null) {
     if (!env.openSession) return
+    closeTeam()
     chat.clear()
     asking = asking.filter((q) => q.kind === "device")
     busy = started = false
@@ -320,6 +331,81 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     mode = "ask"
     agent.session = id ?? undefined
     env.openSession(id, agent.project === undefined ? startsIn() : agent.root)
+  }
+
+  // ---------- the team chat ----------
+  const members = () => {
+    const all = (sessions ?? []).filter((s) => s.agent && s.name && s.root === agent.root)
+    return [...all.filter(working), ...all.filter((s) => !working(s))]
+  }
+  function openTeam() {
+    if (!env.openTeam) return say("The team chat comes with the Portal.")
+    if (agent.state !== "ready") return say("Not connected yet.")
+    if (!agent.root) return say("Open a project first (/project): its agents share a chat.")
+    chat.trace = false
+    team.open()
+    env.openTeam(true)
+  }
+  function closeTeam() {
+    if (team.on) env.openTeam?.(false)
+    team.on = false
+  }
+  /** who a line in the team chat goes to: the agent it begins with, else Icarus */
+  function addressed(s: string): { to: string; text: string; shown: string } {
+    const m = s.match(/^@(\S+)\s*([\s\S]*)$/)
+    if (!m) return { to: "icarus", text: s, shown: "Icarus" }
+    const q = m[1]!.toLowerCase(), all = members().filter((x) => x.name!.toLowerCase().startsWith(q)), one = all.find((x) => x.name!.toLowerCase() === q) ?? (all.length === 1 ? all[0] : undefined)
+    return { to: one?.name ?? m[1]!, text: m[2]!.trim(), shown: q === "icarus" ? "Icarus" : one?.name ?? m[1]! }
+  }
+  function sendTeam(s: string) {
+    const { to, text } = addressed(s)
+    if (!text) return say(`Say something to it: @${to} and your words.`) // the line stays, to be finished
+    editor.take()
+    env.teamSay?.(to, text)
+  }
+  /** a name in the team chat opens its session */
+  function visit(p: Party) {
+    if (!p.session) return
+    if (p.session === agent.session) return closeTeam(), void (started = true)
+    if (sessions && !sessions.some((s) => s.id === p.session)) return say(`${called(p)}'s session is gone.`)
+    enter(p.session)
+  }
+  const standing = (s: SessionInfo): [string, number] => (s.waiting ? [`◆ needs you: ${s.waiting}`, DANGER] : s.busy ? [s.doing || "thinking", DIM] : ["free", FAINT])
+  /** who is on it: down the side where there is room, else in a line at the top */
+  function drawMembers(accent: number) {
+    const { w, h } = G, all = members()
+    if (!chat.side) {
+      let x = 5
+      for (const s of all) {
+        const t = `${s.waiting ? "◆" : s.busy ? "●" : "○"} ${s.name}`
+        if (x + t.length > w - 4) break
+        G.str(x, 1, t, s.waiting ? DANGER : s.busy ? accent : DIM)
+        hits.push([x, 1, t.length, () => enter(s.id)])
+        x += t.length + 3
+      }
+      return
+    }
+    const x0 = w - SIDE, x = x0 + 2, W = SIDE - 4
+    G.panel = [x0, PANEL]
+    G.clearRect(x0, 0, w, h)
+    for (let y = 0; y < h; y++) G.fill(x0, w, y, PANEL)
+    const put = (y: number, s: string, col: number) => G.str(x, y, s.slice(0, W), col, PANEL)
+    put(1, "TEAM", accent)
+    put(2, folder(), FAINT)
+    const list: { name: string; does: string; state: [string, number]; act: () => void }[] = [
+      { name: "Icarus", does: "hands out the work", state: !agent.who && busy ? [chat.work()[1], DIM] : ["", DIM], act: () => visit({ name: "icarus", session: agent.parent ?? agent.session ?? null }) },
+      ...all.map((s) => ({ name: s.name!, does: s.title, state: standing(s), act: () => enter(s.id) })),
+    ]
+    let y = 4
+    const room = Math.max(1, ((h - 3 - y) / 4) | 0)
+    for (const m of list.slice(0, room)) {
+      put(y, m.name, m.name === "Icarus" ? accent : WHITE)
+      put(y + 1, m.does, SOFT)
+      if (m.state[0]) put(y + 2, m.state[0], m.state[1])
+      for (let i = 0; i < 3; i++) hits.push([x0, y + i, SIDE, m.act])
+      y += 4
+    }
+    if (list.length > room) put(h - 2, `${list.length - room} more: Alt+S`, DIM)
   }
 
   // ---------- the sessions panel ----------
@@ -363,6 +449,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
   function enter(id: string) {
     leavePanel()
+    closeTeam()
     if (id === agent.session) return
     fresh.delete(id)
     const left = busy
@@ -464,7 +551,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function onSessions(now: SessionInfo[]) {
     const before = new Map((sessions ?? []).map((s) => [s.id, s]))
     for (const s of now) {
-      if (here(s)) continue
+      if (here(s) || asking.some((q) => q.worker?.session === s.id)) continue // what it needs is on the card already
       const was = before.get(s.id), name = s.title.length > 40 ? s.title.slice(0, 39) + "…" : s.title
       if (s.waiting && !was?.waiting) say(`“${name}” needs you: Alt+S`), env.bell?.()
       else if (was?.busy && !s.busy) fresh.add(s.id), say(`“${name}” has finished: Alt+S`), env.bell?.()
@@ -492,11 +579,21 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (!full) G.str(4, 1, name().toUpperCase(), accent)
     if (art.t - flash[1] < 3.5) G.str(R.chat ? R.chat.x + (full ? 3 : 2) : Math.max(4, (G.w >> 1) - 28), full ? h - 8 : h - 5, flash[0].slice(0, G.w - 8), DIM)
     if (!R.chat) return drawHome(), drawBack(4, 2, accent)
+    if (team.on) {
+      const to = addressed(editor.text).shown
+      team.draw(G, R, {
+        accent, t: art.t, busy, hits, editor, inputOn: !focus, hint: asking.length ? approvalHint() : "to Icarus, or @name to one agent",
+        status: status(), name: `to ${to}`, side: chat.side, hands: `team · ${folder()}`, lead: commandMark(accent),
+      }, chat.side ? 1 : 3, visit)
+      drawMembers(accent)
+      drawCommands(R.chat.x, h - 8, accent)
+      return drawApproval(R.chat.x, h - 8, Math.min(R.chat.w, 76), accent)
+    }
     chat.draw(G, R, {
       accent, t: art.t, busy, hits, editor, inputOn: !focus,
       hint: asking.length ? approvalHint() : busy ? "Esc stops it" : chat.log.length ? "" : `ask about ${folder() || "anything"}`,
       status: status(), model: model(), name: name(), side: full && chat.side, lead: commandMark(accent),
-      hands: modeLabel(),
+      hands: modeLabel(), team: members().length > 0,
     })
     drawBack(full ? R.chat.x + 3 : 4, full ? 0 : 2, accent)
     if (full && chat.side && !chat.trace) drawSide(accent)
@@ -512,7 +609,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function drawApproval(x: number, bottom: number, W: number, accent: number) {
     const q = asking[0]
     if (!q || W < 30) return
-    const hot = q.risk === "sensitive" ? DANGER : accent
+    const hot = q.risk === "sensitive" ? DANGER : accent, who = (q.worker?.title ?? name()).toUpperCase()
     const pulse = env.reduced ? 1 : 0.7 + 0.3 * Math.sin(art.t * 4)
     const edge = shade(hot, pulse), bg = RAISED, inner = W - 4
     // the file names are in the title already: the diff's own header lines go
@@ -528,7 +625,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     G.str(x, top, "╭" + "─".repeat(W - 2) + "╮", edge, bg)
     G.str(x, y1, "╰" + "─".repeat(W - 2) + "╯", edge, bg)
     for (let y = top + 1; y < y1; y++) (G.chr(x, y, "│", edge, bg), G.chr(x + W - 1, y, "│", edge, bg))
-    G.str(x + 2, top, q.kind === "device" ? " A DEVICE ASKS " : q.risk === "sensitive" ? ` ${name().toUpperCase()} ASKS · SENSITIVE ` : ` ${name().toUpperCase()} ASKS `, hot, bg)
+    G.str(x + 2, top, q.kind === "device" ? " A DEVICE ASKS " : q.risk === "sensitive" ? ` ${who} ASKS · SENSITIVE ` : ` ${who} ASKS `, hot, bg)
     const left = Math.max(0, Math.round((q.expires - Date.now()) / 1000))
     const tail = ` ${asking.length > 1 ? `1 of ${asking.length} · ` : ""}${q.expires ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left` : ""} `
     if (tail.trim()) G.str(x + W - 2 - tail.length, top, tail, DIM, bg)
@@ -552,6 +649,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
           ["Alt+Y", "do it", () => env.decide(q.id, true)],
           ["Alt+N", "don't", () => env.decide(q.id, false)],
           ...(q.risk === "sensitive" ? [] : [["Alt+A", "always allow this", () => env.decide(q.id, true, true)] as [string, string, () => void]]),
+          ...(q.worker ? [["Alt+O", "open it", () => enter(q.worker!.session)] as [string, string, () => void]] : []),
         ]
     let kx = x + 2
     const ky = y1 - 1
@@ -635,7 +733,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     art.want.voice = art.t < voiceUntil
     // the chat is the conversation's view, unless he was asked back; a click on "more lines" beside him asks for it
     if (chat.wants) (him = false), (chat.wants = false)
-    chat.full = started && !setup && !him
+    chat.full = wide()
     chat.side = chat.full && G.w >= 120
     // over a remote link a large body in motion is most of what is sent: he holds still there, and only the small
     // figure in the chat's side panel moves. Transitions jump to where they end rather than easing frame by frame
@@ -761,6 +859,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         return openPanel(s.split(/\s+/).slice(1).join(" "))
       }
       if (cmd === "/back") return editor.take(), back()
+      if (cmd === "/team") return editor.take(), team.on ? closeTeam() : openTeam()
       if (cmd === "/mode") {
         editor.take()
         const arg = s.split(/\s+/)[1]?.toLowerCase()
@@ -809,6 +908,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       return say(`${cmd} is not a command. Type / to see them.`)
     }
+    if (team.on) return sendTeam(s)
     if (busy) return say("Still answering. Esc stops it, and your line waits here.")
     editor.take()
     first = false
@@ -840,6 +940,9 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         else env.decide(q.id, c !== "n", c === "a")
         return true
       }
+      if (q?.worker && c === "o") return enter(q.worker.session), true
+      if (c === "g") return team.on ? closeTeam() : openTeam(), true
+      if (team.on && (c === "t" || c === "f")) closeTeam()
       if (c === "t") chat.trace ? (chat.trace = false) : chat.openTrace()
       else if (c === "b") back()
       else if (c === "f" && started) toggleView()
@@ -851,10 +954,12 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       else return false
       return true
     }
-    if (k === "PageUp") return chat.page(chat.pageSize), true
-    if (k === "PageDown") return chat.page(-chat.pageSize), true
+    const pages = team.on ? team : chat
+    if (k === "PageUp") return pages.page(pages.pageSize), true
+    if (k === "PageDown") return pages.page(-pages.pageSize), true
     if (k === "Escape") {
-      if (chat.trace) chat.trace = false
+      if (team.on) editor.text ? editor.set("") : closeTeam()
+      else if (chat.trace) chat.trace = false
       else if (busy) env.stop()
       else if (editor.text) editor.set("")
       else if (agent.parent) back()
@@ -912,6 +1017,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       pick = Math.min(pick, Math.max(0, all.length - 1))
       return all
     }
+    const at = team.on && s.match(/^@(\S*)$/)
+    if (at) {
+      if (picked !== s) pick = 0
+      const all = [{ name: "@icarus ", does: "hands out the work" }, ...members().map((m) => ({ name: `@${m.name} `, does: m.title }))].filter((m) => m.name.slice(1).toLowerCase().startsWith(at[1]!.toLowerCase())).slice(0, 8)
+      pick = Math.min(pick, Math.max(0, all.length - 1))
+      return all
+    }
     if (!/^\/\S*$/.test(s)) return []
     if (picked !== s) pick = 0
     const q = s.toLowerCase(), all = [...COMMANDS.filter((c) => c.name.startsWith(q)), ...COMMANDS.filter((c) => !c.name.startsWith(q) && c.alias?.startsWith(q))]
@@ -955,6 +1067,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         agent.hands = ev.hands
         if (ev.agents) agent.agents = ev.agents
         if (ev.session) agent.session = ev.session
+        asking = asking.filter((q) => !q.worker) // those that still wait are sent again
+        if (team.on) agent.root ? env.openTeam?.(true) : (team.on = false) // connected again
         replaying = !!ev.replay
         past = null
         // another session, or an agent that remembers nothing: do not show a conversation it
@@ -982,6 +1096,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "asked":
         started = true
         chat.add({ k: "say", who: "you", text: ev.text })
+        if (ev.waits && !replaying) (busy = true), (askedAt = env.now())
+        break
+      case "channel":
+        team.clear() // all of it follows
+        break
+      case "said":
+        team.add(ev.line)
         break
       case "infer":
         break
@@ -1000,7 +1121,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         started = true
         if (!replaying) busy = true
         askedAt = env.now()
-        for (const a of ev.from) chat.add({ k: "sys", who: "ICARUS", text: a.done ? `${a.title} is done (${a.name}).` : `${a.title} could not finish (${a.name}).` })
+        for (const a of ev.from) chat.add({ k: "sys", who: "ICARUS", text: a.kind === "done" ? `${a.title} is done (${a.name}).` : a.kind === "ask" ? `${a.title} asks him: ${a.text} (${a.name})` : a.kind === "note" ? `${a.title} tells him: ${a.text} (${a.name})` : `${a.title} could not finish (${a.name}).` })
         break
       case "reply":
         busy = !!ev.more
@@ -1018,9 +1139,9 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "approval":
         if (asking.some((q) => q.id === ev.id)) break // sent again on reconnecting
         started = true
-        asking.push({ id: ev.id, kind: "approval", tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0 })
+        asking.push({ id: ev.id, kind: "approval", tool: ev.tool, summary: ev.summary, detail: ev.detail, risk: ev.risk, expires: Date.parse(ev.expires) || 0, worker: ev.worker })
         // the change itself is the step's output: Alt+T shows it whole; the card above the prompt asks
-        chat.add({ k: "tool", who: "ICARUS", text: `asks to ${ev.summary}`, raw: `${ev.tool} (${ev.risk})`, out: ev.detail, chars: ev.detail.length })
+        chat.add({ k: "tool", who: "ICARUS", text: `${ev.worker ? `${ev.worker.title} ` : ""}asks to ${ev.summary}`, raw: `${ev.tool} (${ev.risk})`, out: ev.detail, chars: ev.detail.length })
         if (!replaying) env.bell?.()
         break
       case "project": {
@@ -1030,6 +1151,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
           agent.project = ev.name
           agent.root = ev.root
           if (ev.projects) agent.projects = ev.projects
+          if (team.on && ev.name !== was) ev.root ? env.openTeam?.(true) : (team.on = false)
         }
         if (ev.name === was) {
           // asked from here for what was so already: say so, rather than nothing
@@ -1045,6 +1167,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       case "worker":
         started = true
+        if (team.on && ev.state !== "working") say(ev.text.split("\n")[0]!)
         for (const text of [...ev.text.split("\n"), ...(ev.state === "working" ? ["Alt+S follows it."] : [])]) chat.add({ k: "sys", who: "ICARUS", text })
         break
       case "device": {
@@ -1070,7 +1193,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         const was = asking.find((q) => q.id === ev.id)
         asking = asking.filter((q) => q.id !== ev.id)
         if (!was) break // settled before this window saw it
-        const where = ev.by === "local" || ev.by === "core" ? "" : ` on ${ev.by}`
+        const where = `${was.worker ? ` for ${was.worker.title}` : ""}${ev.by === "local" || ev.by === "core" ? "" : ` on ${ev.by}`}`
         const said =
           ev.decision === "approved" ? `Approved${where}${ev.always ? ", and allowed from now on" : ""}: ${was.summary}`
           : ev.decision === "denied" ? `Not approved${where}: ${was.summary}`
@@ -1080,7 +1203,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         break
       }
       case "reset":
-        asking = asking.filter((q) => q.kind === "device") // a new conversation; devices still wait
+        asking = asking.filter((q) => q.kind === "device" || q.worker) // a new conversation; devices and agents still wait
         chat.clear()
         first = true
         agent.tokens = 0
@@ -1119,7 +1242,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
 
   /** how much is moving, so the host knows how often to bother drawing */
   const pace = (): "live" | "rest" =>
-    art.live || setup?.live || busy || focus || (panelShown() && sessions?.some(working)) || art.t - flash[1] < 3.6 || Math.abs(chat.drawer - (chat.open ? 1 : 0)) > 0.02 || (RS && Math.abs(RS.x - layout().x) > 0.5)
+    art.live || setup?.live || busy || focus || (team.on && sessions?.some(working)) || (panelShown() && sessions?.some(working)) || art.t - flash[1] < 3.6 || Math.abs(chat.drawer - (chat.open ? 1 : 0)) > 0.02 || (RS && Math.abs(RS.x - layout().x) > 0.5)
       ? "live"
       : "rest"
 
@@ -1155,13 +1278,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       return !!text
     },
     point: (c: number, y: number) => (art.mouse = [c, y, art.t]),
-    wheel: (d: number) => (focus && !setup ? pressPanel({ key: d > 0 ? "ArrowDown" : "ArrowUp" }) : setup ? setup.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }, art.t) : chat.page(-d * 3)),
+    wheel: (d: number) => (focus && !setup ? pressPanel({ key: d > 0 ? "ArrowDown" : "ArrowUp" }) : setup ? setup.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }, art.t) : (team.on ? team : chat).page(-d * 3)),
     resize,
     onAgent,
     onSessions,
     /** the list is looked at, or something in it is moving: worth asking for often */
     get watching() {
-      return panelShown() || !!sessions?.some(working)
+      return panelShown() || team.on || !!sessions?.some(working)
     },
     remember,
     recall,

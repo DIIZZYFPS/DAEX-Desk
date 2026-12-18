@@ -30,6 +30,8 @@ DEVICE_DECISION = "device.decision"  # DAEX addition: let a device connect (this
 SESSION_DELETE = "session.delete"  # DAEX addition: erase a session (this machine only)
 WORKER_START = "worker.start"  # DAEX addition: hand a task to another agent (agents.py)
 WORKER_LAND = "worker.land"  # DAEX addition: bring a worker's branch into the project's
+TEAM_OPEN = "team.open"  # DAEX addition: follow the project's channel too, or no longer
+TEAM_SAY = "team.say"  # DAEX addition: the user says something on it, to one agent
 # Between the Portal and the process that answers; never taken from a client, nor sent to one.
 PORTAL_REQUEST = "portal.request"  # Icarus asks for something about workers (portal/team.py)
 PORTAL_REPLY = "portal.reply"
@@ -38,7 +40,7 @@ INTERNAL = {PORTAL_REPLY, TEAM_DELIVER}
 # Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
 CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET, PORTAL_REPLY}
 CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW, PROJECT_OPEN,
-                DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND}
+                DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND, TEAM_OPEN, TEAM_SAY}
 
 # Core to client (and message.user, echoed to every connection with the session's turn).
 STATUS = "status"
@@ -51,6 +53,7 @@ SESSION_MODE = "session.mode"  # DAEX addition: the permission mode, and who cha
 WORKER_STATUS = "worker.status"  # ADR-0003: a worker started, failed to, or its work landed
 TEAM_MESSAGE = "team.message"  # ADR-0003: said between agents, on the project's stream
 TEAM_REPORT = "team.report"  # DAEX addition: workers reported, and Icarus reads it as a turn
+TEAM_CHANNEL = "team.channel"  # DAEX addition: the answer to team.open; what was said follows
 DEVICE_REQUEST = "device.request"  # DAEX addition: an unknown device asked to connect
 
 ICARUS = {"kind": "icarus", "name": "Icarus"}
@@ -88,6 +91,19 @@ class Stream:
             "type": kind,
             "data": data,
         }
+
+
+def with_notes(data: dict) -> str:
+    """A question's text, with what the Portal adds for the one who answers: `about`, and the notes
+    other agents left for it since its last turn. They are kept apart from the text so that the
+    record shows what the user wrote."""
+    text, notes = str(data.get("text", "")), [n for n in data.get("notes") or [] if isinstance(n, dict)]
+    if data.get("about"):
+        text += f"\n\n[{data['about']}]"
+    if not notes:
+        return text
+    said = "\n".join(f"- {n.get('from')}: {n.get('text')}" for n in notes)
+    return f"{text}\n\n[Left for you by other agents on this project, not by the user:]\n{said}"
 
 
 class ProtocolError(ValueError):

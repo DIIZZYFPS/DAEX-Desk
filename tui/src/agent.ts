@@ -96,7 +96,7 @@ export async function listSessions(start = false): Promise<SessionInfo[]> {
   return sessions
     .filter((s) => ((s.surface === TUI_HELLO.surface || s.agent) && s.title) || parents.has(s.session))
     .map((s) => ({ id: s.session, title: s.title || "untitled chat", project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? ""),
-      ...(s.agent && { agent: String(s.agent), parent: String(s.parent ?? "") }) }))
+      ...(s.agent && { agent: String(s.agent), parent: String(s.parent ?? ""), name: String(s.name ?? ""), root: String(s.root ?? "") }) }))
 }
 
 export class AgentConnector {
@@ -229,7 +229,11 @@ export class AgentConnector {
       if (d.connection === this.connection && this.asked.delete(d.ref)) {
         this.mine.add(d.turn)
         this.current = d.turn
-      } else this.onEvent({ type: "asked", text: String(d.text ?? "") })
+      } else {
+        const here = d.ref === "team" && !d.connection // asked on the team's chat: answered here, as a question from this window
+        if (here) (this.mine.add(d.turn), (this.current ??= d.turn), (this.busy = true))
+        this.onEvent({ type: "asked", text: String(d.text ?? ""), ...(here && { waits: true }) })
+      }
       return
     }
     if (e.type === "team.report") { // he answers it by himself: waited for, and stopped, as a question from here
@@ -315,6 +319,14 @@ export class AgentConnector {
   /** hand a task to another agent, in a session of its own; worker.status says how it went */
   startWorker(name: string, task: string) {
     if (this.alive) this.send({ type: "worker.start", data: { agent: name, task } })
+  }
+  /** follow what is said between the agents on the project that is open, or no longer */
+  openTeam(open: boolean) {
+    if (this.alive) this.send({ type: "team.open", data: { open } })
+  }
+  /** say something to icarus, or to an agent on the project by name */
+  teamSay(to: string, text: string) {
+    if (this.alive) this.send({ type: "team.say", data: { to, text } })
   }
   /** bring this worker's branch into the one the project has checked out */
   land() {

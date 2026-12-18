@@ -64,7 +64,8 @@ DEFAULTS: dict = {
     "agent": {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
               "compaction": "extractive", "orchestrate": True},
     "agents": {},
-    "workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000},
+    "workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000,
+                "talk": True, "messages": 20, "wait": 50},
     "web": {"search": "tavily", "key": "secret:tavily", "url": ""},
     "portal": {"port": 8795, "lendModel": "local", "localOnly": False},
     "tui": {"look": {}},
@@ -233,6 +234,14 @@ def validate(cfg: dict) -> list[str]:
     size = (cfg.get("workers") or {}).get("copyMB")
     if not isinstance(size, int) or size < 0:
         problems.append("workers.copyMB must be a number of megabytes, or 0 for no limit")
+    if not isinstance((cfg.get("workers") or {}).get("talk"), bool):
+        problems.append("workers.talk must be true or false")
+    messages = (cfg.get("workers") or {}).get("messages")
+    if not isinstance(messages, int) or messages < 0:
+        problems.append("workers.messages must be a number of messages, or 0 for no limit")
+    wait = (cfg.get("workers") or {}).get("wait")
+    if not isinstance(wait, int) or wait < 1:
+        problems.append("workers.wait must be a number of seconds, 1 or more")
     web = cfg.get("web")
     if not isinstance(web, dict) or web.get("search") not in WEB:
         problems.append(f"web.search must be one of {', '.join(WEB)}")

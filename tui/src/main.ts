@@ -132,6 +132,14 @@ const app = createApp(
       pollSessions(1_500)
     },
     land: () => agent?.land(),
+    openTeam: (open) => {
+      agent?.openTeam(open)
+      pollSessions(0)
+    },
+    teamSay: (to, text) => {
+      agent?.teamSay(to, text)
+      pollSessions(1_500)
+    },
     decideDevice: (node, allow, approve) => agent?.decideDevice(node, allow, approve),
     copy: (text) => copy(text).finally(() => wake()),
     // only http(s) addresses get here (links.ts). They come from a model, so never through a shell

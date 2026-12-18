@@ -334,6 +334,22 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "team.channel"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/team_channel"
+              }
+            }
+          }
         }
       ]
     },
@@ -702,7 +718,9 @@
             "mode.set",
             "session.delete",
             "worker.start",
-            "worker.land"
+            "worker.land",
+            "team.open",
+            "team.say"
           ]
         },
         "data": {
@@ -850,6 +868,38 @@
             "properties": {
               "data": {
                 "$ref": "#/$defs/worker_start"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "team.open"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/team_open"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "team.say"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/team_say"
               }
             }
           }
@@ -1055,6 +1105,9 @@
         "expires": {
           "type": "string",
           "format": "date-time"
+        },
+        "worker": {
+          "$ref": "#/$defs/asking_worker"
         }
       }
     },
@@ -1124,6 +1177,9 @@
         },
         "reason": {
           "type": "string"
+        },
+        "worker": {
+          "$ref": "#/$defs/asking_worker"
         }
       }
     },
@@ -1349,7 +1405,7 @@
       }
     },
     "worker_status": {
-      "description": "About a worker (ADR-0003). On the session it was started from: working, with its session, or failed when it was not started. On its own: landed, or failed when its branch could not be brought into the project's (worker.land).",
+      "description": "About a worker (ADR-0003). On the session it was started from: working, with its session, or failed when it was not started. On its own: landed, or failed when its branch could not be brought into the project's (worker.land). paused: agents sent each other as many messages as workers.messages allows; the user's next words let them go on.",
       "type": "object",
       "required": [
         "session",
@@ -1371,7 +1427,8 @@
           "enum": [
             "working",
             "failed",
-            "landed"
+            "landed",
+            "paused"
           ]
         },
         "task": {
@@ -1428,7 +1485,7 @@
       }
     },
     "team_message": {
-      "description": "Something said between agents on a project (ADR-0002 section 4), on the stream project:<folder>. Short: the sessions hold the rest. handoff: a task given; ask: more for a worker already started; done, blocked: how a turn of its ended.",
+      "description": "Something said on a project's channel (ADR-0002 section 4), the stream project:<folder>. Short: the sessions hold the rest. handoff: a task given; ask: a question, or more for a worker already started; reply: the answer; note: for information; done, blocked: how a turn of a worker's ended. With approval: the agent waits for the user to approve that (ask), or how it ended (reply).",
       "type": "object",
       "required": [
         "kind",
@@ -1459,11 +1516,15 @@
         },
         "changes": {
           "$ref": "#/$defs/changes"
+        },
+        "approval": {
+          "type": "string",
+          "description": "the approval.request it is about"
         }
       }
     },
     "team_report": {
-      "description": "Workers that Icarus gave work to reported, and he is answering that now, as this turn. It ends as any turn does.",
+      "description": "Workers that Icarus gave work to reported, or ask him something, and he is answering that now, as this turn. It ends as any turn does.",
       "type": "object",
       "required": [
         "turn",
@@ -1497,7 +1558,9 @@
               "kind": {
                 "enum": [
                   "done",
-                  "blocked"
+                  "blocked",
+                  "ask",
+                  "note"
                 ]
               },
               "text": {
@@ -1508,6 +1571,76 @@
               }
             }
           }
+        }
+      }
+    },
+    "asking_worker": {
+      "description": "On the session an agent was started from: it is this agent that asks, in its own session, and this is a copy (id 0, not logged there). An approval.decision sent to either session reaches it.",
+      "type": "object",
+      "required": [
+        "session",
+        "name",
+        "title"
+      ],
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "team_open": {
+      "description": "Follow the channel of the project open in this session as well, on this connection: answered with team.channel, then what was said, then everything live. open false: no longer.",
+      "type": "object",
+      "properties": {
+        "open": {
+          "type": "boolean",
+          "description": "default: true"
+        },
+        "since": {
+          "type": "integer",
+          "description": "the last id seen on it; default: the latest 200"
+        }
+      }
+    },
+    "team_say": {
+      "description": "The user says something to one agent on the channel: to icarus, as a question in the chat the session belongs to; or to a worker of this project by name, which needs the approve permission. The answer comes on the channel too.",
+      "type": "object",
+      "required": [
+        "to",
+        "text"
+      ],
+      "properties": {
+        "to": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "team_channel": {
+      "description": "The channel this connection now follows; its events have this stream.",
+      "type": "object",
+      "required": [
+        "channel",
+        "root",
+        "last"
+      ],
+      "properties": {
+        "channel": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "last": {
+          "type": "integer"
         }
       }
     }

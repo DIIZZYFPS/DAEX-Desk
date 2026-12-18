@@ -7,6 +7,7 @@ followed, steered and stopped the same way, and goes on when the window closes.
     Alt+S                                                             see what each is doing; Enter opens one
     Alt+B                                                             in its session: back to the chat it came from
     /land                                                             in its session: bring its work into your branch
+    /team, Alt+G                                                      the team chat: what they say to each other
 
 ## Letting Icarus hand it out
 
@@ -29,15 +30,56 @@ model answers one request at a time and small changes should not wait for a seco
 He does not wait for them. When one finishes or fails, its report (cut to 800 characters) starts
 a turn of his own and he tells you what came of it. Reports that arrive while he is answering wait
 and come together. Agents you start with `/agent` are yours to follow: he is not told of those.
-One that waits for your approval shows as "needs you" in the sessions panel; only you can answer.
+
+**One that waits for your approval** asks in the chat it was started from as well: the same card, with
+its name, answered the same way (Alt+O opens its session). Only you can answer. Icarus is not woken
+for it, and sees it only if he checks on his workers.
 
 `workers.chain` (6, ADR-0002's chain depth) is how many rounds of handing out and reading results
 he may go through before you say something; 0 is no limit. Reports that wait are lost if the
 Portal restarts; the agent's session keeps its answer.
 
-**The project channel.** Each task, follow-up and result is also logged as a short `team.message`
-event on the stream `project:<folder>`, apart from the sessions' own logs. Nothing shows it yet:
-it is there for the team chat.
+## The team chat
+
+`/team` or Alt+G shows what was said on the open project: tasks given, questions, answers, results,
+what waits for you, and Icarus's word on it, each message at most 800 characters. A name opens that session,
+which holds everything else. Beside it, or in the top line of a narrow window, is who is on the project.
+
+What you type goes to Icarus, in this conversation. `@name` and your words go to that agent (Tab
+completes the name); it takes them up after what it is doing. The answers come to the same place.
+
+It is one chat per project folder: agents started from another conversation on it show too. It is the
+record on the stream `project:<folder>` (`team.message` events), apart from the sessions' logs.
+
+## Agents that ask each other
+
+An agent can look at who else is at work, and send a short message to one of them, or to Icarus:
+
+| Message | What happens |
+|---|---|
+| `ask` | it waits for the answer, up to `workers.wait` seconds. An answer that comes later starts a turn of its own |
+| `note` | nobody is woken: the other reads it with the next thing it is told |
+
+Only agents started from the same conversation, on the same project, reach each other. They cannot
+hand out work, approve anything, or write to everybody. A question is put to the other as one from an
+agent, not from you, with the request to change nothing for it. That is asked, not enforced: what it
+does is still held to its own mode and your approvals.
+
+It ends by itself (`workers` in the config):
+
+- `chain` (6) counts these rounds as well as Icarus's.
+- `messages` (20, over ten minutes, per conversation; ADR-0002's first guess, not a measurement) is how many
+  they may send. At that they are refused, you are told once, and whatever you say next lets them
+  go on. 0 is no limit. The same message twice is refused.
+- `wait` (50 seconds) stays under the 60 that many agents give a tool. A slow model needs more, if
+  its agent allows it.
+- `talk: false` turns it off; agents started from then on are not given the tools.
+
+`daex` has the two tools (`team`, `team_send`) built in. The others get them from a small MCP server,
+`team_mcp.py`, named to them when their session starts, so any ACP agent that takes MCP servers can
+use them. Tried with `daex`, Claude Code and Antigravity. Codex is given them too, but offers them to its
+model in a form that llama.cpp drops, so they are not yet seen working there. An agent that refuses the server works without. Messages not yet read are lost if the Portal
+restarts; the team chat keeps them.
 
 ## What can be run
 
@@ -85,7 +127,8 @@ The config changes these and adds others ([config.md](config.md)):
   "antigravity": {"model": "gemini-4-neon"},
   "mine": {"title": "Mine", "command": ["my-agent", "--acp"], "env": {"MY_KEY": "secret:my-key"}}
 },
-"workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000}
+"workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000,
+            "talk": true, "messages": 20, "wait": 50}
 ```
 
 `workers.max` is how many may work at once; 0 is no limit. 3 is ADR-0002's cautious start and
@@ -139,17 +182,19 @@ Starting, directing and landing need the `approve` permission on a paired device
 
 ## How it fits
 
-    TUI, phone ── Portal ── acp_worker.py ── the agent (ACP over stdio)
+    TUI, phone ── Portal ── acp_worker.py ── the agent (ACP over stdio) ── team_mcp.py ─┐
+                        │         └─────── a local port, with a key ─────────────────┘
                         ├── agent_stdio.py --agent daex (your model, in a copy)
                         └── agent_stdio.py (Icarus)
 
 `acp_worker.py` speaks the same events as `agent_stdio.py`, so clients need nothing new to follow
 one. `worker.start` and `worker.land` ask; `worker.status` answers. Icarus's tools ask the Portal
 (`portal/team.py`) with `portal.request` and get a `portal.reply`; `team.deliver` brings him
-reports. Those three stay between the Portal and his process: a client may not send them. Each session's row keeps its
+reports. Workers use the same two to speak with each other, and may ask for nothing else. Those three stay between the Portal and his process: a client may not send them. Each session's row keeps its
 `agent`, `parent`, `role`, `worktree` and `branch`, for the team features of ADR-0002.
 
 ## Not yet
 
-- Limits on messages and spending (ADR-0002) beyond `workers.max` and `workers.chain`.
-- Agents talking to each other, and the team chat.
+- Leads (ADR-0002): someone between Icarus and the workers on a large project, with a memory of
+  what was built.
+- Limits on spending: turns, time, tokens or cost for a feature or a project.

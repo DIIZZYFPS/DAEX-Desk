@@ -39,12 +39,14 @@ describe("translation", () => {
       .toEqual({ event: { type: "reply", text: "hi", done: true, reason: "answered", turns: 1 }, ends: true })
     expect(toAgentEvent(env("error", { turn: 1, code: "stopped", message: "" }))).toEqual({ event: { type: "stopped" }, ends: true })
     expect(toAgentEvent(env("error", { turn: 1, code: "model", message: "down" }))).toEqual({ event: { type: "error", message: "down" }, ends: true })
+    expect(toAgentEvent(env("team.message", { kind: "done", from: { name: "claude-1", session: "s_2" }, to: { name: "user", session: null }, text: "Fixed.", changes: { files: ["a", "b"] } }, 7)))
+      .toEqual({ event: { type: "said", line: { id: 7, at: Date.parse("2026-12-16T00:00:00Z"), kind: "done", from: { name: "claude-1", session: "s_2" }, to: { name: "user", session: null }, text: "Fixed.", files: 2, approval: false } } })
     expect(toAgentEvent(env("session.reset", { conversation: "c_2" }))).toEqual({ event: { type: "reset" } })
   })
   test("fatal, turnless errors and unknown types stay out of the chat", () => {
     expect(toAgentEvent(env("error", { turn: null, code: "fatal", message: "no agent" }))).toEqual({ fatal: "no agent" })
     expect("ignored" in toAgentEvent(env("error", { turn: null, code: "protocol", message: "bad line" }))).toBe(true)
-    expect("ignored" in toAgentEvent(env("team.message", {}))).toBe(true)
+    expect("ignored" in toAgentEvent(env("lead.status", {}))).toBe(true)
   })
   test("decode takes only v1 envelopes; encode writes v1 client events", () => {
     expect(decode("not json")).toBeNull()
@@ -226,6 +228,21 @@ describe("connector and Portal", () => {
     conn.close()
   }, 30_000)
 
+  test("a question to him on the team chat is answered there and in the chat, and waited for", async () => {
+    const a = connect()
+    await a.conn.start()
+    await a.until(a.type("ready"))
+    a.conn.openTeam(true)
+    expect(await a.until(a.type("channel"))).toMatchObject({ root: join(dir, "project") })
+    script.push({ delay: 300, text: "all is well" })
+    a.conn.teamSay("icarus", "how is it going?")
+    expect(await a.until(a.type("asked"))).toEqual({ type: "asked", text: "how is it going?", waits: true })
+    expect(await a.until(a.type("reply"))).toMatchObject({ text: "all is well" })
+    await a.until((e) => e.type === "said" && e.line.kind === "reply" && e.line.text === "all is well")
+    a.conn.teamSay("nobody", "hello")
+    expect(await a.until(a.type("worker"))).toMatchObject({ state: "failed" })
+    a.conn.close()
+  }, 30_000)
   test("forget starts a new conversation", async () => {
     const { conn, until, type } = connect()
     await conn.start()

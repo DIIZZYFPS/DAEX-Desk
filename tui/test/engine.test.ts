@@ -256,9 +256,86 @@ describe("sessions", () => {
     expect(h.text(h.step(0.3))).toContain("“fix the gate” has finished: Alt+S")
     expect(h.bells()).toBe(2)
   })
+  test("an agent that waits for you asks in the chat it was started from, and can be opened from there", () => {
+    const h = open(), worker = { session: "s_w", name: "claude-1a2b", title: "Claude Code" }
+    const ask = { type: "approval", id: "a_w", tool: "run_command", summary: "run npm test", detail: "npm test", risk: "execute", expires: "", worker } as const
+    h.app.onAgent(ask)
+    let s = h.text(h.step(0.3))
+    expect(s).toContain("CLAUDE CODE ASKS")
+    expect(s).toContain("Run: npm test")
+    h.app.onSessions([one("s_w", "fix it", { busy: true, waiting: "run npm test", agent: "claude", parent: "s_me", name: "claude-1a2b" })])
+    expect(h.bells()).toBe(1) // the card has said it
+    h.key("y", { altKey: true })
+    expect(h.calls).toContain("decide a_w yes")
+    h.app.onAgent({ type: "decided", id: "a_w", decision: "approved", by: "local", always: false })
+    expect(h.text(h.step(0.3))).toContain("Approved for Claude Code: run npm test")
+    // answered elsewhere while this window was away: what still waits is sent again after the hello
+    h.app.onAgent(ask)
+    h.app.onAgent({ type: "ready", restored: 2, session: "s_me", project: "daex-desk", root: "/tmp/project", projects: [] })
+    expect(h.text(h.step(0.3))).not.toContain("ASKS")
+    h.app.onAgent(ask)
+    h.key("o", { altKey: true })
+    expect(h.calls).toContain("session s_w")
+  })
+  test("the team chat: who said what to whom, who is on it, and words for one of them", () => {
+    for (const size of [[160, 48], [90, 40]] as [number, number][]) {
+      const calls: string[] = []
+      const h = harness(CFG, size, undefined, undefined, undefined, undefined, undefined,
+        { openSession: (id) => calls.push(`session ${id}`), openTeam: (on) => calls.push(`team ${on}`), teamSay: (to, text) => calls.push(`${to}: ${text}`) })
+      h.app.recall(null)
+      h.step(5)
+      h.app.onAgent({ type: "ready", restored: 0, session: "s_me", project: "daex-desk", root: "/tmp/project", projects: [] })
+      h.app.onSessions([one("s_w", "fix the gate", { busy: true, doing: "reading gate.py", agent: "claude", parent: "s_me", name: "claude-1a2b", root: "/tmp/project" }),
+        one("s_x", "elsewhere", { agent: "codex", parent: "s_o", name: "codex-9f", root: "/tmp/other" })])
+      h.key("g", { altKey: true })
+      expect(calls).toEqual(["team true"])
+      h.app.onAgent({ type: "channel", root: "/tmp/project" })
+      const me = { name: "icarus", session: "s_me" }, w = { name: "claude-1a2b", session: "s_w" }
+      const said = (id: number, kind: string, from: object, to: object, text: string, more = {}) => h.app.onAgent({ type: "said", line: { id, at: Date.now(), kind, from, to, text, files: 0, approval: false, ...more } as any })
+      said(1, "handoff", me, w, "fix the gate")
+      said(2, "ask", w, me, "which port?")
+      said(2, "ask", w, me, "which port?") // sent again
+      said(3, "done", w, me, "Fixed.", { files: 2 })
+      let s = h.text(h.step(0.4))
+      expect(s).toContain("Icarus gives claude-1a2b a task")
+      expect(s.match(/claude-1a2b asks Icarus/g)).toHaveLength(1)
+      expect(s).toContain("claude-1a2b tells Icarus it is done")
+      expect(s).toContain("2 files changed in its copy")
+      expect(s).not.toContain("codex-9f") // on another project
+      if (size[0] > 120) expect(s).toContain("reading gate.py")
+      h.type("@cl")
+      expect(h.text(h.step(0.2))).toContain("@claude-1a2b")
+      h.key("Tab")
+      h.type("use 81")
+      expect(h.text(h.step(0.2))).toContain("to claude-1a2b")
+      h.key("Enter")
+      h.type("how is it going?")
+      h.key("Enter")
+      expect(calls.slice(1)).toEqual(["claude-1a2b: use 81", "icarus: how is it going?"])
+      const rows = h.text(h.step(0.2)).split("\n"), y = rows.findIndex((r) => r.includes("claude-1a2b asks Icarus"))
+      h.app.click(rows[y]!.indexOf("claude-1a2b") + 1, y) // a name opens its session
+      expect(calls.slice(3)).toEqual(["team false", "session s_w"])
+    }
+  })
+  test("the team chat needs a project, and Esc leaves it", () => {
+    const calls: string[] = []
+    const h = harness(CFG, undefined, undefined, undefined, undefined, undefined, undefined, { openTeam: (on) => calls.push(`team ${on}`) })
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "ready", restored: 0, session: "s_me", project: null, root: null, projects: [] })
+    h.type("/team")
+    h.key("Enter")
+    expect(h.text(h.step(0.2))).toContain("Open a project first")
+    h.app.onAgent({ type: "project", name: "p", root: "/tmp/p", by: "local" })
+    h.key("g", { altKey: true })
+    expect(h.text(h.step(0.3))).toContain("Nothing was said on this project yet")
+    h.key("Escape")
+    expect(calls).toEqual(["team true", "team false"])
+    expect(h.text(h.step(0.3))).not.toContain("Nothing was said")
+  })
   test("a report from an agent is a turn of his own: shown, waited for, and stopped like any", () => {
     const h = open()
-    h.app.onAgent({ type: "report", from: [{ title: "Antigravity", name: "antigravity-1", done: true }, { title: "Codex", name: "codex-2", done: false }] })
+    h.app.onAgent({ type: "report", from: [{ title: "Antigravity", name: "antigravity-1", kind: "done", text: "" }, { title: "Codex", name: "codex-2", kind: "blocked", text: "" }] })
     const s = h.text(h.step(0.3))
     expect(s).toContain("Antigravity is done (antigravity-1).")
     expect(s).toContain("Codex could not finish (codex-2).")

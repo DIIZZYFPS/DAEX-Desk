@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 
 import agents
+import daexconfig
 import events
 import projects
 
@@ -35,6 +36,7 @@ class Connection:
     who: str
     may: set[str]
     surface: str
+    channel: str = ""  # the project whose channel it follows too (team.open)
     closing: str = ""  # why the Portal closes it, once what is queued has been sent
     outbox: "asyncio.Queue[dict | None]" = field(default_factory=asyncio.Queue)
 
@@ -65,6 +67,9 @@ class Session:
         self.report_depth = 0  # theirs, until their turn has a number
         self.depths: dict[int, int] = {}  # his turns that reports began: rounds since the user's question
         self.reports: dict[int, int] = {}  # a worker's turns that he asked for, likewise
+        self.questions: dict[int, object] = {}  # a worker's turns that another's question began (team.Ask)
+        self.letters: list[dict] = []  # what other agents left for this worker, until it next reads
+        self.from_team: dict[int, str] = {}  # his turns that the user asked for on a project's channel
         self.last_turn = 0  # turns go on being numbered from here when the worker restarts
 
     # ---- the worker ----
@@ -106,20 +111,35 @@ class Session:
         if self.builtin:
             return [str(REPO / "agent_stdio.py"), "--agent", row.agent, "--root", row.worktree,
                     "--project", row.root, "--branch", row.branch, "--memory", row.memory,
-                    "--budget", str(s.worker_budget), "--max-turns", str(s.worker_turns),
+                    *self._talk(), "--budget", str(s.worker_budget), "--max-turns", str(s.worker_turns),
                     "--store", str(state_dir() / "memory.db"), "--hands", ",".join(s.hands)]
         if row.agent:
             return [str(REPO / "acp_worker.py"), "--agent", row.agent, "--cwd", row.worktree,
-                    "--project", row.root, "--branch", row.branch, "--state", row.memory]
+                    "--project", row.root, "--branch", row.branch, "--state", row.memory, *self._talk()]
         return [str(REPO / "agent_stdio.py"),
                 *(["--root", row.root] if row.root else []),  # none: no project open
                 # The models, their keys and the embedder come from the config, read by the agent.
                 "--budget", str(s.budget), "--max-turns", str(s.max_turns), "--memory", row.memory,
                 "--store", str(state_dir() / "memory.db"), "--hands", ",".join(s.hands), "--team"]
 
-    def ask(self, text: str, ref: str | None = None) -> None:
+    @staticmethod
+    def _talk() -> list[str]:
+        return ["--talk"] if (daexconfig.load().get("workers") or {}).get("talk", True) else []
+
+    def ask(self, text: str, ref: str | None = None, about: str = "") -> None:
         """A question from the Portal itself: a worker's task."""
-        self._write({"type": events.MESSAGE_USER, "data": {"text": text, "ref": ref}})
+        self._write({"type": events.MESSAGE_USER, "data": {"text": text, "ref": ref, **({"about": about} if about else {}), **self._notes()}})
+
+    def _notes(self) -> dict:
+        """What other agents left for this one goes along with the next thing it is told."""
+        notes = [m for m in self.letters if "late" not in m]
+        self.letters = [m for m in self.letters if "late" in m]
+        return {"notes": notes} if notes else {}
+
+    @property
+    def wakes(self) -> bool:
+        """Something waits that he is to answer: a note does not need him to."""
+        return any(m["kind"] != "note" for m in self.inbox)
 
     def stop_turn(self) -> None:
         self._write({"type": events.TURN_CONTROL, "data": {"action": "stop"}})
@@ -150,7 +170,7 @@ class Session:
 
     @property
     def idle(self) -> bool:
-        return not self.connections and not self.pending and not self.inbox and not self.delivering
+        return not self.connections and not self.pending and not self.wakes and not self.delivering
 
     async def rest(self) -> None:
         """End the worker of a session nobody follows. The session stays, and the next client
@@ -164,6 +184,8 @@ class Session:
 
     async def delete(self) -> None:
         """For good: whoever follows it is let go, and what it is doing is stopped."""
+        if self.team:
+            self.team.gone(self)
         self.deleted = True
         for connection in list(self.connections.values()):
             connection.closing = "no session"
@@ -245,6 +267,11 @@ class Session:
             ref = data.get("ref")  # only the Portal asks without a connection
             if data.get("connection") is None and isinstance(ref, str) and ref.startswith("icarus:"):
                 self.reports[data["turn"]] = int(ref.removeprefix("icarus:"))
+            elif data.get("connection") is None and self.team and isinstance(ref, str) and ref.startswith("peer:"):
+                if ref.removeprefix("peer:") in self.team.asks:
+                    self.questions[data["turn"]] = self.team.asks[ref.removeprefix("peer:")]
+            elif data.get("connection") is None and ref == "team":
+                self.from_team[data["turn"]] = self.row.root
             if not self.row.title:
                 self.row.title = title_of(data.get("text", ""))
                 self.log.set_title(self.row.id, self.row.title)
@@ -273,6 +300,8 @@ class Session:
         elif kind == events.APPROVAL_DECISION:
             self.log.decide_approval(data)
         self.broadcast(logged)
+        if self.team and self.row.agent and kind in (events.APPROVAL_REQUEST, events.APPROVAL_DECISION):
+            self.team.approval(self, logged)
         if self.team and kind in (events.MESSAGE_FINAL, events.ERROR):
             self.team.ended(self, logged)
 
@@ -314,6 +343,8 @@ class Session:
             for event in replay:
                 if event["type"] != events.APPROVAL_REQUEST or event["data"]["id"] in live:
                     connection.put(event)
+        for event in self.team.waiting_under(self) if self.team else ():
+            connection.put(event)
         self.connections[connection.id] = connection
         return last
 
@@ -328,8 +359,11 @@ class Session:
         """An event from a client, for the worker. Questions carry who asked."""
         data = dict(event.get("data") or {})
         data.pop("_turn", None)
+        data.pop("notes", None)  # only the Portal adds those
+        data.pop("about", None)
         if event["type"] == events.MESSAGE_USER:
             data["connection"] = connection.id
+            data.update(self._notes())
         if event["type"] in (events.APPROVAL_DECISION, events.MODE_SET):  # the audit trail: who answered, from where
             data["by"], data["connection"] = connection.who, connection.id
         if event["type"] == events.PROJECT_OPEN:

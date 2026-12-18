@@ -92,6 +92,7 @@ export interface ChatFrame {
   name?: string
   side?: boolean // the side panel is there, and says what the status line would
   lead?: { n: number; col: number } // a command at the start of the prompt
+  team?: boolean // other agents are on this project: their chat is a key away
   hands?: string // what it may do, in a word or two ("reads only", "asks first")
 }
 
@@ -112,6 +113,29 @@ interface FRow {
 }
 
 const underline = (G: Grid, x: number, y: number, links?: Span[]) => links?.forEach(([c, n, url]) => G.link(x + c, y, n, url))
+
+/** the prompt of the full chat and the team's: a box at the bottom, who it goes to, and the keys under it */
+export function composer(G: Grid, R: Layout, o: ChatFrame, keys: [string, string][]) {
+  const { h } = G, { x: X, w: CW } = R.chat!, accent = o.accent, name = o.name ?? "Icarus"
+  // the prompt: a box with the bar, and under the line who answers and with what
+  for (let r = h - 7; r <= h - 4; r++) G.fill(X, X + CW, r, FIELD), G.chr(X, r, "┃", accent, FIELD)
+  o.editor.draw(G, X + 2, h - 6, CW - 3, o.inputOn, o.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, o.hint, "", o.lead)
+  G.fill(X, X + CW, h - 6, FIELD)
+  G.str(X + 4, h - 4, name, accent, FIELD)
+  if (o.model) G.str(X + 6 + name.length, h - 4, o.model.slice(0, CW - 30), DIM, FIELD)
+  const hands = o.hands ?? "reads only"
+  G.str(X + CW - 2 - hands.length, h - 4, hands, FAINT, FIELD)
+  G.chr(X, h - 3, "╹", accent)
+  G.str(X + 1, h - 3, "▀".repeat(Math.max(0, CW - 1)), FIELD)
+  // under the box: the status where there is no panel to say it, and the keys
+  let kx = X + CW
+  for (const [k, a] of [...keys].reverse()) {
+    kx -= a.length + k.length + 3
+    G.str(kx, h - 2, k, SOFT)
+    G.str(kx + k.length + 1, h - 2, a, DIM)
+  }
+  if (!o.side) G.str(X + 1, h - 2, o.status.slice(0, Math.max(0, kx - X - 3)), FAINT)
+}
 
 export class Chat {
   log: Entry[] = []
@@ -356,25 +380,7 @@ export class Chat {
       o.hits.push([X + CW - s.length, bot, s.length, () => (this.scroll = 0)])
     }
 
-    // the prompt: a box with the bar, and under the line who answers and with what
-    for (let r = h - 7; r <= h - 4; r++) G.fill(X, X + CW, r, FIELD), G.chr(X, r, "┃", accent, FIELD)
-    o.editor.draw(G, X + 2, h - 6, CW - 3, o.inputOn, o.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, o.hint, "", o.lead)
-    G.fill(X, X + CW, h - 6, FIELD)
-    G.str(X + 4, h - 4, this.name, accent, FIELD)
-    if (o.model) G.str(X + 6 + this.name.length, h - 4, o.model.slice(0, CW - 30), DIM, FIELD)
-    const hands = o.hands ?? "reads only"
-    G.str(X + CW - 2 - hands.length, h - 4, hands, FAINT, FIELD)
-    G.chr(X, h - 3, "╹", accent)
-    G.str(X + 1, h - 3, "▀".repeat(Math.max(0, CW - 1)), FIELD)
-    // under the box: the status where there is no panel to say it, and the keys
-    const keys: [string, string][] = o.busy ? [["esc", "stop"]] : [["/", "commands"], ["alt+f", "him"], ["alt+t", "every step"]]
-    let kx = X + CW
-    for (const [k, a] of keys.reverse()) {
-      kx -= a.length + k.length + 3
-      G.str(kx, h - 2, k, SOFT)
-      G.str(kx + k.length + 1, h - 2, a, DIM)
-    }
-    if (!o.side) G.str(X + 1, h - 2, o.status.slice(0, Math.max(0, kx - X - 3)), FAINT)
+    composer(G, R, { ...o, name: this.name }, o.busy ? [["esc", "stop"]] : [["/", "commands"], ["alt+f", "him"], ["alt+t", "every step"], ...(o.team && o.side ? [["alt+g", "team"] as [string, string]] : [])])
     this.drawDrawer(G, R, accent)
   }
 

@@ -14,6 +14,7 @@ Protocol v1: JSON-RPC 2.0, one message per line, on its stdin and stdout.
     session/request_permission   gate.py decides; what it leaves open is an approval.request
     turn.control stop       session/cancel
     mode.set                gate.py's mode, and the agent's own where one fits
+    team_mcp.py's tools     portal.request, which the Portal answers (--talk)
 
 The agent uses its own tools, under its own settings: gate.py only sees what it asks leave for.
 It starts in a copy of the project (worktree.py), but nothing here confines it to that; when it
@@ -27,6 +28,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import signal
 import shutil
 import sys
@@ -38,6 +40,7 @@ from pathlib import Path
 import agents
 import events
 import gate
+import team_mcp
 import worktree
 
 STOP_GRACE = 15.0  # how long a stopped agent has to end its turn
@@ -51,6 +54,13 @@ what you found or changed, how you checked it, and anything the user should know
 
 The task:
 {task}"""
+
+
+TALK = """
+
+(Other agents may be at work on the same project, each in its own copy. If your task depends on what one of \
+them does, the tools team and team_send of the MCP server daex-team show who they are and ask; otherwise \
+leave them be.)"""
 
 
 class AgentGone(RuntimeError):
@@ -248,6 +258,46 @@ async def check(spec: agents.AgentSpec, timeout: float = 60.0) -> tuple[bool, st
             await acp.close()
 
 
+def team_call(call: dict) -> bool:
+    """Whether what it asks leave for is one of the team tools, which need none: the Portal limits
+    them. A title is the agent's word, so nothing that also runs, opens or changes something passes."""
+    raw = call.get("rawInput") if isinstance(call.get("rawInput"), dict) else {}
+    raw = raw.get("arguments") if isinstance(raw.get("arguments"), dict) else raw  # some wrap them, naming server and tool
+    title = str(call.get("title") or "")
+    return (call.get("kind") in (None, "other", "think") and "daex-team" in title.replace("_", "-")
+            and bool(re.search(r"team(_send)?\W*$", title)) and set(raw) <= {"to", "kind", "text"}
+            and not call.get("locations") and not any(c.get("type") == "diff" for c in call.get("content") or [] if isinstance(c, dict)))
+
+
+class Door:
+    """Where this agent's team_mcp.py knocks: a port on this machine only, opened by a key that
+    only that program was given. All it can do is speak on the team as this agent."""
+
+    def __init__(self, request):
+        self.request, self.key, self.server = request, secrets.token_hex(16), None
+
+    async def open(self) -> list[dict]:
+        """The servers to name to the agent."""
+        self.server = await asyncio.start_server(self._take, "127.0.0.1", 0)
+        port = self.server.sockets[0].getsockname()[1]
+        return [{"name": team_mcp.NAME, "command": sys.executable, "args": [str(Path(team_mcp.__file__).resolve())],
+                 "env": [{"name": "DAEX_TEAM_PORT", "value": str(port)}, {"name": "DAEX_TEAM_KEY", "value": self.key}]}]
+
+    async def _take(self, reader, writer) -> None:
+        try:
+            m = json.loads(await asyncio.wait_for(reader.readline(), 10))
+            if isinstance(m, dict) and secrets.compare_digest(str(m.get("key")), self.key):
+                args = m.get("args") if isinstance(m.get("args"), dict) else {}
+                action = {"team": "team", "team_send": "send"}[m.get("tool")]
+                text = await self.request(action, **{k: args[k] for k in ("to", "kind", "text") if k in args})
+                writer.write((json.dumps({"text": text}) + "\n").encode())
+                await writer.drain()
+        except (ValueError, KeyError, TypeError, OSError, asyncio.TimeoutError):
+            pass  # it is told that the connection closed
+        finally:
+            writer.close()
+
+
 class Worker:
     def __init__(self, args: argparse.Namespace, spec: agents.AgentSpec):
         self.args, self.spec = args, spec
@@ -277,6 +327,19 @@ class Worker:
         self.plan = ""  # the plan it offered to carry out, where that was not allowed: its answer
         self.words: list[str] = []  # what it is saying, since its last step
         self.waiting: dict[str, dict] = {}
+        self.door = Door(self.portal) if args.talk else None
+        self.servers: list[dict] = []  # MCP servers the agent is to start: the team tools
+        self.requests: dict[str, asyncio.Future] = {}  # of the Portal, until it replies
+
+    async def portal(self, action: str, **data) -> str:
+        """Ask the Portal for something on the team (portal/team.py)."""
+        request_id = events.new_id("r")
+        reply = self.requests[request_id] = asyncio.get_running_loop().create_future()
+        self.emit(events.PORTAL_REQUEST, id=request_id, action=action, turn=self.turn, **data)
+        try:
+            return await reply
+        finally:
+            self.requests.pop(request_id, None)
 
     # ---- events out ----
     def emit(self, event_type: str, actor: dict | None = None, **data) -> None:
@@ -291,6 +354,11 @@ class Worker:
 
     # ---- the agent's session ----
     async def open(self) -> None:
+        if self.door:
+            try:
+                self.servers = await self.door.open()
+            except OSError as exc:  # it works alone then
+                print(f"no team tools: {exc}", file=sys.stderr)
         await self.acp.start(self.spec.command, self.args.cwd, self.spec.environment())
         can = (await greet(self.acp)).get("agentCapabilities") or {}
         saved = self._saved()
@@ -299,7 +367,7 @@ class Worker:
             self.quiet = True
             try:
                 if how:
-                    opened = await self.acp.call(how, sessionId=saved, cwd=str(self.args.cwd), mcpServers=[])
+                    opened = await self.acp.call(how, sessionId=saved, cwd=str(self.args.cwd), mcpServers=self.servers)
                     self.id, self.started, self.restored = saved, True, True
                     return await self._settle(opened)
             except RpcError as exc:  # it no longer has it
@@ -309,7 +377,14 @@ class Worker:
         await self.fresh()
 
     async def fresh(self) -> None:
-        opened = await self.acp.call("session/new", cwd=str(self.args.cwd), mcpServers=[])
+        try:
+            opened = await self.acp.call("session/new", cwd=str(self.args.cwd), mcpServers=self.servers)
+        except RpcError as exc:
+            if not self.servers or getattr(exc, "signed_out", False):
+                raise
+            print(f"it would not start with the team tools: {exc}", file=sys.stderr)
+            self.servers = []  # it works alone then
+            opened = await self.acp.call("session/new", cwd=str(self.args.cwd), mcpServers=[])
         self.id, self.started = str(opened.get("sessionId") or ""), False
         if not self.id:
             raise RpcError("it did not start a session")
@@ -401,7 +476,10 @@ class Worker:
         if call.get("status") == "failed":
             text += " (failed)"
         raw = call.get("rawInput")
-        if call.get("kind") in ACTS and call_id not in self.asked and not self.spec.notes(call) and self.mode != "auto" and not self.unasked_said:
+        # Antigravity calls its use of an MCP tool a command
+        ours = bool(self.servers and re.search(r"\bteam(_send)?$", str(call.get("title") or ""))
+                    and not (isinstance(raw, dict) and {"command", "CommandLine", "cmd"} & set(raw)))
+        if call.get("kind") in ACTS and not ours and call_id not in self.asked and not self.spec.notes(call) and self.mode != "auto" and not self.unasked_said:
             self.unasked_said = True
             self.status("approval", f"{self.spec.title} ran a command without asking: its own rules let some through, whatever the mode here"
                         if call.get("kind") == "execute" else
@@ -429,6 +507,8 @@ class Worker:
         if self.mode == "read" and call.get("kind") == "switch_mode" and isinstance(raw, dict) and str(raw.get("plan") or "").strip():
             self.plan = str(raw["plan"])  # it would start on its plan now: here, the plan is what was asked for
             return no
+        if self.servers and team_call(call):
+            return yes
         request = gate.describe_agent(call, self.args.cwd)
         if request is None or await self.allowed(request):
             return yes
@@ -501,14 +581,15 @@ class Worker:
         self.acp.notify("session/cancel", sessionId=self.id)
 
     # ---- a turn ----
-    async def ask(self, turn: int, text: str) -> None:
+    async def ask(self, turn: int, text: str, prompt: str) -> None:
         self.turn, self.words, self.plan, self.calls, self.shown, self.asked = turn, [], "", {}, set(), set()
         self.refused = False
         self.stopping.clear()
         if self.mode_trouble:
             self.status("approval", self.mode_trouble)
         self.status("thinking", "thinking")
-        prompt = text if self.started else BRIEF.format(project=self.args.project.name, branch=self.args.branch, task=text)
+        if not self.started:
+            prompt = BRIEF.format(project=self.args.project.name, branch=self.args.branch, task=prompt) + (TALK if self.servers else "")
         if self.mode == "read":
             prompt += "\n\n(This session is read only: look, and answer in words. Changes and commands that make them are refused.)"
         running = asyncio.ensure_future(self.acp.call("session/prompt", sessionId=self.id, prompt=[{"type": "text", "text": prompt}]))
@@ -564,7 +645,7 @@ class Worker:
             if not line.strip():
                 continue
             try:
-                event = events.parse(line.decode())
+                event = events.parse(line.decode(), internal=True)  # the Portal checked what a client sent
             except (events.ProtocolError, UnicodeDecodeError) as exc:
                 self.error("protocol", str(exc))
                 continue
@@ -573,7 +654,11 @@ class Worker:
                 self.turns += 1
                 self.emit(events.MESSAGE_USER, events.USER, turn=self.turns, text=str(data.get("text", "")),
                           ref=data.get("ref"), connection=data.get("connection"))
-                self.queue.put_nowait({"type": kind, "turn": self.turns, "text": str(data.get("text", ""))})
+                self.queue.put_nowait({"type": kind, "turn": self.turns, "text": str(data.get("text", "")), "prompt": events.with_notes(data)})
+            elif kind == events.PORTAL_REPLY:
+                waiting = self.requests.get(str(data.get("id")))
+                if waiting and not waiting.done():
+                    waiting.set_result(str(data.get("text") or ""))
             elif kind == events.SESSION_NEW:
                 self.queue.put_nowait({"type": kind})
             elif kind == events.APPROVAL_DECISION:
@@ -600,7 +685,7 @@ class Worker:
             elif event["turn"] in self.cancelled:
                 self.error("stopped", "stopped before it started", event["turn"])
             else:
-                await self.ask(event["turn"], event["text"])
+                await self.ask(event["turn"], event["text"], event["prompt"])
 
     async def run(self) -> int:
         reading = asyncio.ensure_future(self.read())
@@ -641,6 +726,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=gate.MODES, default="ask")
     parser.add_argument("--approvals", type=Path)
     parser.add_argument("--turns-from", type=int, default=0)
+    parser.add_argument("--talk", action="store_true", help="give it the tools that speak with the other agents (team_mcp.py)")
     args = parser.parse_args()
     spec = agents.find(args.agent)
     worker = Worker(args, spec or agents.AgentSpec(args.agent, args.agent, []))

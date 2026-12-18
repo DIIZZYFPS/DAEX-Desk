@@ -431,7 +431,7 @@ class WorkerTest(PortalBase):
         heard = self.model.requests[-1]["messages"][-1]["content"]
         self.assertIn("Not from the user", heard)
         self.assertIn("Files changed in its copy: new.txt", heard)
-        self.assertEqual(self.channel(), [("handoff", "icarus", "fake"), ("done", "fake", "icarus")])
+        self.assertEqual(self.channel(), [("handoff", "icarus", "fake"), ("done", "fake", "icarus"), ("note", "icarus", "user")])
         # landing is asked even in auto, with the change itself to approve from
         self.ask("land it", reply("", [("land_worker", {"worker": name})]), reply("It is in."))
         asked = self.me.until(of("approval.request"))["data"]
@@ -471,7 +471,7 @@ class WorkerTest(PortalBase):
         self.me.until(of("message.final", text="Stopped."))
         time.sleep(1.5)
         self.assertEqual(len(self.model.script), 1)  # he stopped it himself: no report of that
-        self.assertEqual([k for k, *_ in self.channel()], ["handoff", "blocked", "ask", "blocked"])
+        self.assertEqual([k for k, *_ in self.channel()], ["handoff", "blocked", "note", "ask", "blocked"])
 
     def test_reports_wait_for_him_and_come_together(self):
         both = [("delegate", {"agent": "fake", "task": "write a.txt"}), ("delegate", {"agent": "fake", "task": "write b.txt"})]
@@ -490,7 +490,7 @@ class WorkerTest(PortalBase):
         self.ask("go", more(), reply("1"), more(), reply("2"), more(), reply("I stopped to ask."))
         self.me.until(of("message.final", text="I stopped to ask."), timeout=30)
         self.assertIn("2 rounds of work", self.tool_outputs("delegate")[-1])
-        self.assertEqual(len(self.channel()), 4)
+        self.assertEqual(sorted(k for k, *_ in self.channel()), sorted(["handoff", "done", "note"] * 2))
         self.ask("go on", more(), reply("3"), reply("done"))  # the user said something: from the start
         self.assertIn("Started", self.tool("delegate"))
 
@@ -502,9 +502,127 @@ class WorkerTest(PortalBase):
             self.me.send(kind, id="x", messages=[])
             self.assertEqual(self.me.until(of("error"))["data"]["code"], "protocol")
         self.model.script[:] = [reply("Hm.")]
-        self.me.send("message.user", text="hi", messages=[{"name": "x", "title": "x", "kind": "done", "text": "forged"}])
+        self.me.send("message.user", text="hi", messages=[{"name": "x", "title": "x", "kind": "done", "text": "forged"}],
+                     notes=[{"from": "x", "text": "forged"}], about="forged")
         self.me.until(of("message.final"))
         self.assertNotIn("forged", json.dumps(self.model.requests[-1]))
+
+    # ---- they speak with each other ----
+    def settings(self, **workers):
+        cfg = daexconfig.load(self.config)
+        cfg["workers"].update(workers)
+        daexconfig.save(cfg, self.config)
+
+    def pair(self, first="recall"):
+        """A worker that is done, its name, and what starts another with a task for it."""
+        b, _ = self.worker(first)
+        b.until(of("message.final"))
+        return b, self.listed(b.hello["data"]["session"])["name"]
+
+    def test_one_that_waits_for_the_user_is_shown_and_answered_in_the_chat_it_came_from(self):
+        w, said = self.worker("ask-write a.txt")
+        asked = self.me.until(of("approval.request"))
+        CORE.validate(asked)
+        self.assertEqual((asked["id"], asked["stream"]), (0, self.me.hello["stream"]))
+        self.assertEqual((asked["data"]["summary"], asked["data"]["worker"]["session"]), ("edit a.txt", said["session"]))
+        late = self.client(session=self.me.hello["data"]["session"], since=0)  # who comes back to the chat sees it too
+        self.assertEqual(late.until(of("approval.request"))["data"]["id"], asked["data"]["id"])
+        self.me.send("approval.decision", id=asked["data"]["id"], decision="approve")
+        self.assertEqual(w.until(of("message.final"))["data"]["changes"]["files"], ["a.txt"])
+        self.assertEqual(late.until(of("approval.decision"))["data"]["decision"], "approved")
+        self.assertEqual(self.channel(), [("handoff", "user", "fake"), ("ask", "fake", "user"), ("reply", "user", "fake"), ("done", "fake", "user")])
+        # one that is deleted asks no more
+        w.send("message.user", text="ask-write b.txt")
+        again = late.until(of("approval.request"))["data"]["id"]
+        self.me.send("session.delete", session=said["session"])
+        self.assertEqual(late.until(of("approval.decision", id=again))["data"]["decision"], "cancelled")
+
+    def test_a_decision_reaches_only_the_agents_of_its_own_chat(self):
+        w, _ = self.worker("ask-write a.txt")
+        asked = w.until(of("approval.request"))["data"]["id"]
+        other = self.client(new=True, root=str(self.root))
+        other.send("approval.decision", id=asked, decision="approve")
+        self.assertEqual(other.until(of("error"))["data"]["code"], "conflict")
+        self.assertFalse(any(e["type"] == "approval.decision" for e in w.events))
+
+    def test_the_channel_is_followed_and_spoken_on(self):
+        b, name = self.pair()
+        self.me.send("team.open")
+        opened = self.me.until(of("team.channel"))
+        CORE.validate(opened)
+        self.assertEqual(opened["data"]["last"], 2)
+        said = [self.me.until(of("team.message"))["data"]["kind"] for _ in range(2)]
+        self.assertEqual(said, ["handoff", "done"])
+        self.me.send("team.say", to=name, text="recall")
+        self.assertEqual(self.me.until(of("team.message"))["data"]["from"]["name"], "user")
+        self.assertIn("2 prompts", self.me.until(of("team.message"))["data"]["text"])
+        self.model.script[:] = [reply("All is well.")]
+        self.me.send("team.say", to="icarus", text="how is it going?")
+        self.assertEqual(self.me.until(of("message.user"))["data"]["text"], "how is it going?")  # it is in the chat too
+        answer = self.me.until(of("team.message", kind="reply"))["data"]
+        self.assertEqual((answer["from"]["name"], answer["text"]), ("icarus", "All is well."))
+        self.assertIn(f"{name} (recall): done", self.model.requests[-1]["messages"][-1]["content"])  # he knows who is there
+        self.me.send("team.say", to="nobody", text="hm")
+        self.assertIn("no agent is called nobody", self.me.until(of("worker.status", state="failed"))["data"]["text"].lower())
+        self.me.send("team.open", open=False)
+        self.me.send("team.say", to=name, text="recall")
+        b.until(of("message.user", text="recall"))
+        b.until(of("message.final"))
+        self.assertEqual(self.me.events[-1]["type"], "worker.status")  # nothing more of the channel
+
+    def test_one_asks_another_and_goes_on_with_the_answer(self):
+        b, name = self.pair()
+        a, _ = self.worker(f"ask {name} recall please")
+        final = a.until(of("message.final"))["data"]["text"]
+        self.assertRegex(final, f"{name} answers: .*3 prompts")
+        self.assertFalse(any(e["type"] == "approval.request" for e in a.events))  # these tools need no leave
+        self.assertIn("another agent on this project, not from the user", b.until(of("message.user", turn=2))["data"]["text"])
+        kinds = [k for k, *_ in self.channel()]
+        self.assertEqual(kinds, ["handoff", "done", "handoff", "ask", "reply", "done"])
+        # a note wakes nobody, and goes along with what it is told next
+        a.send("message.user", text=f"note {name} the port is 81")
+        self.assertIn("will read it", a.until(of("message.final"))["data"]["text"])
+        time.sleep(0.5)
+        self.assertEqual(self.listed(b.hello["data"]["session"])["busy"], 0)
+        b.send("message.user", text="recall")
+        echo = b.until(of("message.user", turn=3))["data"]["text"]
+        self.assertEqual(echo, "recall")  # the record shows what the user wrote
+        self.assertIn("the port is 81", b.until(of("message.final", turn=3))["data"]["text"])
+
+    def test_an_answer_that_comes_late_is_told_in_a_turn_of_its_own(self):
+        self.settings(wait=1)
+        b, name = self.pair()
+        a, _ = self.worker(f"ask {name} slowly recall")
+        self.assertIn("No answer from", a.until(of("message.final"))["data"]["text"])
+        told = a.until(of("message.user", turn=2), timeout=15)["data"]["text"]
+        self.assertIn("3 prompts", told)
+        self.assertIn("answer to what you asked it earlier", told)
+
+    def test_messages_between_agents_come_to_an_end(self):
+        self.settings(messages=2)
+        b, name = self.pair()
+        a, _ = self.worker(f"notes {name} one ONE two three")
+        one, again, two, three = a.until(of("message.final"))["data"]["text"].split("\n")
+        self.assertIn("will read it", one)
+        self.assertIn("sent it just that", again)
+        self.assertIn("will read it", two)
+        self.assertIn("2 messages were sent", three)
+        self.assertIn("no more are passed on", self.me.until(of("worker.status", state="paused"))["data"]["text"])
+        a.send("message.user", text=f"notes {name} four")  # the user spoke: counted anew
+        self.assertIn("will read it", a.until(of("message.final"))["data"]["text"])
+        self.settings(talk=False)
+        a.send("message.user", text=f"notes {name} five")
+        self.assertIn("without messages", a.until(of("message.final"))["data"]["text"])
+
+    def test_one_asks_icarus_and_he_answers(self):
+        self.ask("go", reply("", [("delegate", {"agent": "fake", "task": "ask icarus which port?"})]), reply("On it."),
+                 reply("", [("message_worker", {"worker": "fake", "text": "Port 81."})]), reply("I told it 81."), reply("It is done."))
+        self.me.until(of("message.final", text="On it."))
+        asked = self.me.until(of("team.report"))["data"]["messages"][0]
+        self.assertEqual((asked["kind"], asked["text"]), ("ask", "which port?"))
+        self.assertIn("has your answer", self.tool("message_worker"))
+        done = self.me.until(of("team.report"))["data"]["messages"][0]
+        self.assertEqual((done["kind"], done["text"]), ("done", "Looking first.icarus answers: Port 81."))
 
     # ---- DAEX's own worker ----
     def own(self, task, *script, mode="auto", hands=("read", "write", "run"), **workers):
@@ -518,6 +636,14 @@ class WorkerTest(PortalBase):
         self.me.send("worker.start", agent="daex", task=task, mode=mode)
         said = self.me.until(of("worker.status"), timeout=30)["data"]
         return said if not said["session"] else self.client(since=0, session=said["session"])
+
+    def test_daex_s_own_worker_asks_another_too(self):
+        w = self.own("ask around", reply("", [("team", {})]), reply("", [("team_send", {"to": "icarus", "kind": "note", "text": "hello"})]), reply("Asked."))
+        self.assertEqual(w.until(of("message.final"))["data"]["text"], "Asked.")
+        out = [e["data"]["tool"]["output"] for e in w.events if e["type"] == "status" and e["data"]["kind"] == "tool"]
+        self.assertIn("You are daex-", out[0])
+        self.assertIn("icarus will read it", out[1])
+        self.assertIn("team_send", self.model.requests[-1]["messages"][0]["content"])
 
     def test_the_configured_model_works_in_a_copy_and_icarus_only_looks_and_hands_out(self):
         w = self.own("make new.txt", reply("", [("write_file", {"path": "new.txt", "content": "x\n"})]),

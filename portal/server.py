@@ -41,7 +41,7 @@ from .log import Log
 from .model import ModelProxy, describe
 from .pairing import Pairing
 from .sessions import Connection, Session, new_row
-from .team import Team
+from .team import Team, name_of
 
 log = logging.getLogger("portal")
 HELLO_TIMEOUT = 10.0
@@ -53,7 +53,8 @@ NEEDS = {events.MESSAGE_USER: "chat", events.SESSION_NEW: "chat", events.TURN_CO
          events.PROJECT_OPEN: "chat", events.APPROVAL_DECISION: "approve",
          events.MODE_SET: "approve",  # auto mode approves ahead, so it needs the same
          # another agent acts under its own settings, which may ask nobody
-         events.WORKER_START: "approve", events.WORKER_LAND: "approve"}
+         events.WORKER_START: "approve", events.WORKER_LAND: "approve",
+         events.TEAM_SAY: "chat"}  # and approve to speak to a worker (team.client_say)
 
 
 def notice(kind: str, data: dict, stream: str = "session:none") -> dict:
@@ -277,6 +278,7 @@ class Portal:
                         "root": row.root, "active": row.active, "title": row.title, "mode": row.mode,
                         "project": _project_name(row.root, listed),
                         "agent": row.agent, "parent": row.parent, "role": row.role, "branch": row.branch,
+                        "name": name_of(row) if row.agent else "icarus",
                         "running": bool(live and live.running),
                         # what it is at, with or without a window: questions being answered, the
                         # latest step, and the first approval it waits for
@@ -388,8 +390,16 @@ class Portal:
             return self._later(self.team.client_start(session, connection, event["data"]))
         if event["type"] == events.WORKER_LAND:
             return self._later(self.team.client_land(session, connection))
+        if event["type"] == events.TEAM_OPEN:
+            return self.team.client_open(session, connection, event["data"])
+        if event["type"] == events.TEAM_SAY:
+            return self._later(self.team.client_say(session, connection, event["data"]))
         if session.row.agent and event["type"] == events.MESSAGE_USER and "approve" not in connection.may:
             return connection.put(refusal("protocol", f"{connection.who} may not direct an agent", session.stream))
+        if event["type"] == events.MESSAGE_USER:
+            self.team.heard(session)
+        if event["type"] == events.APPROVAL_DECISION:  # one of its agents may be who asks
+            session = self.team.asked_by(session, event["data"].get("id"))
         try:
             await session.send(connection, event)
         except ValueError as exc:  # a project that is not one of the user's

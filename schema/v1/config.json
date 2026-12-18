@@ -56,7 +56,10 @@
         "prefer": { "type": "string", "description": "the agent Icarus hands work to when the user names none; if it is not installed, the first that is" },
         "maxTurns": { "type": "integer", "minimum": 0, "description": "steps DAEX's own worker may take for one task; 0 is no limit" },
         "chain": { "type": "integer", "minimum": 0, "description": "how many rounds of handing out work and reading the results Icarus may go through before the user says something; 0 is no limit" },
-        "copyMB": { "type": "integer", "minimum": 0, "description": "the largest folder, in megabytes, copied for an agent when it is not under git; 0 is no limit" }
+        "copyMB": { "type": "integer", "minimum": 0, "description": "the largest folder, in megabytes, copied for an agent when it is not under git; 0 is no limit" },
+        "talk": { "type": "boolean", "description": "whether agents started from one chat may ask each other, and Icarus, things" },
+        "messages": { "type": "integer", "minimum": 0, "description": "how many messages they may send each other in ten minutes before it waits for the user; 0 is no limit" },
+        "wait": { "type": "integer", "minimum": 1, "description": "seconds an agent waits for an answer before it goes on without; keep it under the agents' own limit for a tool (often 60)" }
       }
     },
     "web": {
