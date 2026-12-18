@@ -50,7 +50,8 @@
     "workers": {
       "type": "object",
       "properties": {
-        "max": { "type": "integer", "minimum": 0, "description": "how many agents may work at once; 0 is no limit" }
+        "max": { "type": "integer", "minimum": 0, "description": "how many agents may work at once; 0 is no limit" },
+        "copyMB": { "type": "integer", "minimum": 0, "description": "the largest folder, in megabytes, copied for an agent when it is not under git; 0 is no limit" }
       }
     },
     "portal": {

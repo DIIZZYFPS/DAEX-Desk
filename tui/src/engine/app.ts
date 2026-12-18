@@ -70,6 +70,8 @@ export interface Env {
   decideDevice?(node: string, allow: boolean, approve?: boolean): void
   /** call for attention outside the window (the terminal bell); optional */
   bell?(): void
+  /** the folder a new session starts with ("": none); default: the config's */
+  folder?(): string
   quit(): void
   /** settings were kept: write them and apply */
   save(cfg: Config): void
@@ -152,9 +154,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   /** who answers here: Icarus, or the agent this session belongs to */
   const name = () => agent.who?.title ?? "Icarus"
   const model = () => (agent.who ? agent.who.model ?? "" : cfg?.model)
+  const startsIn = () => env.folder?.() ?? cfg?.root ?? ""
   // what the conversation can look at: the open project, or the setup's folder until the agent says
   const folder = () =>
-    agent.project !== undefined ? agent.project ?? "" : cfg?.root ? cfg.root.split("/").filter(Boolean).at(-1) ?? cfg.root : ""
+    agent.project !== undefined ? agent.project ?? "" : startsIn().split("/").filter(Boolean).at(-1) ?? ""
 
   function textFrame(): Cells {
     if (chat.wants) (him = false), (chat.wants = false)
@@ -203,7 +206,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   function status(): string {
     if (!cfg) return ""
     const pct = agent.tokens ? `context ${Math.round((agent.tokens / agent.budget) * 100)}%` : ""
-    const where = agent.project === undefined ? env.setup.tilde(cfg.root) : agent.root ? env.setup.tilde(agent.root) : "no project"
+    const where = agent.project === undefined ? env.setup.tilde(startsIn()) : agent.root ? env.setup.tilde(agent.root) : "no project"
     return [where, model(), pct, chat.full ? "" : modeLabel(), env.link].filter(Boolean).join(" · ")
   }
 
@@ -233,7 +236,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     art.want.burn = 0
     mode = "ask"
     agent.session = id ?? undefined
-    env.openSession(id, agent.project === undefined ? cfg?.root : agent.root)
+    env.openSession(id, agent.project === undefined ? startsIn() : agent.root)
   }
 
   // ---------- the sessions panel ----------
@@ -503,7 +506,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     G.clearRect(x0, 0, w, 4)
     G.clearRect(x0, y0 - 1, w, h)
     text(1, name().toUpperCase(), accent)
-    text(2, !cfg ? "" : agent.project === undefined ? env.setup.tilde(cfg.root) : agent.root ? env.setup.tilde(agent.root) : "no project open", FAINT)
+    text(2, !cfg ? "" : agent.project === undefined ? env.setup.tilde(startsIn()) : agent.root ? env.setup.tilde(agent.root) : "no project open", FAINT)
     info.forEach(([s, col], i) => {
       text(y0 + i, s, col)
       const id = about[i]
@@ -686,7 +689,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/settings") return editor.take(), openSettings()
       if (cmd === "/setup") return editor.take(), openSetup()
-      if (cmd === "/exit") return env.quit()
+      if (cmd === "/exit") return editor.take(), env.quit() // taken first: what is left in the prompt is kept as a draft
       if (cmd === "/view") {
         editor.take()
         if (!started) return say("Ask something first: the view is for a conversation.")

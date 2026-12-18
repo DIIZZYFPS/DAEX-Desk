@@ -2,9 +2,9 @@
 // config.json is DAEX's one config (version 2, schema/v1/config.json, daexconfig.py): the
 // Portal, its agents and the daex command read it too. The TUI shows a flat view of it (Config)
 // and writes back only what that view holds, keeping everything else in the file as it was.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import type { Config } from "./engine/setup"
 
 const home = homedir()
@@ -157,3 +157,22 @@ export function hasSecret(ref: string | undefined, file = SECRETS_FILE): boolean
 }
 
 export const hasConfig = () => existsSync(CONFIG_FILE)
+
+/** The folder a window opened in `cwd` starts with: the listed project or git checkout it is in
+ *  (the innermost), else `cwd` itself. "" at home or above it, which is no project. */
+export function folderHere(cwd: string, listed: string[] = [], home = homedir()): string {
+  const real = (p: string) => { try { return realpathSync(p) } catch { return resolve(p) } }
+  const here = real(cwd), stop = new Set<string>()
+  for (let d = real(home); ; d = dirname(d)) {
+    stop.add(d)
+    if (dirname(d) === d) break
+  }
+  const projects = new Set(listed.map(real))
+  for (let d = here; !stop.has(d) && dirname(d) !== d; d = dirname(d))
+    if (projects.has(d) || existsSync(join(d, ".git"))) return d
+  return stop.has(here) || dirname(here) === here ? "" : here
+}
+
+/** the folders of the projects list (projects.py) */
+export const listedProjects = (): string[] =>
+  (readJson<{ projects?: { root?: string }[] }>(join(configDir(), "projects.json"))?.projects ?? []).map((p) => p?.root).filter((r): r is string => !!r)

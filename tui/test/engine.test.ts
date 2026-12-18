@@ -256,6 +256,25 @@ describe("sessions", () => {
     expect(h.text(h.step(0.3))).toContain("“fix the gate” has finished: Alt+S")
     expect(h.bells()).toBe(2)
   })
+  test("/exit is not kept as a draft for the next window, and an unsent line is", () => {
+    for (const [line, kept] of [["/exit", ""], ["/quit", ""], ["half a thought", "half a thought"]] as const) {
+      const h = harness(CFG)
+      h.app.recall(null)
+      h.step(5)
+      h.type(line)
+      if (!kept) h.key("Enter"), expect(h.calls).toEqual(["quit"])
+      expect(h.app.remember().draft).toBe(kept)
+    }
+  })
+  test("a window shows the folder it was started in, not the config's, and new sessions start there", () => {
+    const h = harness(CFG, undefined, undefined, undefined, undefined, undefined, undefined, { folder: () => "", openSession: (id, root) => h.calls.push(`session ${id} [${root}]`) })
+    h.app.recall(null)
+    h.step(5)
+    expect(h.text(h.step(0.2))).toContain("No project is open")
+    h.type("/new")
+    h.key("Enter")
+    expect(h.calls).toEqual(["session null []"])
+  })
   test("another agent: a task handed over, listed under this session, and shown by its own name", () => {
     const h = harness(CFG, undefined, undefined, undefined, undefined, undefined, undefined,
       { openSession: (id) => h.calls.push(`session ${id}`), startWorker: (n, t) => h.calls.push(`start ${n}: ${t}`), land: () => h.calls.push("land"), setMode: (m) => (h.calls.push(`mode ${m}`), true) })

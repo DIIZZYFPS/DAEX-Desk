@@ -61,7 +61,7 @@ DEFAULTS: dict = {
     "agent": {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
               "compaction": "extractive"},
     "agents": {},
-    "workers": {"max": 3},
+    "workers": {"max": 3, "copyMB": 1000},
     "portal": {"port": 8795, "lendModel": "local", "localOnly": False},
     "tui": {"look": {}},
 }
@@ -214,6 +214,9 @@ def validate(cfg: dict) -> list[str]:
     most = (cfg.get("workers") or {}).get("max")
     if not isinstance(most, int) or most < 0:
         problems.append("workers.max must be a number, or 0 for no limit")
+    size = (cfg.get("workers") or {}).get("copyMB")
+    if not isinstance(size, int) or size < 0:
+        problems.append("workers.copyMB must be a number of megabytes, or 0 for no limit")
     portal = cfg.get("portal") or {}
     if portal.get("lendModel") not in LEND:
         problems.append(f"portal.lendModel must be one of {', '.join(LEND)}")

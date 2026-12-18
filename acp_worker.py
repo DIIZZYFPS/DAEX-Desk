@@ -43,7 +43,7 @@ STOP_GRACE = 15.0  # how long a stopped agent has to end its turn
 LINE = 64 * 2**20  # the longest message read, in bytes: a tool call can carry whole files
 ACTS = ("edit", "delete", "move", "execute")
 
-BRIEF = """You are working on your own copy of the project {project}: a git worktree on the branch {branch}. \
+BRIEF = """You are working on your own copy of the project {project}, kept in git on the branch {branch}. \
 Work only inside this folder. Do not push, switch branches or change the project's other checkouts; your \
 changes are committed for you after each reply. When you are done, finish with a short plain-text summary: \
 what you found or changed, how you checked it, and anything the user should know.
@@ -475,8 +475,8 @@ class Worker:
             worktree.commit(self.args.cwd, task, self.spec.title)
         except worktree.WorktreeError as exc:
             return None, f"({exc})"
-        kept = worktree.changes(self.args.project, self.args.branch)
-        return kept, f"({kept['stat']} on {kept['branch']}; /land brings it into your branch)" if kept else ""
+        kept = worktree.changes(self.args.project, self.args.cwd, self.args.branch)
+        return kept, f"({kept['stat']}, in its own copy; /land brings it into your project)" if kept else ""
 
     # ---- events in ----
     async def read(self) -> None:

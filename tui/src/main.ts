@@ -13,7 +13,7 @@ import { userInfo } from "node:os"
 import { join, resolve } from "node:path"
 import MAPS from "../assets/maps.png" with { type: "file" }
 import { AgentConnector, listSessions, locateAgent, tryAgent } from "./agent"
-import { CONFIG_FILE, WINDOW_FILE, hasSecret, loadConfig, persist, readJson, resolveKey, tilde, writeJson } from "./config"
+import { CONFIG_FILE, WINDOW_FILE, folderHere, hasSecret, listedProjects, loadConfig, persist, readJson, resolveKey, tilde, writeJson } from "./config"
 import { detect, listModels } from "./detect"
 import { createApp, type Config, type Machine, type Remembered } from "./engine/app"
 import { bytesFor, link } from "./link"
@@ -33,17 +33,13 @@ if (!process.stdout.isTTY || !process.stdin.isTTY) {
 const L = link()
 let cfg = arg("--setup") ? null : loadConfig()
 const folderArg = argv.find((a) => !a.startsWith("-"))
-if (folderArg && cfg) {
-  const root = resolve(folderArg)
-  try {
-    if (!statSync(root).isDirectory()) throw 0
-    cfg = { ...cfg, root } // for this time only: the config keeps its own folder
-  } catch {
-    console.error(`${folderArg} is not a folder`)
-    process.exit(1)
-  }
+// the folder this window's sessions start with: the one named, else where it was started. The
+// config's is only opened when it is chosen, in setup or settings
+let opened = folderArg ? resolve(folderArg) : folderHere(process.cwd(), listedProjects())
+if (folderArg && !statSync(opened, { throwIfNoEntry: false })?.isDirectory()) {
+  console.error(`${folderArg} is not a folder`)
+  process.exit(1)
 }
-const savedRoot = loadConfig()?.root
 const remembered = arg("--fresh") ? null : readJson<Remembered>(WINDOW_FILE)
 
 // ---------- the terminal ----------
@@ -76,7 +72,7 @@ let machine: Machine | null = null, detecting = false
 let agent: AgentConnector | null = null
 const startAgent = (c: Config, session: string | null = null) => {
   agent?.close()
-  agent = new AgentConnector(c, (e) => {
+  agent = new AgentConnector({ ...c, root: opened }, (e) => {
     app.onAgent(e)
     wake()
   }, session)
@@ -122,19 +118,18 @@ const app = createApp(
         ;(r as any).nativeSession?.write(new TextEncoder().encode("\x07")) ?? process.stdout.write("\x07")
       } catch {}
     },
+    folder: () => opened,
     quit: () => quit(),
     save: (c) => {
-      // the folder given on the command line is for this time only
-      const keep = folderArg && savedRoot && c.root === cfg?.root ? { ...c, root: savedRoot } : c
       let kept = c
       try {
-        kept = { ...c, key: persist(keep).key, newKey: undefined }
+        kept = { ...c, key: persist(c).key, newKey: undefined }
       } catch {}
       const before = cfg
       cfg = kept
       // the Portal restarts the agent itself when the config's model or limits change; the
       // folder is this connection's own
-      if (!before || before.root !== kept.root) startAgent(kept)
+      if (!before || before.root !== kept.root) (opened = kept.root), startAgent(kept)
     },
     setup: {
       machine: () => machine,
@@ -173,7 +168,7 @@ const app = createApp(
       },
       reload: () => {
         const c = loadConfig()
-        if (c && cfg && c.root !== cfg.root) startAgent(c) // the folder is this window's own to send
+        if (c && cfg && c.root !== cfg.root) (opened = c.root), startAgent(c) // the folder is this window's own to send
         if (c) cfg = c
         return c
       },
@@ -220,6 +215,7 @@ const app = createApp(
         const name = c.root.split("/").filter(Boolean).at(-1)
         if (!res.ok) return { ok: false, text: "The agent did not start.", detail: res.detail }
         cfg = { ...c }
+        opened = c.root
         startAgent(cfg)
         return { ok: true, text: `the agent starts, and can read ${name}` }
       },

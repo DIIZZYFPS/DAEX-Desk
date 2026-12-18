@@ -29,7 +29,7 @@ The config changes these and adds others ([config.md](config.md)):
   "antigravity": {"model": "gemini-4-neon"},
   "mine": {"title": "Mine", "command": ["my-agent", "--acp"], "env": {"MY_KEY": "secret:my-key"}}
 },
-"workers": {"max": 3}
+"workers": {"max": 3, "copyMB": 1000}
 ```
 
 `workers.max` is how many may work at once; 0 is no limit. 3 is ADR-0002's cautious start and
@@ -46,7 +46,17 @@ Each agent works in a git worktree, `<project>/.daex/worktrees/<name>`, on a bra
 - `/land` rebases the branch onto the one you have checked out and fast-forwards yours to it. A
   conflict, or uncommitted work of yours in the same files, stops it and leaves the branch.
 - Deleting the session removes the copy. The branch stays if it has work that has not landed.
-- The project must be a git repository with a commit.
+
+**A folder that is not under git**, or has no commit yet, gets a plain copy in the same place. It
+has your files as they are now, without folders such as `node_modules` and `.venv`, and a private
+git history to tell what changed. Your folder is not made a repository.
+
+- `/land` copies back the files that changed. If you changed any of them meanwhile, nothing is
+  copied and it says which.
+- Files a `.gitignore` in the folder names are copied in, but do not land.
+- Deleting the session keeps the copy if it has work that has not landed.
+- `workers.copyMB` (1000) is the largest folder copied, so that opening a home folder does not
+  copy all of it; 0 is no limit.
 
 ## What it may do
 

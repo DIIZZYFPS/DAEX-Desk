@@ -260,7 +260,7 @@ class Portal:
         if row.worktree:
             kept = await asyncio.to_thread(worktree.remove, Path(row.root), Path(row.worktree), row.branch, row.agent)
             if kept:
-                log.info("%s: its work had not landed, so the branch %s stays", session_id, kept)
+                log.info("%s: its work had not landed, so %s stays", session_id, kept)
         Path(row.memory).unlink(missing_ok=True)  # after its agent, which may write it last
         others = {r.conversation for r in self.log.sessions()}
         await asyncio.to_thread(memory_store.erase, state_dir() / "memory.db", row.id,
@@ -394,7 +394,8 @@ class Portal:
         copy = worker = None
         self._starting += 1
         try:
-            copy = await asyncio.to_thread(worktree.create, Path(root), f"{spec.name}-{events.new_id('w')[2:]}")
+            copy = await asyncio.to_thread(worktree.create, Path(root), f"{spec.name}-{events.new_id('w')[2:]}",
+                                           int(cfg["workers"].get("copyMB") or 0))
             row = new_row(self.log, "worker", root, adopt=False, title=title_of(task), mode=mode, agent=spec.name,
                           parent=session.row.parent if session.row.agent else session.row.id, role="worker",
                           worktree=str(copy.path), branch=copy.branch)
@@ -412,7 +413,8 @@ class Portal:
             self._starting -= 1
         log.info("%s: %s started %s", row.id, connection.who, spec.name)
         missing = (f"\nIts copy is your last commit: {copy.uncommitted} uncommitted change(s) are not in it."
-                   if copy.uncommitted else "")
+                   if copy.uncommitted else
+                   "\nThe folder is not under git (or has no commit), so it works in a plain copy." if copy.plain else "")
         session.say(events.WORKER_STATUS, session=row.id, agent=spec.name, state="working", task=task,
                     branch=copy.branch, text=f"{spec.title} is on it: {row.title}{missing}")
 

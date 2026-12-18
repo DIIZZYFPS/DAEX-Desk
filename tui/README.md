@@ -4,14 +4,15 @@ A chat with the DAEX agent in the terminal, with Icarus falling beside it. Built
 [OpenTUI](https://github.com/sst/opentui) from the Icarus design draft (`Icarus/tui/app/`,
 ADR-0005). Team views, projects and approvals are left out for now.
 
-`daex` (the command at the repo root, installed by `./install.sh`) runs it from any folder, and
-`daex update` builds it, and `daex doctor --tests` runs these tests. By hand:
+`daex` (the command at the repo root, installed by `./install.sh`) runs it from any folder and
+opens the project or git checkout that folder is in, or else the folder itself; from your home
+folder, no project. `daex update` builds it, and `daex doctor --tests` runs these tests. By hand:
 
 ```sh
 bun install
 bun src/main.ts              # first run: setup. After that: a new session
 bun src/main.ts --continue   # go back to the latest session
-bun src/main.ts ../Icarus    # read another folder, this time only
+bun src/main.ts ../Icarus    # with another folder open
 bun run build                # dist/daex-tui, one binary with the map inside
 bun test                     # the engine, driven without a terminal
 ```

@@ -4,7 +4,7 @@ for, and a whole one in a real Portal, played by fake_acp.py.
     python -m unittest discover tests
 """
 
-import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -109,12 +109,51 @@ class WorktreeTest(unittest.TestCase):
         (self.root / "a.txt").write_text("one\n")
         (self.root / "sub/b.txt").write_text("two\n")
 
-    def test_a_folder_that_cannot_have_a_copy_says_why(self):
-        with self.assertRaisesRegex(worktree.WorktreeError, "not a git repository"):
-            worktree.create(self.root, "x-1")
+    def test_a_folder_without_git_is_copied_and_only_what_changed_comes_back(self):
+        (self.root / "node_modules").mkdir()
+        (self.root / "crlf.txt").write_bytes(b"a\r\nb\r\n")
+        (self.root / "old.txt").write_text("old\n")
+        copy = worktree.create(self.root, "x-1")
+        self.assertTrue(copy.plain)
+        self.assertFalse((self.root / ".git").exists())
+        self.assertFalse((copy.path / "node_modules").exists())
+        self.assertIsNone(worktree.changes(self.root, copy.path, copy.branch))
+        (copy.path / "a.txt").write_text("theirs\n")
+        (copy.path / "crlf.txt").write_bytes(b"a\r\nc\r\n")
+        (copy.path / "deep/er").mkdir(parents=True)
+        (copy.path / "deep/er/né w.txt").write_text("new\n")
+        (copy.path / "old.txt").unlink()
+        (self.root / "sub/b.txt").write_text("mine\n")  # another file: no matter
+        self.assertTrue(worktree.land(self.root, copy.path, copy.branch, "X")[0])
+        self.assertEqual((self.root / "a.txt").read_text(), "theirs\n")
+        self.assertEqual((self.root / "crlf.txt").read_bytes(), b"a\r\nc\r\n")
+        self.assertEqual((self.root / "deep/er/né w.txt").read_text(), "new\n")
+        self.assertFalse((self.root / "old.txt").exists())
+        self.assertEqual((self.root / "sub/b.txt").read_text(), "mine\n")
+        # more work on the same file, which the user has changed since: none of it lands
+        (copy.path / "a.txt").write_text("theirs again\n")
+        (copy.path / "c.txt").write_text("c\n")
+        (self.root / "a.txt").write_text("mine\n")
+        landed, why = worktree.land(self.root, copy.path, copy.branch, "X")
+        self.assertFalse(landed)
+        self.assertIn("a.txt changed in your folder", why)
+        self.assertEqual((self.root / "a.txt").read_text(), "mine\n")
+        self.assertFalse((self.root / "c.txt").exists())
+        self.assertEqual(worktree.remove(self.root, copy.path, copy.branch), str(copy.path))  # not lost
+        (self.root / "a.txt").write_text("theirs\n")
+        self.assertTrue(worktree.land(self.root, copy.path, copy.branch, "X")[0])
+        self.assertEqual(worktree.remove(self.root, copy.path, copy.branch), "")
+        self.assertFalse(copy.path.exists())
+
+    def test_a_repository_without_a_commit_and_a_folder_too_large(self):
         git(self.root, "init", "-q")
-        with self.assertRaisesRegex(worktree.WorktreeError, "no commit yet"):
-            worktree.create(self.root, "x-1")
+        copy = worktree.create(self.root, "x-1")
+        self.assertTrue(copy.plain)
+        self.assertEqual(git(self.root, "status", "--porcelain", "--", ".daex"), "")
+        (self.root / "big").write_bytes(b"0" * 1_100_000)
+        with self.assertRaisesRegex(worktree.WorktreeError, "workers.copyMB"):
+            worktree.create(self.root, "x-2", copy_mb=1)
+        self.assertFalse((self.root / ".daex/worktrees/x-2").exists())
 
     def test_work_lands_without_touching_what_is_not_committed(self):
         repository(self.root)
@@ -125,7 +164,7 @@ class WorktreeTest(unittest.TestCase):
         self.assertEqual(git(self.root, "status", "--porcelain"), "M a.txt")  # .daex is not seen
         (copy.path / "new.txt").write_text("new\n")
         worktree.commit(copy.path, "add new", "X")
-        self.assertEqual(worktree.changes(self.root, copy.branch)["files"], ["new.txt"])
+        self.assertEqual(worktree.changes(self.root, copy.path, copy.branch)["files"], ["new.txt"])
         git(self.root, "commit", "-q", "--allow-empty", "-m", "moved on")
         self.assertEqual(worktree.land(self.root, copy.path, copy.branch, "X")[0], True)
         self.assertEqual((self.root / "new.txt").read_text(), "new\n")
@@ -210,6 +249,16 @@ class WorkerTest(PortalBase):
         w.send("worker.land")
         self.assertEqual(w.until(of("worker.status"))["data"]["state"], "landed")
         self.assertEqual((self.root / "new.txt").read_text(), "made\n")
+
+    def test_a_folder_without_git_works_too(self):
+        shutil.rmtree(self.root / ".git")
+        w, said = self.worker("write new.txt")
+        self.assertIn("not under git", said["text"])
+        self.assertEqual(w.until(of("message.final"))["data"]["changes"]["files"], ["new.txt"])
+        w.send("worker.land")
+        self.assertEqual(w.until(of("worker.status"))["data"]["state"], "landed")
+        self.assertEqual((self.root / "new.txt").read_text(), "made\n")
+        self.assertFalse((self.root / ".git").exists())
 
     def test_what_it_asks_goes_to_the_user_and_modes_hold(self):
         w, _ = self.worker("ask-write a.txt")
