@@ -256,6 +256,20 @@ describe("sessions", () => {
     expect(h.text(h.step(0.3))).toContain("“fix the gate” has finished: Alt+S")
     expect(h.bells()).toBe(2)
   })
+  test("a report from an agent is a turn of his own: shown, waited for, and stopped like any", () => {
+    const h = open()
+    h.app.onAgent({ type: "report", from: [{ title: "Antigravity", name: "antigravity-1", done: true }, { title: "Codex", name: "codex-2", done: false }] })
+    const s = h.text(h.step(0.3))
+    expect(s).toContain("Antigravity is done (antigravity-1).")
+    expect(s).toContain("Codex could not finish (codex-2).")
+    expect(h.app.busy).toBe(true)
+    h.key("Escape")
+    expect(h.calls).toContain("stop")
+    h.app.onAgent({ type: "reply", text: "The gate is fixed.", done: true, reason: "answered", turns: 1, more: true })
+    expect(h.app.busy).toBe(true) // a question asked meanwhile is next
+    h.app.onAgent({ type: "reply", text: "Yes.", done: true, reason: "answered", turns: 1 })
+    expect(h.app.busy).toBe(false)
+  })
   test("/exit is not kept as a draft for the next window, and an unsent line is", () => {
     for (const [line, kept] of [["/exit", ""], ["/quit", ""], ["half a thought", "half a thought"]] as const) {
       const h = harness(CFG)

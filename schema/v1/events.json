@@ -302,6 +302,38 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "team.message"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/team_message"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "team.report"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/team_report"
+              }
+            }
+          }
         }
       ]
     },
@@ -596,27 +628,7 @@
           "description": "model calls made"
         },
         "changes": {
-          "type": "object",
-          "description": "a worker's changes so far that the project's branch does not have",
-          "required": [
-            "branch",
-            "stat",
-            "files"
-          ],
-          "properties": {
-            "branch": {
-              "type": "string"
-            },
-            "stat": {
-              "type": "string"
-            },
-            "files": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          }
+          "$ref": "#/$defs/changes"
         }
       }
     },
@@ -1370,6 +1382,132 @@
         },
         "text": {
           "type": "string"
+        }
+      }
+    },
+    "team_party": {
+      "type": "object",
+      "required": [
+        "name",
+        "session"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "user, icarus, or a worker's name"
+        },
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "changes": {
+      "type": "object",
+      "description": "a worker's changes so far that the project's branch does not have",
+      "required": [
+        "branch",
+        "stat",
+        "files"
+      ],
+      "properties": {
+        "branch": {
+          "type": "string"
+        },
+        "stat": {
+          "type": "string"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "team_message": {
+      "description": "Something said between agents on a project (ADR-0002 section 4), on the stream project:<folder>. Short: the sessions hold the rest. handoff: a task given; ask: more for a worker already started; done, blocked: how a turn of its ended.",
+      "type": "object",
+      "required": [
+        "kind",
+        "from",
+        "to",
+        "text"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "note",
+            "ask",
+            "reply",
+            "handoff",
+            "blocked",
+            "done"
+          ]
+        },
+        "from": {
+          "$ref": "#/$defs/team_party"
+        },
+        "to": {
+          "$ref": "#/$defs/team_party"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 800
+        },
+        "changes": {
+          "$ref": "#/$defs/changes"
+        }
+      }
+    },
+    "team_report": {
+      "description": "Workers that Icarus gave work to reported, and he is answering that now, as this turn. It ends as any turn does.",
+      "type": "object",
+      "required": [
+        "turn",
+        "messages"
+      ],
+      "properties": {
+        "turn": {
+          "type": "integer"
+        },
+        "messages": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "title",
+              "kind",
+              "text"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "session": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "done",
+                  "blocked"
+                ]
+              },
+              "text": {
+                "type": "string"
+              },
+              "changes": {
+                "$ref": "#/$defs/changes"
+              }
+            }
+          }
         }
       }
     }

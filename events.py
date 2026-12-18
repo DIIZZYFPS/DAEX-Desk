@@ -30,8 +30,13 @@ DEVICE_DECISION = "device.decision"  # DAEX addition: let a device connect (this
 SESSION_DELETE = "session.delete"  # DAEX addition: erase a session (this machine only)
 WORKER_START = "worker.start"  # DAEX addition: hand a task to another agent (agents.py)
 WORKER_LAND = "worker.land"  # DAEX addition: bring a worker's branch into the project's
+# Between the Portal and the process that answers; never taken from a client, nor sent to one.
+PORTAL_REQUEST = "portal.request"  # Icarus asks for something about workers (portal/team.py)
+PORTAL_REPLY = "portal.reply"
+TEAM_DELIVER = "team.deliver"  # reports from workers, which begin a turn
+INTERNAL = {PORTAL_REPLY, TEAM_DELIVER}
 # Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
-CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET}
+CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET, PORTAL_REPLY}
 CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW, PROJECT_OPEN,
                 DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND}
 
@@ -44,6 +49,8 @@ APPROVAL_REQUEST = "approval.request"  # and approval.decision, echoed with who 
 SESSION_PROJECT = "session.project"  # DAEX addition: the project open in the conversation changed
 SESSION_MODE = "session.mode"  # DAEX addition: the permission mode, and who changed it
 WORKER_STATUS = "worker.status"  # ADR-0003: a worker started, failed to, or its work landed
+TEAM_MESSAGE = "team.message"  # ADR-0003: said between agents, on the project's stream
+TEAM_REPORT = "team.report"  # DAEX addition: workers reported, and Icarus reads it as a turn
 DEVICE_REQUEST = "device.request"  # DAEX addition: an unknown device asked to connect
 
 ICARUS = {"kind": "icarus", "name": "Icarus"}
@@ -87,8 +94,9 @@ class ProtocolError(ValueError):
     pass
 
 
-def parse(line: str) -> dict:
-    """One client event from one line of JSON. Raises ProtocolError if it is not one."""
+def parse(line: str, internal: bool = False) -> dict:
+    """One client event from one line of JSON. Raises ProtocolError if it is not one.
+    `internal`: the line comes from the Portal itself, which may send the INTERNAL ones."""
     try:
         event = json.loads(line)
     except json.JSONDecodeError as exc:
@@ -97,7 +105,7 @@ def parse(line: str) -> dict:
         raise ProtocolError("an event is a JSON object")
     if event.get("v") != V:
         raise ProtocolError(f"unsupported version {event.get('v')!r}, expected {V}")
-    if event.get("type") not in CLIENT_TYPES:
+    if event.get("type") not in CLIENT_TYPES and not (internal and event.get("type") in INTERNAL):
         raise ProtocolError(f"unknown event type {event.get('type')!r}")
     if not isinstance(event.get("data"), dict):
         raise ProtocolError("data must be an object")

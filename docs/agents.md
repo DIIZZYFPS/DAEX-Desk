@@ -7,6 +7,32 @@ followed, steered and stopped the same way, and goes on when the window closes.
     Alt+S                                                             see what each is doing; Enter opens one
     /land                                                             in its session: bring its work into your branch
 
+## Letting Icarus hand it out
+
+Ask him ("have antigravity fix the failing test"), or let him decide: he is told to hand over
+coding work that is more than a small change. He still has his own write and run tools.
+
+| His tool | Does | Asks you |
+|---|---|---|
+| `delegate` | starts an agent on a task, in the open project | in "asks first" mode; refused in read only |
+| `workers` | says where they stand, or gives one's whole last reply | no |
+| `message_worker` | tells one more, after what it is doing | no; refused in read only |
+| `stop_worker` | stops one | no |
+| `land_worker` | brings its work into your project | always, with the diff, in auto mode too |
+
+He does not wait for them. When one finishes or fails, its report (cut to 800 characters) starts
+a turn of his own and he tells you what came of it. Reports that arrive while he is answering wait
+and come together. Agents you start with `/agent` are yours to follow: he is not told of those.
+One that waits for your approval shows as "needs you" in the sessions panel; only you can answer.
+
+`workers.chain` (6, ADR-0002's chain depth) is how many rounds of handing out and reading results
+he may go through before you say something; 0 is no limit. Reports that wait are lost if the
+Portal restarts; the agent's session keeps its answer.
+
+**The project channel.** Each task, follow-up and result is also logged as a short `team.message`
+event on the stream `project:<folder>`, apart from the sessions' own logs. Nothing shows it yet:
+it is there for the team chat.
+
 ## What can be run
 
 Any program that speaks the [Agent Client Protocol](https://agentclientprotocol.com) v1 (ACP).
@@ -29,7 +55,7 @@ The config changes these and adds others ([config.md](config.md)):
   "antigravity": {"model": "gemini-4-neon"},
   "mine": {"title": "Mine", "command": ["my-agent", "--acp"], "env": {"MY_KEY": "secret:my-key"}}
 },
-"workers": {"max": 3, "copyMB": 1000}
+"workers": {"max": 3, "chain": 6, "copyMB": 1000}
 ```
 
 `workers.max` is how many may work at once; 0 is no limit. 3 is ADR-0002's cautious start and
@@ -75,10 +101,13 @@ Starting, directing and landing need the `approve` permission on a paired device
                         └── agent_stdio.py (Icarus)
 
 `acp_worker.py` speaks the same events as `agent_stdio.py`, so clients need nothing new to follow
-one. `worker.start` and `worker.land` ask; `worker.status` answers. Each session's row keeps its
+one. `worker.start` and `worker.land` ask; `worker.status` answers. Icarus's tools ask the Portal
+(`portal/team.py`) with `portal.request` and get a `portal.reply`; `team.deliver` brings him
+reports. Those three stay between the Portal and his process: a client may not send them. Each session's row keeps its
 `agent`, `parent`, `role`, `worktree` and `branch`, for the team features of ADR-0002.
 
 ## Not yet
 
-- Icarus cannot hand out work himself, and is not told when an agent finishes.
-- The local model as a worker, agents talking to each other, and the team chat.
+- The local model as a worker, after which Icarus gives up his own write and run tools.
+- Limits on messages and spending (ADR-0002) beyond `workers.max` and `workers.chain`.
+- Agents talking to each other, and the team chat.

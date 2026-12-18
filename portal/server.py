@@ -37,10 +37,11 @@ import worktree
 
 from .auth import Caller, Gate, Refused, tailnet_addresses
 from .config import DEFAULT_PORT, REPO, Device, Settings, load_devices, local_token, save_devices, state_dir
-from .log import Log, title_of
+from .log import Log
 from .model import ModelProxy, describe
 from .pairing import Pairing
-from .sessions import Connection, Session, new_row, resolve_project
+from .sessions import Connection, Session, new_row
+from .team import Team
 
 log = logging.getLogger("portal")
 HELLO_TIMEOUT = 10.0
@@ -79,7 +80,7 @@ class Portal:
         self.code = code_version()  # the checkout it runs, so `daex doctor` can tell it is stale
         self._config_seen = _config_mtime()
         self._tasks: set[asyncio.Task] = set()  # held until done, or they could be collected
-        self._starting = 0  # workers being started, which count against the limit already
+        self.team = Team(self)
 
     # ---- HTTP, and the check before a WebSocket opens ----
     async def process_request(self, connection: ServerConnection, request):
@@ -360,76 +361,6 @@ class Portal:
         if not task.cancelled() and task.exception():
             log.error("a session's task failed", exc_info=task.exception())
 
-    # ---- workers: other agents, each in a session and a copy of the project of its own ----
-    def working(self) -> int:
-        return self._starting + sum(1 for s in self.sessions.values() if s.row.agent and s.pending)
-
-    async def start_worker(self, session: Session, connection: Connection, data: dict) -> None:
-        """Hand a task to another agent: a session of its own, told of in the one it came from."""
-        task = str(data.get("task") or "").strip()
-
-        def refuse(why: str) -> None:
-            connection.put(notice(events.WORKER_STATUS, {"session": None, "state": "failed", "text": why,
-                                                         "agent": str(data.get("agent") or "")}, session.stream))
-        cfg = daexconfig.load()
-        specs = agents.load(cfg)
-        spec = agents.find(data.get("agent"), specs)
-        if spec is None:
-            return refuse(f"There is no agent called {data.get('agent')}. There are: {', '.join(s.name for s in specs)}.")
-        if not spec.installed:
-            return refuse(f"{spec.title} is not installed here ({spec.command[0]})." + (f" {spec.install}" if spec.install else ""))
-        if not task:
-            return refuse(f"{spec.title} needs a task.")
-        try:
-            root = resolve_project(data["project"], connection.who == "local") if data.get("project") else session.row.root
-        except ValueError as exc:
-            return refuse(f"{str(exc)[:1].upper()}{str(exc)[1:]}.")
-        if not root:
-            return refuse("No project is open: /project opens the one it should work on.")
-        most = agents.limit(cfg)
-        if most and self.working() >= most:
-            return refuse(f"{most} agents are at work already, the most workers.max allows. "
-                          "Wait for one, or raise it: daex config set workers.max N (0: no limit).")
-        mode = data.get("mode") if data.get("mode") in ("read", "ask", "auto") else session.row.mode
-        copy = worker = None
-        self._starting += 1
-        try:
-            copy = await asyncio.to_thread(worktree.create, Path(root), f"{spec.name}-{events.new_id('w')[2:]}",
-                                           int(cfg["workers"].get("copyMB") or 0))
-            row = new_row(self.log, "worker", root, adopt=False, title=title_of(task), mode=mode, agent=spec.name,
-                          parent=session.row.parent if session.row.agent else session.row.id, role="worker",
-                          worktree=str(copy.path), branch=copy.branch)
-            worker = self.sessions[row.id] = Session(row, self.settings(), {}, self.log)
-            await worker.start()
-            worker.ask(task)
-        except (worktree.WorktreeError, RuntimeError, OSError) as exc:
-            if worker:
-                await self.delete_session(worker.row.id)
-            elif copy:
-                await asyncio.to_thread(worktree.remove, Path(root), copy.path, copy.branch)
-            log.info("%s was not started: %s", spec.name, exc)
-            return refuse(f"{str(exc)[:1].upper()}{str(exc)[1:]}.")
-        finally:
-            self._starting -= 1
-        log.info("%s: %s started %s", row.id, connection.who, spec.name)
-        missing = (f"\nIts copy is your last commit: {copy.uncommitted} uncommitted change(s) are not in it."
-                   if copy.uncommitted else
-                   "\nThe folder is not under git (or has no commit), so it works in a plain copy." if copy.plain else "")
-        session.say(events.WORKER_STATUS, session=row.id, agent=spec.name, state="working", task=task,
-                    branch=copy.branch, text=f"{spec.title} is on it: {row.title}{missing}")
-
-    async def land_worker(self, session: Session, connection: Connection) -> None:
-        row = session.row
-        said = {"session": row.id, "agent": row.agent, "state": "failed"}
-        if not row.agent or session.pending:
-            why = "It is still working: land it when it is done." if row.agent else "This is not an agent's session: there is nothing to land."
-            return connection.put(notice(events.WORKER_STATUS, {**said, "text": why}, session.stream))
-        try:
-            landed, text = await asyncio.to_thread(worktree.land, Path(row.root), Path(row.worktree), row.branch, row.agent)
-        except worktree.WorktreeError as exc:
-            landed, text = False, f"Not landed: {exc}."
-        session.say(events.WORKER_STATUS, **{**said, "state": "landed" if landed else "failed"}, text=text)
-
     async def receive(self, session: Session, connection: Connection, raw) -> None:
         try:
             event = events.parse(raw if isinstance(raw, str) else raw.decode())
@@ -454,9 +385,9 @@ class Portal:
             return self._later(self.delete_session(wanted))
         # These take a while (git, an agent starting): the connection goes on meanwhile.
         if event["type"] == events.WORKER_START:
-            return self._later(self.start_worker(session, connection, event["data"]))
+            return self._later(self.team.client_start(session, connection, event["data"]))
         if event["type"] == events.WORKER_LAND:
-            return self._later(self.land_worker(session, connection))
+            return self._later(self.team.client_land(session, connection))
         if session.row.agent and event["type"] == events.MESSAGE_USER and "approve" not in connection.may:
             return connection.put(refusal("protocol", f"{connection.who} may not direct an agent", session.stream))
         try:
@@ -503,7 +434,7 @@ class Portal:
         if session is not None:
             session.idle_since = None  # somebody is coming: not now
         if session is None:
-            session = self.sessions[row.id] = Session(row, settings, caps, self.log)
+            session = self.sessions[row.id] = Session(row, settings, caps, self.log, self.team)
             await session.start()
         elif _differs(session.settings, settings):
             await session.restart(settings)

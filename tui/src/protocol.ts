@@ -151,6 +151,8 @@ export function toAgentEvent(e: Envelope): Translated {
       return { event: { type: "mode", mode: d.mode, by: String(d.by ?? "local") } }
     case "worker.status":
       return { event: { type: "worker", session: d.session ?? null, state: (d as WorkerStatus).state, text: String(d.text ?? "") } }
+    case "team.report":
+      return { event: { type: "report", from: ((d.messages ?? []) as any[]).map((m) => ({ title: String(m.title), name: String(m.name), done: m.kind === "done" })) } }
     case "device.request": {
       const x = d as DeviceRequest
       return { event: { type: "device", node: x.node, login: x.login ?? null, address: x.address } }

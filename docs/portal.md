@@ -112,6 +112,7 @@ Every message is one JSON object per WebSocket text frame.
 | `error` | `turn, code, message` | With a `turn`, ends that turn: `stopped`, `model` (the model is unreachable), `internal`. Without one, a line you sent was refused (`protocol`, `unsupported`, or `conflict`: an approval already answered or no longer waiting). |
 | `approval.request` | `id, turn, tool, summary, detail, risk, project, expires` | The agent waits for a person. See below. |
 | `approval.decision` | `id, turn, decision, by, connection, always, reason?` | How a request ended: `approved`, `denied`, `expired`, `cancelled`. Close the prompt, whoever answered. |
+| `team.report` | `turn, messages` | Agents that Icarus gave work to reported, and he is answering that as `turn`, with nobody having asked. Each message has `name, title, kind` (`done` or `blocked`) and `text`. The turn ends as any does. |
 | `session.reset` | `conversation` | Someone started a new conversation. Clear the chat. |
 
 Questions queue: a second question waits for the turn before it. To stop a turn (it is

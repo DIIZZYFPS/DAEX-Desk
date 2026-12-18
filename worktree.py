@@ -199,6 +199,13 @@ def changes(project: Path, path: Path, branch: str) -> dict | None:
     return {"branch": branch, "stat": stat, "files": files.splitlines()[:200]}
 
 
+def diff(project: Path, path: Path, branch: str) -> str:
+    """What landing would bring in, to approve from."""
+    out = (_git(path, "diff", BASE, "HEAD") if _is_copy(path) else _git(project, "diff", f"HEAD...{branch}"))[1]
+    loose = len(_git(path, "status", "--porcelain")[1].splitlines())
+    return out + (f"\n(and {loose} file(s) it changed after its last reply)" if loose else "")
+
+
 def land(project: Path, path: Path, branch: str, agent: str) -> tuple[bool, str]:
     """Rebase the branch onto the one checked out in the project and fast-forward that to it.
     Uncommitted work in the project is never overwritten: git refuses, and it is said why."""

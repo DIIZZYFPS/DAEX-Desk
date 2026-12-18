@@ -32,9 +32,10 @@ export type AgentEvent =
   | { type: "infer" }
   | { type: "step"; name: string; args: string; phrase: string; output: string; chars: number }
   | { type: "context"; tokens: number; budget: number; high: number; trims: number; usage?: Usage }
-  | { type: "reply"; text: string; done: boolean; reason: string; turns: number }
-  | { type: "error"; message: string }
-  | { type: "stopped" }
+  | { type: "reply"; text: string; done: boolean; reason: string; turns: number; more?: boolean } // more: another question is still being answered
+  | { type: "error"; message: string; more?: boolean }
+  | { type: "stopped"; more?: boolean }
+  | { type: "report"; from: { title: string; name: string; done: boolean }[] } // agents he gave work to reported, and he is reading it
   | { type: "reset" }
   | { type: "approval"; id: string; tool: string; summary: string; detail: string; risk: string; expires: string } // it waits for you
   | { type: "decided"; id: string; decision: string; by: string; always: boolean } // how a request ended, wherever it was answered
@@ -883,17 +884,23 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         // overexposure: peaks just before the history is trimmed, clears after
         art.want.burn = ss(0.5, 1, ev.tokens / (ev.budget * ev.high))
         break
+      case "report":
+        started = true
+        if (!replaying) busy = true
+        askedAt = env.now()
+        for (const a of ev.from) chat.add({ k: "sys", who: "ICARUS", text: a.done ? `${a.title} is done (${a.name}).` : `${a.title} could not finish (${a.name}).` })
+        break
       case "reply":
-        busy = false
+        busy = !!ev.more
         chat.add({ k: "say", who: "ICARUS", text: ev.text || "(nothing)", done: ev.done, reason: ev.reason, secs: askedAt ? (env.now() - askedAt) / 1000 : undefined })
         if (!replaying) voiceUntil = art.t + clamp(ev.text.split(/\s+/).length * 0.12, 1.2, 6)
         break
       case "error":
-        busy = false
+        busy = !!ev.more
         chat.add({ k: "sys", who: "ICARUS", text: ev.message.includes("unreachable") ? TOKENS.words.model_unreachable.replace("{message}", ev.message) : ev.message })
         break
       case "stopped":
-        busy = false
+        busy = !!ev.more
         chat.add({ k: "sys", who: "ICARUS", text: TOKENS.words.stopped })
         break
       case "approval":

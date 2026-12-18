@@ -90,7 +90,8 @@ wrote before) is read as version 2 and rewritten as it on the next save, or with
   steps per question, `hands` what it may do (`read`, `write`, `run`; the last two ask first),
   `temperature` (not sent to Claude, which thinks), `compaction` (`extractive` or `model`).
 - **agents**, **workers**: the other coding agents work can be handed to, and how many may work
-  at once (`workers.max`, 0: no limit). None need an entry to start with: [agents.md](agents.md).
+  at once (`workers.max`, 0: no limit); `workers.chain` is how many rounds of work Icarus may
+  hand out before you say something (0: no limit). None need an entry to start with: [agents.md](agents.md).
 - **portal**: its port (the model it lends is on the next one); `lendModel` says which main
   model paired devices may use: `local` (only one on this machine or network), `any` (a hosted
   one too, on your key and bill) or `off`; `localOnly` listens on this machine only.

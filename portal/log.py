@@ -169,6 +169,11 @@ class Log:
             self.db.execute("DELETE FROM events WHERE stream = ? AND id <= ?", (stream, event["id"] - KEEP))
         return event
 
+    def latest(self, stream: str, types: tuple[str, ...]) -> dict | None:
+        found = self.db.execute(f"SELECT body FROM events WHERE stream = ? AND type IN ({','.join('?' * len(types))}) "
+                                "ORDER BY id DESC LIMIT 1", (stream, *types)).fetchone()
+        return json.loads(found[0]) if found else None
+
     def since(self, stream: str, after: int) -> list[dict]:
         rows = self.db.execute("SELECT body FROM events WHERE stream = ? AND id > ? ORDER BY id",
                                (stream, after))

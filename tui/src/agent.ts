@@ -230,6 +230,11 @@ export class AgentConnector {
       } else this.onEvent({ type: "asked", text: String(d.text ?? "") })
       return
     }
+    if (e.type === "team.report") { // he answers it by himself: waited for, and stopped, as a question from here
+      this.mine.add(d.turn)
+      this.current ??= d.turn
+      this.busy = true
+    }
     const t = toAgentEvent(e)
     if ("fatal" in t) return void this.note(t.fatal)
     if ("ignored" in t) return void (e.type === "error" && this.note(t.ignored))
@@ -237,7 +242,7 @@ export class AgentConnector {
       this.busy = this.mine.size > 0
       if (this.current === d.turn) this.current = this.mine.values().next().value ?? null
     }
-    this.onEvent(t.event)
+    this.onEvent(t.ends && this.busy ? ({ ...t.event, more: true } as AgentEvent) : t.event)
   }
 
   private note(line: string) {

@@ -42,7 +42,7 @@ class Connection:
 
 
 class Session:
-    def __init__(self, row: SessionRow, settings: Settings, caps: dict, log_: Log):
+    def __init__(self, row: SessionRow, settings: Settings, caps: dict, log_: Log, team=None):
         self.row = row
         self.settings = settings
         self.caps = caps  # chosen once, by the hello that started it: picks the prompt fragment
@@ -58,6 +58,12 @@ class Session:
         self._lock = asyncio.Lock()
         self.stale = False  # the settings changed during a turn: restart once it is over
         self.idle_since: float | None = None  # nobody follows it and nothing is running (Portal.rest_idle)
+        self.team = team  # team.Team: what Icarus asks for, and what becomes of a turn
+        self.inbox: list[dict] = []  # reports from workers, until Icarus is free
+        self.delivering = False  # some are on their way to him
+        self.report_depth = 0  # theirs, until their turn has a number
+        self.depths: dict[int, int] = {}  # his turns that reports began: rounds since the user's question
+        self.reports: dict[int, int] = {}  # a worker's turns that he asked for, likewise
         self.last_turn = 0  # turns go on being numbered from here when the worker restarts
 
     # ---- the worker ----
@@ -97,11 +103,20 @@ class Session:
                 *(["--root", row.root] if row.root else []),  # none: no project open
                 # The models, their keys and the embedder come from the config, read by the agent.
                 "--budget", str(s.budget), "--max-turns", str(s.max_turns), "--memory", row.memory,
-                "--store", str(state_dir() / "memory.db"), "--hands", ",".join(s.hands)]
+                "--store", str(state_dir() / "memory.db"), "--hands", ",".join(s.hands), "--team"]
 
-    def ask(self, text: str) -> None:
-        """A question from the Portal itself: the task a worker was started for."""
-        self._write({"type": events.MESSAGE_USER, "data": {"text": text}})
+    def ask(self, text: str, ref: str | None = None) -> None:
+        """A question from the Portal itself: a worker's task."""
+        self._write({"type": events.MESSAGE_USER, "data": {"text": text, "ref": ref}})
+
+    def stop_turn(self) -> None:
+        self._write({"type": events.TURN_CONTROL, "data": {"action": "stop"}})
+
+    def reply(self, request_id, text: str) -> None:
+        self._write({"type": events.PORTAL_REPLY, "data": {"id": request_id, "text": text}})
+
+    def deliver(self, messages: list[dict]) -> None:
+        self._write({"type": events.TEAM_DELIVER, "data": {"messages": messages}})
 
     def say(self, kind: str, **data) -> None:
         """An event of the Portal's own, on this session's record."""
@@ -114,7 +129,7 @@ class Session:
         self.settings = settings
         if not self.running or self.row.agent:  # another agent has settings of its own
             return
-        if self.pending:
+        if self.pending or self.delivering:
             self.stale = True
             return
         self.stale = False
@@ -123,7 +138,7 @@ class Session:
 
     @property
     def idle(self) -> bool:
-        return not self.connections and not self.pending
+        return not self.connections and not self.pending and not self.inbox and not self.delivering
 
     async def rest(self) -> None:
         """End the worker of a session nobody follows. The session stays, and the next client
@@ -172,6 +187,10 @@ class Session:
                 self._ready.set_result(True)
                 continue
             data = event.get("data", {})
+            if event.get("type") == events.PORTAL_REQUEST:  # between him and the Portal: no client sees it
+                if self.team:
+                    asyncio.get_running_loop().create_task(self.team.request(self, data))
+                continue
             if event.get("type") == events.ERROR and data.get("code") == "fatal":
                 if self._ready and not self._ready.done():
                     self._ready.set_exception(RuntimeError(data.get("message", "the agent failed")))
@@ -184,6 +203,7 @@ class Session:
             ready.set_exception(RuntimeError(f"the agent exited with {code}"))
         if self._proc is not None and self._proc is not proc:
             return  # what is pending now is the next worker's
+        self.delivering = False
         for turn in sorted(self.pending):
             self.publish(_error(self, turn, "internal", "the agent stopped while answering"))
         for request in self.log.pending_approvals(self.row.id):  # nobody can act on them now
@@ -202,18 +222,25 @@ class Session:
         kind = event.get("type")
         if kind == events.STATUS and data.get("kind") != "context":
             self.doing = str(data.get("text") or "")
-        if kind == events.MESSAGE_USER:
+        if kind in (events.MESSAGE_USER, events.TEAM_REPORT):
             self.pending.add(data.get("turn"))
             if isinstance(data.get("turn"), int):
                 self.last_turn = max(self.last_turn, data["turn"])
+        if kind == events.TEAM_REPORT:
+            self.delivering = False
+            self.depths[data["turn"]] = self.report_depth
+        if kind == events.MESSAGE_USER:
+            ref = data.get("ref")  # only the Portal asks without a connection
+            if data.get("connection") is None and isinstance(ref, str) and ref.startswith("icarus:"):
+                self.reports[data["turn"]] = int(ref.removeprefix("icarus:"))
             if not self.row.title:
                 self.row.title = title_of(data.get("text", ""))
                 self.log.set_title(self.row.id, self.row.title)
         elif kind in (events.MESSAGE_FINAL, events.ERROR) and data.get("turn") is not None:
             self.pending.discard(data.get("turn"))
             self.doing = ""
-            if self.stale and not self.pending:
-                asyncio.get_running_loop().create_task(self.restart(self.settings))
+            if not self.pending:
+                asyncio.get_running_loop().create_task(self._free())
         if kind == events.ERROR and data.get("turn") is None:
             # Not part of any turn (a line the worker refused): for the moment, not the record.
             return self.broadcast({**self._envelope(event), "id": 0})
@@ -234,6 +261,15 @@ class Session:
         elif kind == events.APPROVAL_DECISION:
             self.log.decide_approval(data)
         self.broadcast(logged)
+        if self.team and kind in (events.MESSAGE_FINAL, events.ERROR):
+            self.team.ended(self, logged)
+
+    async def _free(self) -> None:
+        """No question is left: changed settings take hold, then reports that waited are read."""
+        if self.stale and not self.pending:
+            await self.restart(self.settings)
+        if self.team:
+            await self.team.deliver(self)
 
     def _envelope(self, event: dict) -> dict:
         return {**event, "stream": self.stream,

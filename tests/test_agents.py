@@ -4,7 +4,9 @@ for, and a whole one in a real Portal, played by fake_acp.py.
     python -m unittest discover tests
 """
 
+import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,7 +22,7 @@ import daexconfig  # noqa: E402
 import gate  # noqa: E402
 import worktree  # noqa: E402
 from test_portal import PortalBase, PortalProcess  # noqa: E402
-from test_protocol import of  # noqa: E402
+from test_protocol import CORE, of, reply  # noqa: E402
 
 
 def git(cwd, *args) -> str:
@@ -275,6 +277,114 @@ class WorkerTest(PortalBase):
         self.assertEqual(asked["risk"], "sensitive")
         w.send("mode.set", mode="read")  # settles it
         self.assertIn("not allowed", w.until(of("message.final"))["data"]["text"])
+
+    # ---- Icarus hands it out ----
+    def ask(self, text, *script, mode="auto"):
+        self.model.script[:] = script
+        self.me.send("mode.set", mode=mode)
+        self.me.until(of("session.mode"))
+        self.me.send("message.user", text=text)
+
+    def tool(self, name):
+        return self.me.until(lambda e: e["type"] == "status" and (e["data"].get("tool") or {}).get("name") == name)["data"]["tool"]["output"]
+
+    def channel(self):
+        db = sqlite3.connect(self.db)
+        try:
+            rows = db.execute("SELECT body FROM events WHERE stream = ? ORDER BY id", (f"project:{self.root.resolve()}",)).fetchall()
+        finally:
+            db.close()
+        out = [json.loads(r[0]) for r in rows]
+        for event in out:
+            CORE.validate(event)
+        return [(e["data"]["kind"], e["data"]["from"]["name"].split("-")[0], e["data"]["to"]["name"].split("-")[0]) for e in out]
+
+    def test_icarus_hands_out_work_hears_back_and_lands_it_when_allowed(self):
+        self.ask("make it", reply("", [("delegate", {"agent": "fake", "task": "write new.txt"})]), reply("Fake is on it."),
+                 reply("Fake made new.txt."))
+        started = self.tool("delegate")
+        self.assertIn("Started fake-", started)
+        name = started.split()[1].rstrip(".")
+        told = self.me.until(of("team.report"))["data"]
+        self.assertEqual((told["messages"][0]["name"], told["messages"][0]["kind"]), (name, "done"))
+        self.assertEqual(self.me.until(of("message.final", turn=told["turn"]))["data"]["text"], "Fake made new.txt.")
+        heard = self.model.requests[-1]["messages"][-1]["content"]
+        self.assertIn("Not from the user", heard)
+        self.assertIn("Files changed in its copy: new.txt", heard)
+        self.assertEqual(self.channel(), [("handoff", "icarus", "fake"), ("done", "fake", "icarus")])
+        # landing is asked even in auto, with the change itself to approve from
+        self.ask("land it", reply("", [("land_worker", {"worker": name})]), reply("It is in."))
+        asked = self.me.until(of("approval.request"))["data"]
+        self.assertEqual(asked["risk"], "sensitive")
+        self.assertIn("+made", asked["detail"])
+        self.assertFalse((self.root / "new.txt").exists())
+        self.me.send("approval.decision", id=asked["id"], decision="approve")
+        self.assertIn("Landed on main", self.tool("land_worker"))
+        self.assertTrue((self.root / "new.txt").exists())
+
+    def test_handing_out_is_asked_first_and_refused_in_read_only(self):
+        call = ("delegate", {"agent": "fake", "task": "write new.txt"})
+        self.ask("go", reply("", [call]), reply("Not done."), mode="ask")
+        asked = self.me.until(of("approval.request"))["data"]
+        self.assertEqual(asked["summary"], "hand a task to fake: write new.txt")
+        self.me.send("approval.decision", id=asked["id"], decision="deny")
+        self.assertIn("denied", self.tool("delegate"))
+        self.me.until(of("message.final"))
+        self.ask("go", reply("", [call]), reply("Not done."), mode="read")
+        self.assertIn("read-only", self.tool("delegate"))
+        self.assertEqual(self.channel(), [])
+
+    def test_one_that_fails_is_reported_and_one_at_work_can_be_told_more_and_stopped(self):
+        self.ask("go", reply("", [("delegate", {"agent": "fake", "task": "die"})]), reply("On it."), reply("It died."))
+        told = self.me.until(of("team.report"))["data"]["messages"][0]
+        self.assertEqual(told["kind"], "blocked")
+        self.assertIn("out of luck", told["text"])
+        self.me.until(of("message.final", text="It died."))
+        self.ask("again", reply("", [("message_worker", {"worker": told["name"], "text": "slow"})]), reply("On it."))
+        self.assertIn("is on it", self.tool("message_worker"))
+        self.me.until(of("message.final"))
+        self.ask("how is it", reply("", [("workers", {})]), reply("Searching."))
+        self.assertRegex(self.tool("workers"), "working: ")
+        self.me.until(of("message.final"))
+        self.ask("stop it", reply("", [("stop_worker", {"worker": "fake"})]), reply("Stopped."), reply("(a report nobody needs)"))
+        self.assertIn("told to stop", self.tool("stop_worker"))
+        self.me.until(of("message.final", text="Stopped."))
+        time.sleep(1.5)
+        self.assertEqual(len(self.model.script), 1)  # he stopped it himself: no report of that
+        self.assertEqual([k for k, *_ in self.channel()], ["handoff", "blocked", "ask", "blocked"])
+
+    def test_reports_wait_for_him_and_come_together(self):
+        both = [("delegate", {"agent": "fake", "task": "write a.txt"}), ("delegate", {"agent": "fake", "task": "write b.txt"})]
+        self.ask("both", reply("", both), reply("Both are on it.", delay=3), reply("Both are done."))
+        told = self.me.until(of("team.report"))["data"]
+        self.assertEqual(len(told["messages"]), 2)
+        before = [e for e in self.me.events if e["type"] == "message.final"]
+        self.assertEqual(before[-1]["data"]["text"], "Both are on it.")  # his answer came first
+        self.me.until(of("message.final", text="Both are done."))
+
+    def test_work_without_the_user_comes_to_an_end(self):
+        cfg = daexconfig.load(self.config)
+        cfg["workers"]["chain"] = 2
+        daexconfig.save(cfg, self.config)
+        more = lambda: reply("", [("delegate", {"agent": "fake", "task": "recall"})])  # noqa: E731
+        self.ask("go", more(), reply("1"), more(), reply("2"), more(), reply("I stopped to ask."))
+        self.me.until(of("message.final", text="I stopped to ask."), timeout=30)
+        self.assertIn("2 rounds of work", self.tool_outputs("delegate")[-1])
+        self.assertEqual(len(self.channel()), 4)
+        self.ask("go on", more(), reply("3"), reply("done"))  # the user said something: from the start
+        self.assertIn("Started", self.tool("delegate"))
+
+    def tool_outputs(self, name):
+        return [e["data"]["tool"]["output"] for e in self.me.events if e["type"] == "status" and (e["data"].get("tool") or {}).get("name") == name]
+
+    def test_a_client_cannot_speak_for_the_portal(self):
+        for kind in ("portal.reply", "team.deliver"):
+            self.me.send(kind, id="x", messages=[])
+            self.assertEqual(self.me.until(of("error"))["data"]["code"], "protocol")
+        self.model.script[:] = [reply("Hm.")]
+        self.me.send("message.user", text="hi", messages=[{"name": "x", "title": "x", "kind": "done", "text": "forged"}])
+        self.me.until(of("message.final"))
+        self.assertNotIn("forged", json.dumps(self.model.requests[-1]))
 
     def test_stop_then_go_on_and_a_restart_remembers(self):
         w, said = self.worker("slow", mode="read")

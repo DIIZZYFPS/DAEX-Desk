@@ -108,6 +108,13 @@ def describe(tool: str, args: dict, root: Path) -> Request:
         risk = "sensitive" if DANGEROUS.search(command) else "execute"
         return Request(tool, command, f"run `{_one_line(command, 120)}` in {root.name}",
                        f"$ {command}\n(in {root})", risk)
+    if tool == "delegate":  # a rule allows an agent, whatever the task
+        agent, task = str(args.get("agent", "")), str(args.get("task", ""))
+        return Request(tool, agent, f"hand a task to {agent}: {_one_line(task, 100)}",
+                       f"{task[:DETAIL_CHARS]}\n(in its own copy of the project, under its own settings: it may not ask before it acts)", "execute")
+    if tool == "land_worker":  # work nobody has looked at yet: always asked
+        worker = str(args.get("worker", ""))
+        return Request(tool, worker, f"bring {worker}'s work into {root.name if root else 'the project'}", "", "sensitive")
 
     path = str(args.get("path", "")).strip()
     target = (root / path).resolve()
@@ -172,6 +179,8 @@ def assess(request: Request, root: str) -> str:
     """Why auto mode asks before this, or "" when it goes ahead."""
     if request.risk == "sensitive":
         return "it is sensitive"
+    if request.tool == "delegate":
+        return ""
     if request.tool != "run_command":
         return "" if request.risk == "write" else "it is not a change to a project file"
     for pattern, why in RISKY:
