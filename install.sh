@@ -49,3 +49,4 @@ else
   say "Done. Open a new shell (or add ~/.local/bin to your PATH), then run: daex"
   say "Until then: $here/bin/daex"
 fi
+say "To hand work to Claude Code, Codex and the like: daex agent list (or pick one in setup)"

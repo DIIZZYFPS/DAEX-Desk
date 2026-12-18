@@ -56,9 +56,25 @@ The others are any program that speaks the [Agent Client Protocol](https://agent
 | `daex` (`local`) | a model in the config, and changing files or running commands allowed in setup | yes: whole tasks, with a local Qwen4 35B |
 | `antigravity` (`agy`) | `agy` 1.5 or newer | yes: whole tasks |
 | `opencode` | `opencode` | starts; no task given yet |
-| `claude` | `npm i -g @agentclientprotocol/claude-agent-acp` (uses the Claude Code you have) | no |
-| `codex` | `npm i -g @agentclientprotocol/codex-acp` | no |
+| `claude` | `daex agent add claude`, and Claude Code signed in | yes: small tasks, asking first and read only |
+| `codex` | `daex agent add codex`, and `codex login` | its adapter with a local model in place of OpenAI's: every mode. Not yet on a ChatGPT plan |
 | `gemini` | `gemini`; Google no longer serves it to personal accounts: use `antigravity` | refused by Google |
+
+**Setting one up.** Setup and `/settings` › "work goes to" list them: Space picks one, and installs
+its adapter if it needs one. From a shell:
+
+    daex agent list              which there are, and what each needs
+    daex agent add claude        install an adapter (again: bring it to the version DAEX was tried with)
+    daex agent check claude      start it and see that it is signed in; its model is asked nothing
+    daex agent remove claude     take the adapter away; the agent and its sign-in stay
+
+Claude Code and Codex do not speak ACP themselves: an adapter from npm does it for them, about 400 MB
+each, as it carries a copy of the agent. It needs Node.js 22 or newer, and goes into a folder of
+DAEX's own (`~/.local/share/daex/agents`), never among your global packages. Your own Claude Code
+is used if it is 2.1.327 or newer. `daex update` brings adapters to the versions DAEX was tried with.
+
+Signing in is yours to do, with the agent's own command. `daex agent check` opens a real session to
+find out, as an agent can say "logged in" of a sign-in that has ended.
 
 The others run unmodified, under their own sign-in and plan. DAEX does not read their credentials.
 
@@ -104,7 +120,18 @@ For `daex`, the session's mode (read only, asks first, auto) and your approval r
 change and command, and setup's "What may it do?" is the limit. For the others they decide what the agent
 **asks leave for**. What it does not ask, DAEX cannot refuse: an agent whose own settings allow
 everything (Antigravity's `toolPermission: always-proceed`, for one) acts in any mode. The
-session says so when it happens. The copy keeps its edits out of your checkout as long as it stays
+session says so when it happens. Some also let harmless commands through by rules of their own.
+
+Claude Code and Codex start in modes where they judge for themselves what needs asking, so DAEX
+sets theirs (`modes` in the config changes it):
+
+| Here | Claude Code | Codex |
+|---|---|---|
+| read only | plan: its plan is the answer | read-only |
+| asks first | default: asks before changes | read-only: asks before changes |
+| auto | default: DAEX answers what is harmless, and asks you the rest | workspace-write: free in its copy, sandboxed, asks beyond it |
+
+The copy keeps its edits out of your checkout as long as it stays
 in its folder; it is not a sandbox. For a real limit, use the agent's own settings or its sandbox,
 such as `"command": ["agy", "acp", "--sandbox"]`.
 

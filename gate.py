@@ -93,7 +93,7 @@ class Request:
 def diff(path: str, old: str, new: str) -> str:
     lines = difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                  f"a/{path}", f"b/{path}", n=2)
-    text = "".join(lines)
+    text = "".join(line if line.endswith("\n") else line + "\n" for line in lines)  # a file may end without one
     return text if len(text) <= DETAIL_CHARS else text[:DETAIL_CHARS] + "\n… (diff cut here)"
 
 
@@ -140,6 +140,18 @@ def describe(tool: str, args: dict, root: Path) -> Request:
     return Request(tool, rel, summary, detail, "sensitive" if _sensitive_path(rel) else "write")
 
 
+def _unwrapped(command: str) -> str:
+    """The command in `bash -lc "command"`, as some agents send each one: rules and auto mode go by
+    what is run, not by the shell that runs it. Anything but exactly that shape is left as it is."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if len(words) == 3 and re.fullmatch(r"(?:/(?:usr/)?bin/)?(?:ba|z|da)?sh", words[0]) and words[1] in ("-c", "-lc"):
+        return words[2]
+    return command
+
+
 def describe_agent(call: dict, root: Path) -> Request | None:
     """What another agent (agents.py) asks leave for: an ACP tool call, made in its folder `root`.
     None when it only reads there. What cannot be told from the call is sensitive: it always asks."""
@@ -151,7 +163,7 @@ def describe_agent(call: dict, root: Path) -> Request | None:
         if isinstance(command, list):
             command = shlex.join(str(c) for c in command)
         if isinstance(command, str):
-            return describe("run_command", {"command": command}, root)
+            return describe("run_command", {"command": _unwrapped(command)}, root)
     diffs = [c for c in parts if c.get("type") == "diff" and c.get("path")]
     paths = [str(p["path"]) for p in [*(call.get("locations") or []), *diffs] if isinstance(p, dict) and p.get("path")]
     rels, inside = [], bool(paths)

@@ -185,6 +185,14 @@ const app = createApp(
         }
       },
       tilde,
+      agents: {
+        list: () => daexLines(["agent", "list", "--json"]).then((r) => r.at(-1)?.agents ?? []).finally(() => wake()),
+        check: async (name, add) => {
+          const r = (await daexLines(["agent", add ? "add" : "check", name, "--json"], add ? 1_800_000 : 90_000)).at(-1)
+          wake()
+          return { ok: !!r?.ok, text: r?.text ?? r?.problem ?? "it did not answer" }
+        },
+      },
       hasKey: (ref) => hasSecret(ref),
       config: {
         read: async () => {
@@ -302,7 +310,7 @@ async function daexLines(args: string[], ms = 30_000): Promise<any[]> {
       return []
     }
   })
-  return lines.length ? lines : [{ ok: false, problem: "no answer from daex login" }]
+  return lines.length ? lines : [{ ok: false, problem: `no answer from daex ${args[0]}` }]
 }
 
 // ---------- drawing ----------

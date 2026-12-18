@@ -2,6 +2,7 @@
 
     write FILE      edits it without asking        ask-write FILE   asks first
     run COMMAND     asks to run it (to the end)    slow             works until it is cancelled
+    plan            offers a plan to carry out, and ends its turn if that is refused
     die             its process ends               recall           says how many prompts it has had
 """
 
@@ -36,7 +37,7 @@ def leave(tool) -> bool:
     number += 1
     done = waiting[number] = [threading.Event(), None]
     send(id=number, method="session/request_permission", params={"sessionId": "f1", "toolCall": tool, "options": [
-        {"optionId": "y", "kind": "allow_once", "name": "Yes"}, {"optionId": "a", "kind": "allow_always", "name": "Always"},
+        {"optionId": "y", "kind": "allow_once", "name": "Yes"}, {"optionId": "y2", "kind": "allow_once", "name": "Yes, and more"}, {"optionId": "a", "kind": "allow_always", "name": "Always"},
         {"optionId": "n", "kind": "reject_once", "name": "No"}]})
     done[0].wait(20)
     return (done[1] or {}).get("outcome", {}).get("optionId") == "y"
@@ -74,6 +75,9 @@ def prompt(id_, text):
             update(sessionUpdate="tool_call", **call("slow", "search", "a long search"))
             cancelled.wait(30)
             return send(id=id_, result={"stopReason": "cancelled"})
+        elif word == "plan":
+            if not leave(call(f"c{i}", "switch_mode", "Approve Plan", raw={"plan": "# Change one line"})):
+                return send(id=id_, result={"stopReason": "cancelled"})
         elif word == "die":
             print("out of luck", file=sys.stderr, flush=True)
             os._exit(3)
@@ -95,6 +99,8 @@ for line in sys.stdin:
     elif method == "initialize":
         print("a banner, which is not JSON", flush=True)
         send(id=m["id"], result={"protocolVersion": 1, "agentCapabilities": {"loadSession": True}})
+    elif method == "session/new" and "--signed-out" in sys.argv:
+        send(id=m["id"], error={"code": -32000, "message": "Authentication required"})
     elif method == "session/new":
         cwd = params["cwd"]
         send(id=m["id"], result={"sessionId": "f1", "modes": modes})

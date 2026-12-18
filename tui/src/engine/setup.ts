@@ -26,6 +26,7 @@ export interface Config {
   root: string // the one folder the agent may read
   budget: number
   maxTurns: number
+  prefer?: string // who gets the work Icarus hands out (agents.py); none: as the config has it
   hands: string[] // read, and write and run if given: those ask before each change (gate.py)
   look: Look
 }
@@ -44,7 +45,24 @@ export interface Machine {
   keys?: Record<string, boolean> // which providers' key variables are set (never their values)
 }
 
+/** an agent Icarus can hand work to (daex agent list) */
+export interface Worker {
+  name: string
+  title: string
+  ready: boolean // can be started; whether it is signed in shows when it is
+  missing: string // why not, and what to do
+  builtin: boolean // DAEX itself, on your own model
+  add: boolean // DAEX can install what it needs
+  size: string // what that takes on disk
+  prefer: boolean
+}
+
 export interface SetupHost {
+  agents?: {
+    list(): Promise<Worker[]>
+    /** start it and see that it is signed in; with `add`, install its adapter first */
+    check(name: string, add: boolean): Promise<{ ok: boolean; text: string }>
+  }
   machine(): Machine | null
   check(i: number, cfg: Config): Promise<{ ok: boolean; text?: string; detail?: string }>
   /** the absolute folder a typed path names, or null if it is not one */
@@ -102,14 +120,17 @@ const STEP = [
   { id: "you", ask: "What should you be called?", note: "", part: "legs", focus: ["FOOT_R", "FOOT_L"] },
   { id: "mind", ask: "What should it think with?", note: "A server on this machine, or a hosted model. You can change this any time.", part: "head", focus: ["HEAD"] },
   { id: "hands", ask: "What may it do?", note: "Space gives or takes a hand. Changing files and running commands ask you first, here or on the phone; Shift+Tab switches that.", part: "arms", focus: ["HAND_L", "HAND_R"] },
+  { id: "team", ask: "Who should do the work?", note: "Icarus hands changes and commands to them and tells you what came of it. The others run under their own sign-in and plan.", part: null, focus: ["HAND_L", "HAND_R"] },
   { id: "limits", ask: "How much may it take on at once?", note: "Past this it forgets old tool output first. He brightens as it fills.", part: "torso", focus: ["main"] },
   { id: "work", ask: "What may it see?", note: "It reads only the folder you pick. Nothing is opened until you pick it.", part: "wings", focus: ["WING_SHEAR_L", "WING_SHEAR_R"] },
   { id: "look", ask: "How should it look?", note: "", part: "feathers", focus: ["main"] },
   { id: "check", ask: "Ready to start.", note: "Nothing has been written yet.", part: null, focus: ["main"] },
 ] as const
 type StepId = (typeof STEP)[number]["id"]
-const SHORT: Partial<Record<StepId, string>> = { you: "you", mind: "thinks with", hands: "may", limits: "limits", work: "can see", look: "look" }
+const SHORT: Partial<Record<StepId, string>> = { you: "you", mind: "thinks with", hands: "may", team: "work goes to", limits: "limits", work: "can see", look: "look" }
 const PARTS = ["contour", "legs", "head", "arms", "torso", "wings", "feathers"]
+
+const LAST = STEP.length - 2 // the last page with something to choose: the menu shows 1 to it, then config
 
 type Row = [left: string, right: string, state: "on" | "off" | "yes" | "not" | "no" | "turn"]
 
@@ -137,6 +158,7 @@ export class Setup {
   ) {
     this.settings = settings
     this.at = now
+    this.listWorkers()
     if (settings) this.i = -1
     else {
       art.partial = { parts: Object.fromEntries(PARTS.map((k) => [k, 0])), focus: null, name: "UNKNOWN" }
@@ -146,6 +168,58 @@ export class Setup {
       art.resetBoxes()
       this.enter(0, now)
     }
+  }
+
+  /** the agents, once asked for; the one being started or installed */
+  private workers: Worker[] | null = null
+  private trying: { name: string; add: boolean } | null = null
+  private known: Record<string, string> = {} // what came of trying one
+
+  private listWorkers() {
+    this.host.agents?.list().then(
+      (w) => {
+        const first = !this.workers
+        this.workers = w
+        if (first && this.step?.id === "team") this.sel = Math.max(0, w.findIndex((q) => this.chosen(q)))
+      },
+      (e) => {
+        this.workers = []
+        this.msg = String(e?.message ?? e)
+      },
+    )
+  }
+  /** DAEX's own worker has the hands given on the page before, saved or not */
+  private able = (w: Worker) => (w.builtin ? this.cfg.hands.length > 1 : w.ready)
+  private chosen = (w: Worker) => (this.cfg.prefer ? w.name === this.cfg.prefer : w.prefer)
+  /** start the one picked, installing what it needs first; it is chosen once it answers */
+  private pickWorker(w: Worker | undefined) {
+    if (!w || this.trying || !this.host.agents) return
+    if (w.builtin) {
+      if (this.able(w)) this.cfg.prefer = w.name
+      else this.msg = "Your model was only given reading, on the page before."
+      return
+    }
+    if (!w.ready && !w.add) return void (this.msg = `${w.title} ${w.missing}`)
+    const mine = (this.trying = { name: w.name, add: !w.ready })
+    this.host.agents.check(w.name, mine.add).then(
+      (r) => {
+        if (this.trying === mine) this.trying = null
+        const said = r.text.replace(`${w.title}: `, "")
+        if (r.ok) {
+          this.cfg.prefer = w.name
+          this.known[w.name] = said
+          if (this.settings && this.i < 0) this.host.done(this.cfg) // the page was left meanwhile
+        } else {
+          this.known[w.name] = "not ready"
+          this.msg = said
+        }
+        if (mine.add) this.listWorkers()
+      },
+      (e) => {
+        if (this.trying === mine) this.trying = null
+        this.msg = String(e?.message ?? e)
+      },
+    )
   }
 
   private get step() {
@@ -268,6 +342,7 @@ export class Setup {
       : id === "mind" ? Math.max(0, this.minds().findIndex((m) => this.isOn(m[2])))
       : id === "work" ? Math.max(0, this.dirs().findIndex((d) => !!d[2] && d[2] === this.cfg.root))
       : 0
+    if (id === "team" && this.workers) this.sel = Math.max(0, this.workers.findIndex((w) => this.chosen(w)))
     if (id === "you") this.text = this.cfg.you
     if (!this.settings) this.seen = Math.max(this.seen, i)
     this.art.resetBoxes()
@@ -278,6 +353,7 @@ export class Setup {
     if (id === "you") return c.you
     if (id === "mind") return !c.endpoint ? "not set" : hosted(c.provider) ? `${c.model}, hosted by ${hosted(c.provider)!.where}` : `${c.model}, ${c.endpoint.replace(/^https?:\/\//, "")}`
     if (id === "hands") return c.hands.length > 1 ? ["reads", c.hands.includes("write") && "changes files", c.hands.includes("run") && "runs commands"].filter(Boolean).join(", ") : "read only"
+    if (id === "team") return this.workers?.find(this.chosen)?.title ?? c.prefer ?? "your own model"
     if (id === "limits") return (LIMITS.find((l) => l[2] === c.budget) ?? LIMITS[0]!)[0].toLowerCase()
     if (id === "work") return c.root ? this.host.tilde(c.root) : "nothing yet"
     if (id === "look") return `${c.look.scheme}, ${c.look.space}`
@@ -291,6 +367,13 @@ export class Setup {
       return this.minds().map((m) => [m[0], m[1], this.isOn(m[2]) ? "on" : "off"])
     }
     if (id === "hands") return HANDS.map((q) => [q[0], q[1], q[2] === "read" ? "yes" : c.hands.includes(q[2]) ? "on" : "off"])
+    if (id === "team")
+      return (this.workers ?? []).map((w) => [
+        w.builtin ? `${w.title}, your own model` : w.title,
+        this.trying?.name === w.name ? (this.trying.add ? `installing, ${w.size}…` : "starting it…")
+          : this.known[w.name] ?? (w.builtin ? (this.able(w) ? "nothing to install" : "only given reading")
+          : w.ready ? "" : w.add ? `Space installs it, ${w.size}` : "not installed"),
+        this.able(w) && this.chosen(w) ? "on" : "off"])
     if (id === "limits") return LIMITS.map((l) => [l[0], l[1], l[2] === c.budget ? "on" : "off"])
     if (id === "work") return this.dirs().map((d) => [d[0], d[1], d[2] && d[2] === c.root ? "on" : "off"])
     if (id === "look") return LOOK.map((l) => [l[0], l[2](c), "turn"])
@@ -313,7 +396,7 @@ export class Setup {
         P[k] = clamp(P[k]! + (on ? dt / (k === "contour" ? 2.2 : 1.6) : -dt / 0.5))
       }
       this.art.partial.focus = this.step ? [...(this.step.focus ?? ["main"])] : null
-      this.art.partial.name = this.run ? "BIRD?" : this.i < 6 ? "UNKNOWN" : "BIRD"
+      this.art.partial.name = this.run ? "BIRD?" : this.i < LAST ? "UNKNOWN" : "BIRD"
     }
     const r = this.run
     if (r && !r.bad && !r.done && !r.pending) {
@@ -351,7 +434,7 @@ export class Setup {
   }
 
   get live() {
-    return !!this.run || !this.settings || !!this.page?.busy || this.sub?.phase === "signin"
+    return !!this.run || !this.settings || !!this.page?.busy || !!this.trying || this.sub?.phase === "signin"
   }
 
   /** the menu's last row: every setting, by name */
@@ -373,7 +456,7 @@ export class Setup {
     }
     if (SETT && this.i < 0) {
       let r = Math.max(4, h - 8 - (STEP.length - 2 + (this.host.config ? 1 : 0)) * 2)
-      STEP.slice(1, 7).forEach((q, i) => {
+      STEP.slice(1, LAST + 1).forEach((q, i) => {
         const on = this.menuSel === i + 1
         if (on) G.chr(x - 2, r, "▎", c)
         G.str(x, r, SHORT[q.id] ?? "", on ? WHITE : DIM)
@@ -382,7 +465,7 @@ export class Setup {
         r += 2
       })
       if (this.host.config) {
-        const on = this.menuSel === 7
+        const on = this.menuSel === LAST + 1
         if (on) G.chr(x - 2, r, "▎", c)
         G.str(x, r, "config", on ? WHITE : DIM)
         G.str(x + 14, r, "every setting, by name: providers, roles, the Portal".slice(0, cw - 16), on ? WHITE : SOFT)
@@ -479,7 +562,7 @@ export class Setup {
         }
       }
     } else {
-      if (!opts.length && !sub) G.str(x, r, "Nothing found.", DIM)
+      if (!opts.length && !sub) G.str(x, r, s.id === "team" && !this.workers && this.host.agents ? "Looking" + ".".repeat(((t * 3) | 0) % 4) : "Nothing found.", DIM)
       if (sub?.phase === "signin") {
         if (sub.problem) {
           G.str(x, r, "×", hex("#ff6a5a"))
@@ -526,12 +609,15 @@ export class Setup {
       : s.id === "mind" && hosted(this.cfg.provider)?.signIn ? "Hosted: on your ChatGPT plan; what you ask, and what it reads, are sent to OpenAI."
       : s.id === "mind" && hosted(this.cfg.provider) ? `Hosted: what you ask, and what it reads, are sent to ${hosted(this.cfg.provider)!.where}.`
       : s.note
-    if (this.msg) G.str(x, h - 5, this.msg.slice(0, cw), c)
+    if (this.msg) {
+      const L = wrap(this.msg, cw).slice(0, 3) // what to do about it is often at the end
+      L.forEach((line, i) => G.str(x, h - 4 - L.length + i, line, c))
+    }
     else if (note && !this.run && age > 0.5) {
       const L = wrap(note, cw).slice(0, 2) // two lines at most, ending where one would
       L.forEach((line, i) => G.str(x, h - 4 - L.length + i, line, HINT))
     }
-    const pickable = s.id === "work" || s.id === "mind"
+    const pickable = s.id === "work" || s.id === "team" || s.id === "mind"
     if (!this.run)
       G.str(
         x, h - 3,
@@ -570,9 +656,9 @@ export class Setup {
     if (S && this.page) return this.page.press(e)
     if (S && this.i < 0) {
       if (k === "Escape") this.host.close()
-      else if (k === "ArrowDown") this.menuSel = Math.min(this.host.config ? 7 : 6, this.menuSel + 1)
+      else if (k === "ArrowDown") this.menuSel = Math.min(this.host.config ? LAST + 1 : LAST, this.menuSel + 1)
       else if (k === "ArrowUp") this.menuSel = Math.max(1, this.menuSel - 1)
-      else if (k === "Enter") this.menuSel === 7 ? this.openConfig() : this.enter(this.menuSel, t)
+      else if (k === "Enter") this.menuSel > LAST ? this.openConfig() : this.enter(this.menuSel, t)
       return true
     }
     if (!s) return true
@@ -708,6 +794,10 @@ export class Setup {
           if (!this.cfg.root) this.msg = "Space picks a folder. It reads only the one you pick."
           else next()
         }
+      } else if (s.id === "team") {
+        const w = this.workers?.[this.sel]
+        if (k === " ") this.pickWorker(w)
+        else next()
       } else if (s.id === "limits") {
         const l = LIMITS[this.sel]!
         this.cfg.budget = l[2]

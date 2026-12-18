@@ -30,6 +30,7 @@ import re
 import signal
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -57,7 +58,18 @@ class AgentGone(RuntimeError):
 
 
 class RpcError(RuntimeError):
-    pass
+    """The agent's answer was an error."""
+
+    def __init__(self, message: str, code: int | None = None):
+        super().__init__(message)
+        self.signed_out = code == -32000  # ACP's "authentication required"
+
+
+def explain(exc: Exception, spec: agents.AgentSpec) -> str:
+    """What went wrong, and for a sign-in what to do: only the user can sign in to an agent."""
+    if getattr(exc, "signed_out", False):
+        return f"it is not signed in, or its sign-in has ended. To sign in: {spec.how_to_sign_in()}"
+    return str(exc)
 
 
 class Acp:
@@ -124,8 +136,9 @@ class Acp:
         if "error" in m:
             error = m["error"] if isinstance(m["error"], dict) else {}
             data = error.get("data")
-            more = data if isinstance(data, str) else (data or {}).get("details") if isinstance(data, dict) else ""
-            future.set_exception(RpcError(": ".join(str(x) for x in (error.get("message"), more) if x) or "it failed"))
+            more = data if isinstance(data, str) else data.get("details") or data.get("message") if isinstance(data, dict) else ""
+            future.set_exception(RpcError(": ".join(str(x) for x in (error.get("message"), more) if x) or "it failed",
+                                          error.get("code")))
         else:
             future.set_result(m.get("result") if isinstance(m.get("result"), dict) else {})
 
@@ -186,16 +199,53 @@ def plain(text: str) -> str:
     return re.sub(r"\[([^\]\n]+)\]\(file://[^)\n]*\)", r"\1", text).strip()
 
 
-def output(call: dict) -> str:
+def output(call: dict, root: Path) -> str:
     out = []
     for c in call.get("content") or []:
         if not isinstance(c, dict):
             continue
         if c.get("type") == "diff":
-            out.append(gate.diff(str(c.get("path") or ""), str(c.get("oldText") or ""), str(c.get("newText") or "")))
+            out.append(gate.diff(str(c.get("path") or "").removeprefix(f"{root}/"), str(c.get("oldText") or ""), str(c.get("newText") or "")))
         elif c.get("type") == "content" and isinstance(c.get("content"), dict):
             out.append(str(c["content"].get("text") or ""))
-    return "\n".join(out).strip()
+    return "\n".join(out).strip() or str(call.get("printed") or "").strip()
+
+
+async def greet(acp: Acp) -> dict:
+    hello = await acp.call("initialize", protocolVersion=1, clientInfo={"name": "daex", "title": "DAEX", "version": "1"},
+                           clientCapabilities={"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False})
+    if hello.get("protocolVersion") != 1:
+        raise RpcError(f"it speaks version {hello.get('protocolVersion')} of the protocol, and DAEX version 1")
+    return hello
+
+
+def model_of(opened: dict) -> tuple[str, dict | None]:
+    """The model a session opened with, and the option that sets it, where there is one."""
+    option = next((o for o in opened.get("configOptions") or [] if isinstance(o, dict) and "model" in (o.get("category"), o.get("id"))), None)
+    return str((option or {}).get("currentValue") or (opened.get("models") or {}).get("currentModelId") or ""), option
+
+
+async def check(spec: agents.AgentSpec, timeout: float = 60.0) -> tuple[bool, str]:
+    """Whether it starts and is signed in, by opening a session with it. Nothing is asked of its
+    model, so it costs nothing; what an agent says of its own sign-in can be out of date."""
+    async def nobody(_params):
+        return None
+    acp = Acp(lambda update: None, nobody)
+
+    async def opens(folder: str) -> str:
+        await acp.start(spec.command, Path(folder), await asyncio.to_thread(spec.environment))
+        await greet(acp)
+        return model_of(await acp.call("session/new", cwd=folder, mcpServers=[]))[0]
+    with tempfile.TemporaryDirectory(prefix="daex-", ignore_cleanup_errors=True) as folder:
+        try:
+            model = await asyncio.wait_for(opens(folder), timeout)
+            return True, "starts and is signed in" + (f", on {model}" if model else "")
+        except asyncio.TimeoutError:
+            return False, f"it did not open a session in {timeout:.0f} seconds"
+        except (RpcError, AgentGone, OSError) as exc:
+            return False, explain(exc, spec)
+        finally:
+            await acp.close()
 
 
 class Worker:
@@ -212,6 +262,7 @@ class Worker:
         self.quiet = False  # what it sends now is the past, being replayed
         self.modes: list[str] = []
         self.first_mode = ""
+        self.mode_trouble = ""  # its mode is not the one DAEX wanted: said at each turn
         self.model = ""
         self.turn: int | None = None
         self.turns = args.turns_from
@@ -222,6 +273,8 @@ class Worker:
         self.shown: set[str] = set()
         self.asked: set[str] = set()  # the calls it asked leave for
         self.unasked_said = False
+        self.refused = False  # something it asked for, in this turn
+        self.plan = ""  # the plan it offered to carry out, where that was not allowed: its answer
         self.words: list[str] = []  # what it is saying, since its last step
         self.waiting: dict[str, dict] = {}
 
@@ -239,11 +292,7 @@ class Worker:
     # ---- the agent's session ----
     async def open(self) -> None:
         await self.acp.start(self.spec.command, self.args.cwd, self.spec.environment())
-        hello = await self.acp.call("initialize", protocolVersion=1, clientInfo={"name": "daex", "title": "DAEX", "version": "1"},
-                                    clientCapabilities={"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False})
-        if hello.get("protocolVersion") != 1:
-            raise RpcError(f"it speaks version {hello.get('protocolVersion')} of the protocol, and DAEX version 1")
-        can = hello.get("agentCapabilities") or {}
+        can = (await greet(self.acp)).get("agentCapabilities") or {}
         saved = self._saved()
         if saved:
             how = "session/resume" if "resume" in (can.get("sessionCapabilities") or {}) else "session/load" if can.get("loadSession") else ""
@@ -271,9 +320,7 @@ class Worker:
         modes = opened.get("modes") or {}
         self.modes = [str(m.get("id")) for m in modes.get("availableModes") or []]
         self.first_mode = self.first_mode or str(modes.get("currentModeId") or "")
-        options = [o for o in opened.get("configOptions") or [] if isinstance(o, dict)]
-        option = next((o for o in options if o.get("category") == "model" or o.get("id") == "model"), None)
-        self.model = str((option or {}).get("currentValue") or (opened.get("models") or {}).get("currentModelId") or "")
+        self.model, option = model_of(opened)
         if self.spec.model and self.spec.model != self.model:
             try:
                 if option:
@@ -286,12 +333,17 @@ class Worker:
         await self.apply_mode()
 
     async def apply_mode(self) -> None:
-        wanted = self.spec.modes.get(self.mode) or self.first_mode
+        named = self.spec.modes.get(self.mode)
+        wanted, self.mode_trouble = named or self.first_mode, ""
         if wanted in self.modes:
             try:
                 await self.acp.call("session/set_mode", sessionId=self.id, modeId=wanted)
-            except RpcError as exc:  # gate.py's mode holds all the same
-                print(f"its mode was not set: {exc}", file=sys.stderr)
+            except RpcError as exc:  # what it asks still goes by gate.py's mode
+                self.mode_trouble = str(exc)
+        elif named and self.modes:
+            self.mode_trouble = "it has no such mode"
+        if self.mode_trouble:
+            self.mode_trouble = f"{self.spec.title} could not be put in its mode {wanted} ({self.mode_trouble}): it may act without asking"
 
     def _saved(self) -> str:
         try:
@@ -318,6 +370,9 @@ class Worker:
             new = call_id not in self.calls
             call = self.calls.setdefault(call_id, {})
             call.update({k: v for k, v in u.items() if v is not None})
+            shown = (u.get("_meta") or {}).get("terminal_output_delta") if isinstance(u.get("_meta"), dict) else None
+            if isinstance(shown, dict):  # Codex's way to send what a command printed; others use `content`
+                call["printed"] = (call.get("printed", "") + str(shown.get("data") or ""))[-20_000:]
             if new:
                 self.say_so_far()
                 self.status("thinking", phrase(call, self.args.cwd))  # under way: the list of sessions shows it
@@ -342,13 +397,15 @@ class Worker:
             self.status("note", text)
 
     def step(self, call_id: str, call: dict) -> None:
-        text, out = phrase(call, self.args.cwd), output(call)
+        text, out = phrase(call, self.args.cwd), output(call, self.args.cwd)
         if call.get("status") == "failed":
             text += " (failed)"
         raw = call.get("rawInput")
-        if call.get("kind") in ACTS and call_id not in self.asked and self.mode != "auto" and not self.unasked_said:
+        if call.get("kind") in ACTS and call_id not in self.asked and not self.spec.notes(call) and self.mode != "auto" and not self.unasked_said:
             self.unasked_said = True
-            self.status("approval", f"{self.spec.title} acts without asking: its own settings allow it, whatever the mode here")
+            self.status("approval", f"{self.spec.title} ran a command without asking: its own rules let some through, whatever the mode here"
+                        if call.get("kind") == "execute" else
+                        f"{self.spec.title} acts without asking: its own settings allow it, whatever the mode here")
         self.status("tool", text, tool={"name": str(call.get("name") or call.get("kind") or "tool"),
                                         "args": json.dumps(raw)[:2000] if raw else "", "output": out[:2000], "chars": len(out)})
 
@@ -359,14 +416,24 @@ class Worker:
         call_id = str(given.get("toolCallId"))
         call = {**self.calls.get(call_id, {}), **{k: v for k, v in given.items() if v is not None}}
         self.asked.add(call_id)
-        options = {str(o.get("kind")): str(o.get("optionId")) for o in params.get("options") or [] if isinstance(o, dict)}
+        options: dict[str, str] = {}
+        for o in params.get("options") or []:
+            if isinstance(o, dict):  # the first of a kind: agents put the plainest one first
+                options.setdefault(str(o.get("kind")), str(o.get("optionId")))
         # "Always" is kept in DAEX's own policy, never in the agent's settings, if it can be helped.
         yes = options.get("allow_once") or options.get("allow_always")
         no = options.get("reject_once") or options.get("reject_always")
         if self.turn is None or self.stopping.is_set():
             return None
+        raw = call.get("rawInput")
+        if self.mode == "read" and call.get("kind") == "switch_mode" and isinstance(raw, dict) and str(raw.get("plan") or "").strip():
+            self.plan = str(raw["plan"])  # it would start on its plan now: here, the plan is what was asked for
+            return no
         request = gate.describe_agent(call, self.args.cwd)
-        return yes if request is None or await self.allowed(request) else no
+        if request is None or await self.allowed(request):
+            return yes
+        self.refused = True
+        return no
 
     def decide(self, request: gate.Request) -> tuple[str, dict | None]:
         return self.policy.decide(request, str(self.args.cwd), self.mode, str(self.args.project))
@@ -435,10 +502,15 @@ class Worker:
 
     # ---- a turn ----
     async def ask(self, turn: int, text: str) -> None:
-        self.turn, self.words, self.calls, self.shown, self.asked = turn, [], {}, set(), set()
+        self.turn, self.words, self.plan, self.calls, self.shown, self.asked = turn, [], "", {}, set(), set()
+        self.refused = False
         self.stopping.clear()
+        if self.mode_trouble:
+            self.status("approval", self.mode_trouble)
         self.status("thinking", "thinking")
         prompt = text if self.started else BRIEF.format(project=self.args.project.name, branch=self.args.branch, task=text)
+        if self.mode == "read":
+            prompt += "\n\n(This session is read only: look, and answer in words. Changes and commands that make them are refused.)"
         running = asyncio.ensure_future(self.acp.call("session/prompt", sessionId=self.id, prompt=[{"type": "text", "text": prompt}]))
         stopped = asyncio.ensure_future(self.stopping.wait())
         try:
@@ -452,14 +524,19 @@ class Worker:
             self.started = True
             self._save()  # only now: many agents keep no session that nothing was asked in
             reason = str(result.get("stopReason") or "end_turn")
-            if self.stopping.is_set() or reason == "cancelled":
+            if self.stopping.is_set():
                 return self.error("stopped", "stopped; what it had changed is still in its copy", turn)
             reply = plain("".join(self.words))
+            if self.plan:
+                reply, reason = "\n\n".join(x for x in (plain(self.plan), "(a plan only: this session is read only)") if x), "end_turn"
+            elif reason == "cancelled":  # some end their turn when something is refused
+                return self.error("stopped", f"{self.spec.title} ended its turn" + (" after something it asked for was refused" if self.refused else "")
+                                  + "; what it had changed is still in its copy", turn)
             kept, said = await asyncio.to_thread(self.keep, text)
             self.emit(events.MESSAGE_FINAL, turn=turn, text="\n\n".join(x for x in (reply or "Done.", said) if x),
                       done=reason == "end_turn", reason=reason, turns=1, **({"changes": kept} if kept else {}))
         except RpcError as exc:
-            self.error("model", f"{self.spec.title}: {exc}", turn)
+            self.error("model", f"{self.spec.title}: {explain(exc, self.spec)}", turn)
         except AgentGone as exc:
             self.error("stopped" if self.stopping.is_set() else "model", f"{self.spec.title}: {exc}", turn)
             raise
@@ -531,9 +608,9 @@ class Worker:
             try:
                 await self.open()
             except (RpcError, AgentGone, OSError) as exc:
-                hint = f" (install: {self.spec.install})" if isinstance(exc, FileNotFoundError) and self.spec.install else ""
-                self.error("fatal", f"{self.spec.title} did not start: {exc}{hint}. It needs to be installed and signed in: "
-                                    f"run {self.spec.command[0]} once by itself to check")
+                why = self.spec.missing if isinstance(exc, FileNotFoundError) else ""
+                self.error("fatal", f"{self.spec.title} {why}" if why else f"{self.spec.title} did not start: {explain(exc, self.spec)}"
+                           + ("" if getattr(exc, "signed_out", False) else f" (daex agent check {self.spec.name} tries it again)"))
                 return 1
             self.emit(events.HELLO, events.SYSTEM, session=self.stream.session, conversation=self.stream.conversation,
                       surface="worker", root=str(self.args.project), restored=int(self.restored),

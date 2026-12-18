@@ -4,6 +4,7 @@
     daex ask "question"          one answer in the terminal, with the config's model
     daex config ...              show, get, set, edit the config, its providers and keys
     daex update [--pull]         rebuild, test and restart the Portal on this checkout's code
+    daex agent ...               the agents Icarus hands work to: list, add, check, remove
     daex doctor [--fix] [--live] what is wrong, and how to fix it
     daex portal ...              the Portal's own commands (python -m portal ...)
     daex install                 put `daex` on your PATH (~/.local/bin)
@@ -452,6 +453,15 @@ def parser() -> argparse.ArgumentParser:
     lo = sub.add_parser("logout", help="sign out, and revoke the sign-in at the provider")
     lo.add_argument("provider", choices=["chatgpt"])
 
+    ag = sub.add_parser("agent", help="the agents Icarus hands work to")
+    asub = ag.add_subparsers(dest="agent_cmd", required=True)
+    for name, what in (("list", "which there are, and what each needs"), ("add", "install an agent's adapter, in DAEX's own folder"),
+                       ("check", "start it and see that it is signed in (asks its model nothing)"), ("remove", "take the adapter away again")):
+        one = asub.add_parser(name, help=what)
+        if name != "list":
+            one.add_argument("name")
+        one.add_argument("--json", action="store_true", help="for programs (the TUI)")
+
     sub.add_parser("install", help="put daex on your PATH (~/.local/bin/daex)")
     sub.add_parser("restart", help="restart the Portal (after any running answer)")
     sub.add_parser("status", help="the Portal: running, its code, its sessions")
@@ -740,6 +750,15 @@ def update_cmd(args) -> int:
     else:
         ok("the TUI's packages are current")
 
+    import agents
+    for spec in agents.load(cfg):
+        if spec.outdated:
+            print(f"  … bringing {spec.title}'s adapter to {spec.package.rpartition('@')[2]}", flush=True)
+            try:
+                ok(agents.add(spec))
+            except agents.InstallError as exc:
+                warn(f"{spec.title}'s adapter stays at {spec.version()}: {exc}")
+
     _step("check")
     problem = smoke_check()
     if problem:
@@ -987,6 +1006,7 @@ class Doctor:
         cfg = self.config()
         if cfg is not None:
             self.models(cfg)
+            self.agents(cfg)
         self.portal()
         self.devices()
         self.leftovers()
@@ -1025,6 +1045,24 @@ class Doctor:
         on_path = shutil.which("daex")
         if not on_path:
             self.warn("daex is not on your PATH", "python3 daexcli.py install")
+
+    # -- who does the work --
+    def agents(self, cfg: dict):
+        import agents
+        head("\nagents")
+        specs = agents.load(cfg)
+        for s in specs:
+            if s.installed and s.outdated:
+                self.warn(f"{s.title}'s adapter is {s.version()}, and DAEX was tried with {s.package.rpartition('@')[2]}", f"daex agent add {s.name}")
+            elif s.installed:
+                self.ok(f"{s.name}: {s.title}")
+        wanted = str((cfg.get("workers") or {}).get("prefer") or "")
+        usual = agents.find(wanted, specs)
+        if usual is None or not usual.installed:
+            instead = agents.preferred(specs, cfg)
+            self.warn(f"{wanted or 'nobody'} should get the work, but " + (f"{usual.title} {usual.missing}" if usual else "there is no such agent"),
+                      f"until then it goes to {instead.title}" if instead else "until then Icarus keeps the hands setup gave him")
+        print(_c("2", "      whether one is signed in: daex agent check NAME"))
 
     # -- the config --
     def config(self) -> dict | None:
@@ -1319,6 +1357,62 @@ def login_cmd(args) -> int:
     return 0
 
 
+# ---------- daex agent ----------
+def agent_cmd(args) -> int:
+    """Other programs to hand work to (agents.py). Signing in to one is the user's to do, with
+    the agent's own command: DAEX neither offers nor sees it."""
+    import agents
+
+    cfg = daexconfig.load()
+    specs = agents.load(cfg)
+    prefer = agents.preferred(specs, cfg)
+    if args.agent_cmd == "list":
+        if args.json:
+            print(json.dumps({"ok": True, "agents": [
+                {"name": s.name, "title": s.title, "ready": s.installed, "missing": s.missing, "builtin": s.builtin,
+                 "add": bool(s.package), "size": s.size, "prefer": s is prefer} for s in specs]}))
+            return 0
+        for s in specs:
+            text = f"{s.name:<12} {s.title}" + (f", adapter {s.version()}" if s.version() else "") + ("   (gets work you name nobody for)" if s is prefer else "")
+            if s.installed:
+                warn(text, f"a newer adapter was tried with DAEX: daex agent add {s.name}") if s.outdated else ok(text)
+            else:
+                print(_c("2", f"· {s.name:<12} {s.title} {s.missing}"))
+        print(_c("2", "daex agent check NAME starts one and sees that it is signed in; daex config set workers.prefer NAME makes it the usual one"))
+        return 0
+
+    def answer(good: bool, text: str) -> int:
+        if args.json:
+            print(json.dumps({"ok": good, "text": text}))
+        else:
+            (ok if good else bad)(text)
+        return 0 if good else 1
+    spec = agents.find(args.name, specs)
+    if spec is None:
+        return answer(False, f"there is no agent called {args.name}: {', '.join(s.name for s in specs)}")
+    if args.agent_cmd == "remove":
+        return answer(*((True, f"{spec.title}'s adapter is gone; {spec.title} itself and its sign-in are as they were") if agents.remove(spec)
+                        else (False, f"DAEX did not install {spec.title}")))
+    if args.agent_cmd == "add":
+        if not args.json:
+            print(f"  … installing {spec.package} (about {spec.size})" if spec.package else "", flush=True)
+        try:
+            done = agents.add(spec)
+        except agents.InstallError as exc:
+            return answer(False, str(exc))
+        if not args.json:
+            ok(done)
+    if spec.missing:
+        return answer(False, f"{spec.title} {spec.missing}")
+    if spec.builtin:
+        return answer(True, f"{spec.title}: your own model, {daexconfig.model_for(cfg, 'worker').get('model') or 'whatever the server has'}")
+    import asyncio
+
+    import acp_worker
+    good, text = asyncio.run(acp_worker.check(spec))
+    return answer(good, f"{spec.title}: {text}")
+
+
 # ---------- daex install, daex (the TUI), daex ask, daex portal ----------
 def install_cmd() -> int:
     bindir = Path.home() / ".local/bin"
@@ -1354,7 +1448,7 @@ def tui_cmd(argv: list[str]) -> int:
     return die("the TUI needs bun (https://bun.sh), or a built tui/dist/daex-tui")
 
 
-COMMANDS = {"login", "logout", "config", "update", "doctor", "install", "restart", "status", "ask", "portal", "tui", "help"}
+COMMANDS = {"agent", "login", "logout", "config", "update", "doctor", "install", "restart", "status", "ask", "portal", "tui", "help"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1385,6 +1479,8 @@ def main(argv: list[str] | None = None) -> int:
         return doctor_cmd(args)
     if args.cmd == "install":
         return install_cmd()
+    if args.cmd == "agent":
+        return agent_cmd(args)
     if args.cmd == "login":
         return login_cmd(args)
     if args.cmd == "logout":

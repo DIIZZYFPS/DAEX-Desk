@@ -80,7 +80,7 @@ export interface Env {
   quit(): void
   /** settings were kept: write them and apply */
   save(cfg: Config): void
-  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey" | "signIn" | "config" | "reload"> & { detect(): void }
+  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey" | "signIn" | "config" | "reload" | "agents"> & { detect(): void }
   link: string // "", or "over ssh" and the like, said in the status line
 }
 

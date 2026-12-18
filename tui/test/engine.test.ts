@@ -736,6 +736,7 @@ describe("setup", () => {
     h.key("Enter") // you
     h.key("Enter") // mind: the first one found
     h.key("Enter") // hands
+    h.key("Enter") // team
     h.key("Enter") // limits
     h.key("Enter") // work: nothing picked yet
     expect(h.text(h.step(0.2))).toContain("Space picks a folder")
@@ -754,6 +755,57 @@ describe("setup", () => {
     expect(h.app.config?.root).toBe("/tmp/project")
     h.step(4)
     expect(h.text(h.step(3))).toContain("I have you, Diizzy.")
+  })
+})
+
+describe("who does the work", () => {
+  const W = (name: string, title: string, o: object = {}) => ({ name, title, ready: true, missing: "", builtin: false, add: false, size: "", prefer: false, ...o })
+  test("one is chosen once it starts and is signed in; an adapter is installed only when asked for", async () => {
+    const tried: string[] = []
+    let signedIn = false, has = false
+    const agents = {
+      list: async () => [W("daex", "DAEX", { builtin: true, prefer: true }), W("claude", "Claude Code", { ready: has, missing: "is not installed here", add: true, size: "380 MB" }),
+        W("opencode", "OpenCode", { ready: false, missing: "is not installed here. https://opencode.ai" })],
+      check: async (name: string, add: boolean) => {
+        tried.push(`${add ? "add" : "check"} ${name}`)
+        has = true
+        return signedIn ? { ok: true, text: "Claude Code: starts and is signed in, on opus" } : { ok: false, text: "Claude Code: it is not signed in. To sign in: claude auth login" }
+      },
+    }
+    const saved: Config[] = []
+    const h = harness({ ...CFG, hands: ["read", "write"] }, [160, 48], "", {}, [], undefined, { agents }, { save: (c) => saved.push(c) })
+    h.app.recall(null)
+    h.step(5)
+    h.type("/settings")
+    h.key("Enter")
+    await Bun.sleep(1)
+    expect(h.text(h.step(0.5))).toMatch(/work goes to +DAEX/)
+    for (let i = 0; i < 3; i++) h.key("ArrowDown")
+    h.key("Enter")
+    let s = h.text(h.step(1))
+    expect(s).toContain("Who should do the work?")
+    expect(s).toMatch(/● DAEX, your own model/)
+    expect(s).toContain("Space installs it, 380 MB")
+    h.key("ArrowDown")
+    h.step(0.5)
+    expect(tried).toEqual([]) // moving over it does nothing
+    h.key(" ")
+    expect(h.text(h.step(0.1))).toContain("installing, 380 MB")
+    await Bun.sleep(2)
+    s = h.text(h.step(0.2))
+    expect(s).toContain("claude auth login")
+    expect(s).toMatch(/● DAEX/) // not chosen: it would fail
+    signedIn = true
+    h.key(" ")
+    await Bun.sleep(2)
+    expect(tried).toEqual(["add claude", "check claude"])
+    s = h.text(h.step(0.2))
+    expect(s).toMatch(/● Claude Code +starts and is signed in/)
+    h.key("ArrowDown")
+    h.key(" ")
+    expect(h.text(h.step(0.1))).toContain("https://opencode.ai")
+    h.key("Enter")
+    expect(saved.at(-1)?.prefer).toBe("claude")
   })
 })
 
@@ -899,7 +951,7 @@ describe("settings › config", () => {
     h.key("Enter")
     let s = h.text(h.step(0.5))
     expect(s).toContain("every setting, by name")
-    for (let i = 0; i < 6; i++) h.key("ArrowDown")
+    for (let i = 0; i < 7; i++) h.key("ArrowDown")
     h.key("Enter")
     s = await settle(h)
     expect(s).toContain("› settings › config")
@@ -929,7 +981,7 @@ describe("settings › config", () => {
     // leaving through another page saves that page's view: it must not put 15 back
     h.key("Escape") // the menu
     h.step(0.2)
-    for (let i = 0; i < 6; i++) h.key("ArrowUp") // you
+    for (let i = 0; i < 7; i++) h.key("ArrowUp") // you
     h.key("Enter")
     h.step(0.2)
     h.key("Enter") // keeps the name: this page saves its whole view
@@ -944,7 +996,7 @@ describe("settings › config", () => {
     h.step(5)
     h.type("/settings")
     h.key("Enter")
-    for (let i = 0; i < 6; i++) h.key("ArrowDown")
+    for (let i = 0; i < 7; i++) h.key("ArrowDown")
     h.key("Enter")
     await settle(h)
     h.key("n")
@@ -1012,6 +1064,7 @@ describe("hosted models", () => {
     h.key("Enter")
     expect(h.calls).not.toContain("save")
     h.key("Enter") // hands
+    h.key("Enter") // team
     h.key("Enter") // limits
     h.key(" ") // work
     h.key("Enter")
@@ -1092,6 +1145,7 @@ describe("hosted models", () => {
     h.key("Enter") // gpt-6.1-sol
     expect(h.app.config ?? null).toBeNull() // nothing is written yet
     h.key("Enter") // hands
+    h.key("Enter") // team
     h.key("Enter") // limits
     h.key(" ")
     h.key("Enter") // work

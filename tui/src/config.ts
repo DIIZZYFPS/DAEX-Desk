@@ -85,6 +85,7 @@ export function viewOf(raw: Raw): Config | null {
     budget: agent.budget ?? 0, // 0: sized from the model
     maxTurns: agent.maxTurns || 15,
     hands: Array.isArray(agent.hands) ? agent.hands.filter((h: string) => HANDS.includes(h)) : ["read"],
+    ...(c.workers?.prefer ? { prefer: String(c.workers.prefer) } : {}),
     look: { scheme: "ash", space: "share", fall: 2, boxes: "focus", ...c.tui?.look },
   }
 }
@@ -115,6 +116,7 @@ export function merged(raw: Raw | null, c: Config): Raw {
     providers: { ...out.providers, [name]: provider },
     models: { ...out.models, main: { ...(main.provider === name ? main : { context: 0 }), provider: name, model: c.model } },
     agent: { ...out.agent, budget: c.budget, maxTurns: c.maxTurns, hands: c.hands },
+    ...(c.prefer ? { workers: { ...out.workers, prefer: c.prefer } } : {}),
     tui: { ...out.tui, look: c.look },
   }
 }

@@ -4,7 +4,9 @@ for, and a whole one in a real Portal, played by fake_acp.py.
     python -m unittest discover tests
 """
 
+import asyncio
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -13,10 +15,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPO)]
 
+import acp_worker  # noqa: E402
 import agents  # noqa: E402
 import daexconfig  # noqa: E402
 import gate  # noqa: E402
@@ -73,6 +77,86 @@ class ListTest(unittest.TestCase):
         self.assertTrue(daexconfig.validate(daexconfig.complete({"agents": {"x": {"command": "agy acp"}}})))
 
 
+class InstallTest(unittest.TestCase):
+    """daex agent add, with a node and an npm that only pretend."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.bin = self.base / "nvm/bin"
+        self.bin.mkdir(parents=True)
+        self.script("node", "echo v${NODE_IS:-24.1.0}")
+        # npm install --prefix DIR ... PACKAGE@VERSION
+        self.script("npm", 'test -z "$NPM_FAILS" || { echo "no network" >&2; exit 1; }; for last; do :; done; v=${last##*@}; n=${last%@*}; '
+                           'mkdir -p "$3/node_modules/.bin" "$3/node_modules/$n"; echo "{\\"version\\": \\"$v\\"}" > "$3/node_modules/$n/package.json"; '
+                           'cp "$0" "$3/node_modules/.bin/codex-acp"')
+        patch = mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.base / "data"), "PATH": f"{self.bin}:/usr/bin:/bin"})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def script(self, name, body):
+        (self.bin / name).write_text(f"#!/bin/sh\n{body}\n")
+        (self.bin / name).chmod(0o755)
+
+    def codex(self):
+        return agents.find("codex", agents.load(daexconfig.complete({})))
+
+    def test_an_adapter_is_put_in_daex_s_own_folder_and_found_there(self):
+        self.assertIn("daex agent add codex", self.codex().missing)
+        agents.add(self.codex())
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}):  # the Portal's, without nvm's folder
+            spec = self.codex()
+            self.assertEqual((spec.missing, spec.outdated), ("", False))
+            path = spec.environment()["PATH"].split(os.pathsep)
+            self.assertEqual(path[:2], ["/usr/bin", "/bin"])  # what the user has comes first
+            self.assertIn(str(self.bin), path)  # the node that installed it
+        (spec.folder / "node_modules/@agentclientprotocol/codex-acp/package.json").write_text('{"version": "0.0.1"}')
+        self.assertTrue(self.codex().outdated)
+        with mock.patch.dict(os.environ, {"NPM_FAILS": "1"}), self.assertRaisesRegex(agents.InstallError, "no network"):
+            agents.add(self.codex())
+        self.assertEqual(self.codex().version(), "0.0.1")  # the one that worked is still there
+        agents.add(self.codex())
+        self.assertFalse(self.codex().outdated)
+        self.assertEqual([p.name for p in agents.home().iterdir()], ["codex"])
+        self.assertTrue(agents.remove(self.codex()))
+        self.assertTrue(self.codex().missing)
+
+    def test_what_it_needs_is_said(self):
+        with mock.patch.dict(os.environ, {"NODE_IS": "18.2.0"}), self.assertRaisesRegex(agents.InstallError, "22 or newer, and this is 18.2.0"):
+            agents.add(self.codex())
+        (self.bin / "npm").unlink()
+        with mock.patch.dict(os.environ, {"PATH": str(self.bin)}), self.assertRaisesRegex(agents.InstallError, "nodejs.org"):
+            agents.add(self.codex())
+        with self.assertRaisesRegex(agents.InstallError, "not DAEX's to install"):
+            agents.add(agents.find("opencode"))
+
+    def test_the_claude_code_here_is_used_only_if_the_adapter_can_drive_it(self):
+        spec = agents.find("claude", agents.load(daexconfig.complete({})))
+        with mock.patch.dict(os.environ, {"PATH": f"{self.bin}:/bin"}):
+            os.environ.pop("CLAUDE_CODE_EXECUTABLE", None)
+            self.script("claude", "echo '2.1.99 (Claude Code)'")
+            self.assertNotIn("CLAUDE_CODE_EXECUTABLE", spec.environment())
+            self.script("claude", "echo '2.1.400 (Claude Code)'")
+            self.assertEqual(spec.environment()["CLAUDE_CODE_EXECUTABLE"], str(self.bin / "claude"))
+
+    def test_they_are_told_to_ask(self):
+        """Both start in a mode of their own that judges for itself."""
+        for name in ("claude", "codex"):
+            self.assertEqual(set(agents.KNOWN[name]["modes"]), set(gate.MODES))
+        self.assertEqual((agents.KNOWN["claude"]["modes"]["ask"], agents.KNOWN["codex"]["modes"]["ask"]), ("default", "read-only"))
+
+    def test_checking_one_opens_a_session_and_says_how_to_sign_in(self):
+        fake = [sys.executable, str(REPO / "tests/fake_acp.py")]
+        spec = agents.AgentSpec("fake", "Fake", fake, env={"FAKE_STATE": str(self.base / "s.json")}, signin=["fake", "login"])
+        self.assertEqual(asyncio.run(acp_worker.check(spec)), (True, "starts and is signed in"))
+        self.assertFalse((self.base / "s.json").exists())  # nothing was asked of it
+        spec.command = [*fake, "--signed-out"]
+        good, text = asyncio.run(acp_worker.check(spec))
+        self.assertFalse(good)
+        self.assertIn("To sign in: fake login", text)
+
+
 class LeaveTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -97,6 +181,11 @@ class LeaveTest(unittest.TestCase):
             self.assertEqual((request.tool, request.subject), ("run_command", "python3 -m unittest"))
             self.assertEqual(auto(request), "allow")
         self.assertEqual(auto(self.ask(kind="execute", title="Run", rawInput={"command": "git push"})), "ask")
+        # Codex's way of sending each: what is run counts, and nothing is unwrapped that does more
+        wrapped = self.ask(kind="execute", title="Run", rawInput={"command": "/usr/bin/bash -lc 'python3 -m unittest'"})
+        self.assertEqual((wrapped.subject, auto(wrapped)), ("python3 -m unittest", "allow"))
+        for command in ("bash -lc 'git push'", "bash -lc 'ls' && git push", "/tmp/bash -lc ls"):
+            self.assertEqual(auto(self.ask(kind="execute", title="Run", rawInput={"command": command})), "ask", command)
         # its title is only the agent's word for it
         self.assertEqual(auto(self.ask(kind="execute", title="ls", rawInput={})), "ask")
 
@@ -106,6 +195,8 @@ class LeaveTest(unittest.TestCase):
         inside = edit(self.root / "a.py")
         self.assertEqual((inside.risk, inside.subject), ("write", "a.py"))
         self.assertIn("+b", inside.detail)
+        bare = self.ask(kind="edit", title="Edit", content=[{"type": "diff", "path": str(self.root / "a.py"), "oldText": "a", "newText": "b"}])
+        self.assertIn("-a\n+b\n", bare.detail)  # no line end in the file: still two lines here
         # the project the copy is of is outside the copy, though the copy lies in it
         self.assertEqual(edit(self.root.parents[2] / "a.py").risk, "sensitive")
 
@@ -293,6 +384,19 @@ class WorkerTest(PortalBase):
         self.assertEqual(asked["risk"], "sensitive")
         w.send("mode.set", mode="read")  # settles it
         self.assertIn("not allowed", w.until(of("message.final"))["data"]["text"])
+
+    def test_in_read_only_a_plan_is_the_answer(self):
+        w, _ = self.worker("plan", mode="read")
+        said = w.until(of("message.final"))["data"]
+        self.assertIn("# Change one line", said["text"])
+        self.assertIn("a plan only", said["text"])
+        self.assertNotIn("changes", said)
+        w.send("mode.set", mode="ask")
+        w.until(of("session.mode"))
+        w.send("message.user", text="plan")
+        asked = w.until(of("approval.request"))["data"]
+        w.send("approval.decision", id=asked["id"], decision="deny")
+        self.assertIn("something it asked for was refused", w.until(of("error"))["data"]["message"])
 
     # ---- Icarus hands it out ----
     def ask(self, text, *script, mode="auto"):
