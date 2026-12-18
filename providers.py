@@ -754,7 +754,7 @@ def make(spec: dict | None) -> Provider:
     common = dict(url=str(spec.get("url") or ""), model=str(spec.get("model") or ""),
                   key=spec.get("key"), name=str(spec.get("name") or ""),
                   context=int(spec.get("context") or 0), max_output=int(spec.get("maxOutput") or 0),
-                  headers=dict(spec.get("headers") or {}))
+                  headers=dict(spec.get("headers") or {}), timeout=float(spec.get("timeout") or Provider.timeout))
     if spec.get("kind") == "anthropic":
         return AnthropicProvider(**common)
     if spec.get("kind") == "chatgpt":

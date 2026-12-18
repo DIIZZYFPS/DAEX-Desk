@@ -118,6 +118,7 @@ export function toAgentEvent(e: Envelope): Translated {
         ...((d as CoreHello).session && { session: (d as CoreHello).session }),
         ...((d as CoreHello).mode && { mode: (d as CoreHello).mode }),
         ...((d as CoreHello).agent && { who: (d as CoreHello).agent, parent: (d as CoreHello).parent }),
+        ...((d as CoreHello).hands && { hands: (d as CoreHello).hands }),
         ...((d as CoreHello).agents && { agents: (d as CoreHello).agents }),
         ...("project" in d && { project: (d as CoreHello).project ?? null, root: (d as CoreHello).root ?? null, projects: (d as CoreHello).projects ?? [] }) } }
     case "status": {

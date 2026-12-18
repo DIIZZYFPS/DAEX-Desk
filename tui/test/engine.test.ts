@@ -334,6 +334,20 @@ describe("sessions", () => {
     h.key("Enter")
     expect(h.calls.at(-1)).toBe("land")
   })
+  test("when he only hands work out, that is what the window says, and the mode still switches", () => {
+    const h = harness({ ...CFG, hands: ["read", "write", "run"] }, undefined, undefined, undefined, undefined, undefined, undefined, { setMode: (m) => (h.calls.push(`mode ${m}`), true) })
+    h.app.recall(null)
+    h.step(5)
+    h.type("hi")
+    h.key("Enter")
+    h.app.onAgent({ type: "ready", restored: 0, session: "s_me", hands: ["read"], mode: "ask", project: "p", root: "/tmp/p", projects: [], agents: [{ name: "daex", title: "DAEX", installed: true }] })
+    h.app.onAgent({ type: "reply", text: "Yes.", done: true, reason: "answered", turns: 1 })
+    const s = h.text(h.step(0.4))
+    expect(s).toContain("hands out · asks first")
+    expect(s).not.toContain("changes files")
+    h.key("Tab", { shiftKey: true })
+    expect(h.calls).toContain("mode auto")
+  })
   test("an agent's session leads back to its chat, which stays above it in the list while it works", () => {
     const h = open(), agent = { agent: "antigravity", parent: "s_me" }
     const list = (busy: boolean) => h.app.onSessions([one("s_w", "fix the gate", { ...agent, busy }), one("s_o", "older"), one("s_me", "something else")])

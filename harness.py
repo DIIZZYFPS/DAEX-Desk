@@ -342,7 +342,7 @@ class Memory:
                     continue
                 try:
                     args = json.loads(call["function"]["arguments"] or "{}")
-                    path, offset = str(args["path"]), args.get("offset") or 0
+                    path, offset = str(args.get("path") or args["url"]), args.get("offset") or 0
                 except (json.JSONDecodeError, KeyError, TypeError):
                     continue
                 pages.setdefault(path, []).append(call["id"])

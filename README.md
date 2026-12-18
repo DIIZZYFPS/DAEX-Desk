@@ -23,7 +23,9 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
 - `daex.py`: chat with the agent from the terminal: `python daex.py --root <folder>`
 - `tools.py`: the agent's tools, all confined to the project folder: reading (`list_dir`,
   `find_files`, `search`, `read_file`), and if setup gives them, changing files (`write_file`,
-  `edit_file`) and running commands (`run_command`)
+  `edit_file`) and running commands (`run_command`). In a Portal session those last two are for
+  the agents Icarus hands work to ([docs/agents.md](docs/agents.md)), `daex` being your own model
+- `web.py`: his `web_search` (Tavily or SearXNG) and `web_read`
 - `projects.py`: the projects a conversation can open (`~/.config/daex/projects.json`, and the
   setup's folder). A conversation starts with none open and talks about anything; the user
   (`/project` in the TUI, `project.open` from the phone) or the agent (`open_project`) opens one

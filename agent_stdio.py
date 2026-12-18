@@ -43,6 +43,9 @@ itself is kept in that database (memory_store.py): every turn, the notes and the
 compacted turns, shared by every session of the conversation and kept after session.new
 starts another. --budget 0 (the default) sizes the budget from the model: its context, from
 the server's /props, and its measured prefill speed (harness.size_budget).
+With --agent this is not Icarus but DAEX's own worker (agents.py's `daex`), doing a task he or
+the user handed out: --root is its own copy of --project, on --branch (worktree.py). What a turn
+changed is committed there, it stays in that folder, and it hands nothing on.
 DAEX_AGENT_DIR, if set, is searched first for the agent's modules, so a checkout of the TUI
 can run against another checkout's agent.
 """
@@ -83,6 +86,7 @@ try:
     from tools import HANDS, agent_tools
     import agents
     import projects
+    import web
     import worktree
     from harness import Tool
 except Exception as exc:  # a missing or broken agent checkout: say so instead of a traceback
@@ -132,6 +136,10 @@ def phrase(call: ToolCall, args: dict) -> str:
         return f"editing {path or 'a file'}"
     if call.name == "run_command":
         return f"running `{str(args.get('command', ''))[:80]}`"
+    if call.name == "web_search":
+        return f"searching the web for “{args.get('query', '')}”"
+    if call.name == "web_read":
+        return f"reading {str(args.get('url', 'a page')).split('://')[-1][:80]}" + (", further on" if args.get("offset") else "")
     if call.name == "delegate":
         return f"handing it to {args.get('agent', 'another agent')}"
     if call.name == "workers":
@@ -196,8 +204,21 @@ class Team:
             slot["text"] = str(data.get("text") or "")
             slot["done"].set()
 
+    def ready(self) -> list:
+        return [a for a in agents.load(daexconfig.load(self.session.args.config)) if a.installed]
+
+    def prompt(self, with_project: bool, own_hands: bool) -> str:
+        """How to use them. `own_hands`: he can change things himself too (agent.orchestrate false)."""
+        cfg = daexconfig.load(self.session.args.config)
+        prefer = agents.preferred(self.ready(), cfg)
+        if prefer is None:
+            return ""
+        if not with_project:
+            return " With a project open you can also have other agents work on it."
+        return (TEAM_PROMPT if own_hands else ORCHESTRATOR_PROMPT).format(prefer=prefer.name)
+
     def tools(self, with_project: bool) -> list:
-        listed = [a for a in agents.load() if a.installed]
+        listed = self.ready()
         if not listed:
             return []
         worker = {"worker": {"type": "string", "description": "its name, as delegate or workers gave it"}}
@@ -224,9 +245,25 @@ class Team:
         return out
 
 
+WORKER_PROMPT = (
+    " This folder is your own copy of the project {project}, on the git branch {branch}. Work only "
+    "inside it; do not push or switch branches. What you change is committed for you after each reply. "
+    "You were handed a task: do all of it before you reply, and check what you changed, by running it "
+    "or its tests if you can run commands. Use what is already installed, and what the project already "
+    "uses: do not install anything unless the task says to. Then reply with a short plain-text summary: what you found "
+    "or changed, how you checked it, and anything the user should know. Say plainly what did not work."
+)
+ORCHESTRATOR_PROMPT = (
+    " You do not change files or run commands yourself, even if you once did: agents do, each in its "
+    "own copy of the project. Whatever the user wants written, changed, fixed or run, however small, "
+    "hand out with delegate; do not put the code in your reply, and do not say it cannot be done. First "
+    "look up what the agent needs to know, and say it in the task. Independent tasks can go to several at "
+    "once. Use {prefer} unless the user names another. Then say in a sentence what you handed out and end "
+    "your turn: you are told when it is done. What you can answer by looking things up, answer yourself."
+)
 TEAM_PROMPT = (
     " You can hand coding work to other agents with delegate, and should when it is more than a small "
-    "change, or when the user names one. Independent tasks can go to several at once. Then say what you "
+    "change, or when the user names one: {prefer} unless they do. Independent tasks can go to several at once. Then say what you "
     "handed out and end your turn: you are told when they are done."
 )
 
@@ -247,11 +284,15 @@ class Approvals:
 
     def __call__(self, call: ToolCall, tool, args: dict) -> str | None:
         session = self.session
-        root = str(session.root)
+        root, project = str(session.root), session.home
         request = gate.describe(tool.name, args, session.root)
+        if tool.name == "delegate":
+            spec = agents.find(request.subject)
+            request.detail += ("\n(it asks you as this session's mode says)" if spec and spec.builtin else
+                               "\n(under its own settings: it may not ask before it acts)")
         if tool.name == "land_worker" and session.root:
             request.detail = self._to_land(session.root, request.subject)
-        verdict, rule = self.policy.decide(request, root, session.mode)
+        verdict, rule = self.policy.decide(request, root, session.mode, project)
         by_mode = bool(rule and rule.get("mode"))
         if verdict == "deny" and by_mode:
             session.emit(events.STATUS, turn=session.turn, kind="approval",
@@ -270,14 +311,14 @@ class Approvals:
 
         request_id = events.new_id("a")
         why = gate.assess(request, root) if session.mode == "auto" else ""
-        slot = {"done": threading.Event(), "answer": None, "request": request, "root": root}
+        slot = {"done": threading.Event(), "answer": None, "request": request, "root": root, "project": project}
         with self.lock:
             self.waiting[request_id] = slot
         expires = time.time() + self.policy.expire_after
         session.emit(events.APPROVAL_REQUEST, events.SYSTEM, id=request_id, turn=session.turn,
                      tool=tool.name, summary=request.summary,
                      detail=request.detail + (f"\n(auto mode asks because {why})" if why else ""),
-                     risk=request.risk, project=root,
+                     risk=request.risk, project=project,
                      expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
         try:
             slot["done"].wait(max(0.0, expires - time.time()))
@@ -293,7 +334,7 @@ class Approvals:
         by = str(answer.get("by") or "local")
         reason = str(answer.get("reason") or "")[:500]
         if answer.get("decision") == "approve":
-            rule = self.policy.remember(request, root, by) if answer.get("always") else None
+            rule = self.policy.remember(request, project, by) if answer.get("always") else None
             self._decided(request_id, "approved", by, answer.get("connection"), bool(rule))
             return None
         self._decided(request_id, "denied", by, answer.get("connection"), reason=reason)
@@ -343,7 +384,7 @@ class Approvals:
         with self.lock:
             waiting = [(i, s) for i, s in self.waiting.items() if s["answer"] is None]
         for request_id, slot in waiting:
-            verdict, _ = self.policy.decide(slot["request"], slot["root"], self.session.mode)
+            verdict, _ = self.policy.decide(slot["request"], slot["root"], self.session.mode, slot["project"])
             if verdict != "ask":
                 self.answer({"id": request_id, "decision": "approve" if verdict == "allow" else "deny",
                              "by": by, "connection": connection,
@@ -378,10 +419,16 @@ class Session:
         self.n_ctx = n_ctx  # the model's context, if the server says
         self.prefill_tps: float | None = None  # measured; sizes an automatic budget
         self.hands = {h for h in (args.hands or "read").split(",") if h in HANDS} | {"read"}
+        self.worker = agents.find(args.agent) if args.agent else None  # DAEX's own worker; None: Icarus
+        self.actor = {"kind": "worker", "name": self.worker.title} if self.worker else events.ICARUS
         self.mode = args.mode
         self.fragment = fragment(surface, caps)
         self.approvals = Approvals(self, gate.Policy(args.approvals))
-        self.team = Team(self) if args.team else None
+        self.web = None if self.worker or not args.team else web.Web(
+            lambda: daexconfig.load(args.config), lambda: page_chars(self.agent.memory.max_tokens))
+        self.team = Team(self) if args.team and not self.worker else None
+        if self.team and self.team.ready() and daexconfig.load(args.config)["agent"].get("orchestrate", True):
+            self.hands = {"read"}  # the work is others': he looks things up, hands out and reports
         self.agent = self._make_agent()
         self.turn: int | None = None  # the client's number for the question being answered
 
@@ -406,13 +453,18 @@ class Session:
         self.prefill_tps = max(tps, self.prefill_tps or 0.0)
         self.agent.memory.max_tokens = self.budget
 
-    def emit(self, event_type: str, actor: dict = events.ICARUS, **data) -> None:
-        write(self.stream.event(event_type, data, actor))
+    def emit(self, event_type: str, actor: dict | None = None, **data) -> None:
+        write(self.stream.event(event_type, data, actor or self.actor))
 
     def error(self, code: str, message: str, turn: int | None = None) -> None:
         self.emit(events.ERROR, events.SYSTEM, turn=turn, code=code, message=message)
 
     # ---- the open project ----
+    @property
+    def home(self) -> str:
+        """The project's own folder, which rules and requests name: a worker's root is a copy of it."""
+        return str(self.args.project if self.worker else self.root)
+
     def projects(self) -> list["projects.Project"]:
         return projects.load(self.projects_file)
 
@@ -421,16 +473,21 @@ class Session:
         """The open project's name; a folder opened with --root that is not listed keeps its own."""
         if self.root is None:
             return None
-        found = projects.find(str(self.root), self.projects())
-        return found.name if found else projects.name_for(self.root)
+        found = projects.find(self.home, self.projects())
+        return found.name if found else projects.name_for(Path(self.home))
 
     def _system(self) -> str:
+        if self.worker:
+            return system_prompt(self.root, self.hands) + WORKER_PROMPT.format(
+                project=self.project, branch=self.args.branch) + self.fragment
         names = [p.name for p in self.projects()]
-        team = TEAM_PROMPT if self.root and self.team and self.team.tools(True) else ""
-        return system_prompt(self.root, self.hands, names or None) + team + self.fragment
+        team = self.team.prompt(self.root is not None, bool(self.hands - {"read"})) if self.team else ""
+        return system_prompt(self.root, self.hands, names or None) + team + (web.PROMPT if self.web else "") + self.fragment
 
     def _tools(self, page) -> list:
         tools = agent_tools(self.root, self.hands, page=page) if self.root else []
+        if self.worker:  # it stays in its copy, and hands nothing on
+            return tools
         listed = self.projects()
         if listed:
             names = [p.name for p in listed]
@@ -444,6 +501,8 @@ class Session:
                  "required": ["name"]},
                 self._open_project_tool,
             ))
+        if self.web:
+            tools += self.web.tools()
         if self.team:
             tools += self.team.tools(self.root is not None)
         return tools
@@ -522,6 +581,8 @@ class Session:
             return model.chat(messages, tools, temperature=self.temperature(model), max_tokens=2048)
 
         def on_tool(call: ToolCall, output: str) -> None:
+            if self.web and call.name == "read_file":  # not what echoes the model's own words, as search does
+                self.web.saw(output)
             try:
                 args = json.loads(call.arguments or "{}")
             except json.JSONDecodeError:
@@ -575,6 +636,10 @@ class Session:
             memory.tokens_per_char = float(saved.get("tokens_per_char", memory.tokens_per_char))
             # Notes are pinned in one message; find it again so it is replaced, not repeated.
             memory.find_pinned()
+            if self.web:  # what was shown before the restart can still be opened
+                for m in memory.messages:
+                    if m.get("role") == "user" or (m.get("role") == "tool" and str(m.get("content")).startswith(web.MARK)):
+                        self.web.saw(str(m.get("content")))
             return len(memory.messages)
         except (OSError, ValueError, KeyError, TypeError):
             return 0
@@ -608,6 +673,8 @@ class Session:
         self.turn = turn
         memory = self.agent.memory
         saved = list(memory.messages)
+        if self.web:
+            self.web.saw(text)
 
         def restore() -> None:
             memory.messages = saved
@@ -615,23 +682,47 @@ class Session:
 
         try:
             result = self.agent.run(text)
+            kept, said = self._keep(text) if self.worker else (None, "")
         except KeyboardInterrupt:
             restore()
-            self.error("stopped", "stopped; that question was forgotten", turn)
+            self._cut_off(text, "it was stopped")
+            self.error("stopped", "stopped; what it had changed is still in its copy" if self.worker
+                       else "stopped; that question was forgotten", turn)
             return
         except ConnectionError as exc:
             restore()
+            self._cut_off(text, "the model could not be reached")
             self.error("model", str(exc), turn)
             return
         except Exception as exc:  # a bug must not take the conversation down with it
             restore()
+            self._cut_off(text, "something went wrong")
             self.error("internal", f"{type(exc).__name__}: {exc}", turn)
             return
         finally:
             self.turn = None
         self.save()
-        self.emit(events.MESSAGE_FINAL, turn=turn, text=result.reply, done=result.done,
-                  reason=result.reason, turns=result.turns)
+        self.emit(events.MESSAGE_FINAL, turn=turn, text="\n\n".join(t for t in (result.reply, said) if t), done=result.done,
+                  reason=result.reason, turns=result.turns, **({"changes": kept} if kept else {}))
+
+    # ---- a worker's turn leaves files behind, whatever became of the turn ----
+    def _keep(self, task: str) -> tuple[dict | None, str]:
+        if self.mode == "read":
+            return None, ""
+        before = signal.signal(signal.SIGINT, signal.SIG_IGN)  # a stop now would cut git off halfway
+        try:
+            return worktree.keep(self.args.project, self.root, self.args.branch, task, self.worker.title)
+        finally:
+            signal.signal(signal.SIGINT, before)
+
+    def _cut_off(self, text: str, why: str) -> None:
+        """A worker told to go on must know that its copy is not as it was before the task."""
+        if self.worker:
+            self.agent.memory.messages += [
+                {"role": "user", "content": text},
+                {"role": "assistant", "content": f"(I was cut off before I finished this: {why}. What I had "
+                 "changed is still in the folder, so I must look at the files before going on.)"}]
+            self.save()
 
 
 class Inbox:
@@ -753,7 +844,10 @@ def main() -> int:
     parser.add_argument("--approvals", type=Path, help="the approvals policy (gate.py)")
     parser.add_argument("--projects", type=Path, help="the projects list (default: projects.py's)")
     parser.add_argument("--team", action="store_true",
-                        help="offer the tools that hand work to other agents (the Portal runs them)")
+                        help="offer the tools that hand work to other agents (the Portal runs them) and look things up on the web")
+    parser.add_argument("--agent", default="", help="be this worker instead of Icarus (agents.py's built-in one)")
+    parser.add_argument("--project", type=Path, help="the project a worker's --root is a copy of")
+    parser.add_argument("--branch", default="", help="the git branch a worker's copy is on")
     parser.add_argument("--turns-from", type=int, default=0,
                         help="the last turn number already used (a restarted worker goes on from it)")
     args = parser.parse_args()
@@ -776,7 +870,7 @@ def main() -> int:
             model = providers.from_endpoint(args.endpoint.rstrip("/"))
             summarizer = None
         else:
-            model = providers.make(daexconfig.model_for(cfg, "main"))
+            model = providers.make(daexconfig.model_for(cfg, "worker" if args.agent else "main"))
             memory_spec = (cfg.get("models") or {}).get("memory")
             summarizer = providers.make(daexconfig.model_for(cfg, "memory")) if memory_spec else None
     except providers.ProviderError as exc:
@@ -810,7 +904,8 @@ def main() -> int:
     restored = session.load()
     session.emit(events.HELLO, events.SYSTEM, session=session.stream.session,
                  conversation=session.stream.conversation, surface=session.surface,
-                 root=str(session.root) if session.root else None, project=session.project,
+                 root=session.home if session.root else None, project=session.project,
+                 **({"agent": {"name": session.worker.name, "title": session.worker.title, "model": model.model}} if session.worker else {}),
                  projects=[{"name": p.name, "root": p.root} for p in session.projects()],
                  endpoint=model.url, model=model.describe(),
                  budget=session.agent.memory.max_tokens, hands=sorted(session.hands), mode=session.mode,
@@ -835,6 +930,8 @@ def main() -> int:
                     inbox.busy.clear()
             elif event["type"] == events.SESSION_NEW:
                 session.forget()
+            elif event["type"] == events.PROJECT_OPEN and session.worker:
+                session.error("unsupported", f"{session.worker.title} stays with its copy of {session.project}")
             elif event["type"] == events.PROJECT_OPEN:
                 session.open_request(event["data"])
             elif event["type"] == events.HELLO:

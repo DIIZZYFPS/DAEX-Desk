@@ -1,6 +1,6 @@
 """A session: one agent worker process and the connections following it (ADR-0003, section 2).
 
-The worker is agent_stdio.py, or acp_worker.py when another agent answers (agents.py), speaking
+The worker is agent_stdio.py (Icarus, and DAEX's own worker) or acp_worker.py (the other agents), speaking
 the event protocol on its stdin and stdout. It keeps
 the turn rules (questions queue; a stop skips the queue). The session logs each of its events,
 renumbered by the log, then sends it to every connection. A worker that dies is started
@@ -16,6 +16,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 
+import agents
 import events
 import projects
 
@@ -94,8 +95,19 @@ class Session:
             except asyncio.TimeoutError:
                 raise RuntimeError(f"the agent did not start within {within} seconds") from None
 
+    @property
+    def builtin(self) -> bool:
+        """DAEX's own worker: the same program as Icarus, on the config's models."""
+        spec = agents.find(self.row.agent) if self.row.agent else None
+        return bool(spec and spec.builtin)
+
     def _command(self) -> list[str]:
         row, s = self.row, self.settings
+        if self.builtin:
+            return [str(REPO / "agent_stdio.py"), "--agent", row.agent, "--root", row.worktree,
+                    "--project", row.root, "--branch", row.branch, "--memory", row.memory,
+                    "--budget", str(s.worker_budget), "--max-turns", str(s.worker_turns),
+                    "--store", str(state_dir() / "memory.db"), "--hands", ",".join(s.hands)]
         if row.agent:
             return [str(REPO / "acp_worker.py"), "--agent", row.agent, "--cwd", row.worktree,
                     "--project", row.root, "--branch", row.branch, "--state", row.memory]
@@ -127,7 +139,7 @@ class Session:
         """New settings take effect for the next turn; a turn being answered is not cut short:
         the worker is restarted when the last one ends (see publish)."""
         self.settings = settings
-        if not self.running or self.row.agent:  # another agent has settings of its own
+        if not self.running or (self.row.agent and not self.builtin):  # another agent has settings of its own
             return
         if self.pending or self.delivering:
             self.stale = True

@@ -79,7 +79,7 @@ class Team:
         if spec is None:
             raise Refused(f"There is no agent called {agent}. There are: {', '.join(s.name for s in specs)}.")
         if not spec.installed:
-            raise Refused(f"{spec.title} is not installed here ({spec.command[0]})." + (f" {spec.install}" if spec.install else ""))
+            raise Refused(f"{spec.title} {spec.missing}")
         if not task:
             raise Refused(f"{spec.title} needs a task.")
         if not root:

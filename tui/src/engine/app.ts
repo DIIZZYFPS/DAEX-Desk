@@ -18,7 +18,7 @@ export interface SessionInfo { id: string; title: string; project: string | null
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */
 export type AgentEvent =
-  | { type: "ready"; restored: number; budget?: number; model?: ModelInfo; project?: string | null; root?: string | null; projects?: { name: string; root: string }[]; mode?: Mode; session?: string; parent?: string; who?: Who; agents?: AgentInfo[]
+  | { type: "ready"; restored: number; budget?: number; model?: ModelInfo; project?: string | null; root?: string | null; projects?: { name: string; root: string }[]; mode?: Mode; session?: string; parent?: string; hands?: string[]; who?: Who; agents?: AgentInfo[]
       clear?: boolean // another session than the one shown
       replay?: boolean } // its past follows, up to caughtUp
   | { type: "caughtUp"; busy: boolean } // busy: it is still answering
@@ -145,7 +145,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   let replaying = false, past: string | null = null
   let pick = 0, picked = "" // the suggested command under the arrow, for the line it was chosen on
   // project: the one open in the conversation (null: none); undefined until the agent says
-  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; model?: ModelInfo; usage?: Usage; project?: string | null; root?: string | null; session?: string; parent?: string; projects: { name: string; root: string }[]; who?: Who; agents: AgentInfo[] } = {
+  let agent: { state: "starting" | "ready" | "down"; error: string; tokens: number; budget: number; high: number; model?: ModelInfo; usage?: Usage; project?: string | null; root?: string | null; session?: string; parent?: string; hands?: string[]; projects: { name: string; root: string }[]; who?: Who; agents: AgentInfo[] } = {
     state: "starting", error: "", tokens: 0, budget: cfg?.budget ?? 16_000, high: 0.8, projects: [], agents: [],
   }
   // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
@@ -214,16 +214,19 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     return [where, model(), pct, chat.full ? "" : modeLabel(), env.link].filter(Boolean).join(" · ")
   }
 
+  /** he changes nothing himself: what needs doing goes to agents (agent.orchestrate) */
+  const handsOut = () => !agent.who && !!agent.hands && !agent.hands.includes("write") && !agent.hands.includes("run") && agent.agents.some((a) => a.installed)
   /** what he may do, in a word or two: setup's hands are the limit, the mode what they do now */
   function modeLabel(): string {
     if (agent.who) return mode === "read" ? "read only" : mode === "auto" ? "auto" : "asks first"
+    if (handsOut()) return mode === "read" ? "read only" : `hands out · ${mode === "auto" ? "auto" : "asks first"}`
     if (!cfg || cfg.hands.length < 2) return "reads only"
     if (mode === "read") return "read only"
     const can = cfg.hands.includes("run") ? (cfg.hands.includes("write") ? "changes, runs" : "runs commands") : "changes files"
     return `${can} · ${mode === "auto" ? "auto" : "asks first"}`
   }
   function setMode(to: Mode) {
-    if (!agent.who && (!cfg || cfg.hands.length < 2)) return say("He was only given reading. /settings gives him changing files and running commands.")
+    if (!agent.who && !handsOut() && (!cfg || cfg.hands.length < 2)) return say("He was only given reading. /settings gives him changing files and running commands.")
     if (!env.setMode?.(to)) return say("Not connected yet: the mode was not switched.")
     const m = MODES.find((x) => x.id === to)!
     say(`${m.name[0]!.toUpperCase() + m.name.slice(1)}: ${m.does}.`)
@@ -506,7 +509,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (!w) info.push(["", 0], ["Hands", SOFT], ["reads, lists and searches files", DIM])
       const how = mode === "auto" ? "asking if risky" : "asking first"
       if (w) {} // said above
-      else if (mode === "read" && cfg.hands.length > 1) info.push(["read only for now (Shift+Tab)", DIM])
+      else if (mode === "read" && (handsOut() || cfg.hands.length > 1)) info.push(["read only for now (Shift+Tab)", DIM])
+      else if (handsOut()) info.push([`hands work to agents, ${how}`, DIM])
       else {
         if (cfg.hands.includes("write")) info.push([`changes files, ${how}`, DIM])
         if (cfg.hands.includes("run")) info.push([`runs commands, ${how}`, DIM])
@@ -869,6 +873,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         if (ev.mode) mode = ev.mode
         agent.who = ev.who
         agent.parent = ev.parent || undefined
+        agent.hands = ev.hands
         if (ev.agents) agent.agents = ev.agents
         if (ev.session) agent.session = ev.session
         replaying = !!ev.replay

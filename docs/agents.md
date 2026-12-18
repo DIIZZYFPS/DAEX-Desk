@@ -10,8 +10,13 @@ followed, steered and stopped the same way, and goes on when the window closes.
 
 ## Letting Icarus hand it out
 
-Ask him ("have antigravity fix the failing test"), or let him decide: he is told to hand over
-coding work that is more than a small change. He still has his own write and run tools.
+Ask him for a change, or name who should do it ("have antigravity fix the failing test"). He does
+not write files or run commands himself: he looks things up (files, memory, the web), hands the
+work out and tells you what came of it. Work for nobody in particular goes to `workers.prefer`
+(`daex`, your own model). If no agent can be started, he keeps the hands setup gave him.
+
+`"agent": {"orchestrate": false}` gives him his own hands back beside the agents: worth it if your
+model answers one request at a time and small changes should not wait for a second conversation.
 
 | His tool | Does | Asks you |
 |---|---|---|
@@ -36,18 +41,26 @@ it is there for the team chat.
 
 ## What can be run
 
-Any program that speaks the [Agent Client Protocol](https://agentclientprotocol.com) v1 (ACP).
+`daex` is DAEX's own harness on your own model, whatever that is: local, hosted or a plan. It uses
+`models.worker` (`null`: the main model), so a small model can talk and a large one work, or the
+reverse. Every change and command it makes passes the session's mode and your rules. It may take
+`workers.maxTurns` (50) steps for a task: a guess at a fair size, more than the 15 a question gets;
+0 is no limit. Icarus and his workers may share one server: one that answers a single request at a
+time makes them wait for each other. A provider's `timeout` (300 seconds) covers that wait.
+
+The others are any program that speaks the [Agent Client Protocol](https://agentclientprotocol.com) v1 (ACP).
 `agents.py` knows how to start these once they are installed and signed in:
 
 | Name | Needs | Tried with DAEX (2026-12-18, Linux) |
 |---|---|---|
+| `daex` (`local`) | a model in the config, and changing files or running commands allowed in setup | yes: whole tasks, with a local Qwen4 35B |
 | `antigravity` (`agy`) | `agy` 1.5 or newer | yes: whole tasks |
 | `opencode` | `opencode` | starts; no task given yet |
 | `claude` | `npm i -g @agentclientprotocol/claude-agent-acp` (uses the Claude Code you have) | no |
 | `codex` | `npm i -g @agentclientprotocol/codex-acp` | no |
 | `gemini` | `gemini`; Google no longer serves it to personal accounts: use `antigravity` | refused by Google |
 
-Each runs unmodified, under its own sign-in and plan. DAEX does not read its credentials.
+The others run unmodified, under their own sign-in and plan. DAEX does not read their credentials.
 
 The config changes these and adds others ([config.md](config.md)):
 
@@ -56,7 +69,7 @@ The config changes these and adds others ([config.md](config.md)):
   "antigravity": {"model": "gemini-4-neon"},
   "mine": {"title": "Mine", "command": ["my-agent", "--acp"], "env": {"MY_KEY": "secret:my-key"}}
 },
-"workers": {"max": 3, "chain": 6, "copyMB": 1000}
+"workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000}
 ```
 
 `workers.max` is how many may work at once; 0 is no limit. 3 is ADR-0002's cautious start and
@@ -87,7 +100,8 @@ git history to tell what changed. Your folder is not made a repository.
 
 ## What it may do
 
-The session's mode (read only, asks first, auto) and your approval rules decide what the agent
+For `daex`, the session's mode (read only, asks first, auto) and your approval rules hold for every
+change and command, and setup's "What may it do?" is the limit. For the others they decide what the agent
 **asks leave for**. What it does not ask, DAEX cannot refuse: an agent whose own settings allow
 everything (Antigravity's `toolPermission: always-proceed`, for one) acts in any mode. The
 session says so when it happens. The copy keeps its edits out of your checkout as long as it stays
@@ -99,6 +113,7 @@ Starting, directing and landing need the `approve` permission on a paired device
 ## How it fits
 
     TUI, phone ── Portal ── acp_worker.py ── the agent (ACP over stdio)
+                        ├── agent_stdio.py --agent daex (your model, in a copy)
                         └── agent_stdio.py (Icarus)
 
 `acp_worker.py` speaks the same events as `agent_stdio.py`, so clients need nothing new to follow
@@ -109,6 +124,5 @@ reports. Those three stay between the Portal and his process: a client may not s
 
 ## Not yet
 
-- The local model as a worker, after which Icarus gives up his own write and run tools.
 - Limits on messages and spending (ADR-0002) beyond `workers.max` and `workers.chain`.
 - Agents talking to each other, and the team chat.

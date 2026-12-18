@@ -471,12 +471,7 @@ class Worker:
         """Commit what the turn changed to the agent's branch, and say where it is."""
         if self.mode == "read":
             return None, ""
-        try:
-            worktree.commit(self.args.cwd, task, self.spec.title)
-        except worktree.WorktreeError as exc:
-            return None, f"({exc})"
-        kept = worktree.changes(self.args.project, self.args.cwd, self.args.branch)
-        return kept, f"({kept['stat']}, in its own copy; /land brings it into your project)" if kept else ""
+        return worktree.keep(self.args.project, self.args.cwd, self.args.branch, task, self.spec.title)
 
     # ---- events in ----
     async def read(self) -> None:

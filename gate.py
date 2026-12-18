@@ -111,7 +111,7 @@ def describe(tool: str, args: dict, root: Path) -> Request:
     if tool == "delegate":  # a rule allows an agent, whatever the task
         agent, task = str(args.get("agent", "")), str(args.get("task", ""))
         return Request(tool, agent, f"hand a task to {agent}: {_one_line(task, 100)}",
-                       f"{task[:DETAIL_CHARS]}\n(in its own copy of the project, under its own settings: it may not ask before it acts)", "execute")
+                       f"{task[:DETAIL_CHARS]}\n(in its own copy of the project)", "execute")
     if tool == "land_worker":  # work nobody has looked at yet: always asked
         worker = str(args.get("worker", ""))
         return Request(tool, worker, f"bring {worker}'s work into {root.name if root else 'the project'}", "", "sensitive")

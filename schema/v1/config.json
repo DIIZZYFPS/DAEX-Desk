@@ -18,6 +18,7 @@
       "type": "object",
       "properties": {
         "main": { "$ref": "#/$defs/modelOrNull", "description": "answers and uses the tools" },
+        "worker": { "$ref": "#/$defs/modelOrNull", "description": "does the work handed to DAEX's own worker (agent daex); null: main" },
         "memory": { "$ref": "#/$defs/modelOrNull", "description": "summaries when agent.compaction is summary; null: main" },
         "embed": { "$ref": "#/$defs/modelOrNull", "description": "vectors for recall; null: keyword search only" }
       }
@@ -28,8 +29,9 @@
         "budget": { "type": "integer", "minimum": 0, "description": "context budget in tokens; 0 sizes it from the model" },
         "maxTurns": { "type": "integer", "minimum": 1 },
         "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
-        "hands": { "type": "array", "items": { "enum": ["read", "write", "run"] }, "uniqueItems": true },
-        "compaction": { "enum": ["extractive", "summary"] }
+        "hands": { "type": "array", "items": { "enum": ["read", "write", "run"] }, "uniqueItems": true, "description": "what your own model may do: Icarus, or the worker daex when he hands the work out" },
+        "compaction": { "enum": ["extractive", "summary"] },
+        "orchestrate": { "type": "boolean", "description": "Icarus hands changes and commands to other agents instead of making them himself; false: he uses his own hands as well" }
       }
     },
     "agents": {
@@ -51,8 +53,19 @@
       "type": "object",
       "properties": {
         "max": { "type": "integer", "minimum": 0, "description": "how many agents may work at once; 0 is no limit" },
+        "prefer": { "type": "string", "description": "the agent Icarus hands work to when the user names none; if it is not installed, the first that is" },
+        "maxTurns": { "type": "integer", "minimum": 0, "description": "steps DAEX's own worker may take for one task; 0 is no limit" },
         "chain": { "type": "integer", "minimum": 0, "description": "how many rounds of handing out work and reading the results Icarus may go through before the user says something; 0 is no limit" },
         "copyMB": { "type": "integer", "minimum": 0, "description": "the largest folder, in megabytes, copied for an agent when it is not under git; 0 is no limit" }
+      }
+    },
+    "web": {
+      "type": "object",
+      "description": "how Icarus searches the web (web.py); reading a page needs no set-up",
+      "properties": {
+        "search": { "enum": ["tavily", "searxng", "off"], "description": "tavily: hosted, needs a key; searxng: a server of your own" },
+        "key": { "type": "string", "description": "Tavily's key: secret:NAME or env:VAR; TAVILY_API_KEY in the environment works too" },
+        "url": { "type": "string", "description": "the SearXNG server, with json among its search.formats" }
       }
     },
     "portal": {
@@ -73,6 +86,7 @@
         "kind": { "enum": ["openai", "anthropic", "chatgpt"], "description": "chatgpt: a ChatGPT plan, signed in with `daex login chatgpt`; it has no key" },
         "url": { "type": "string", "pattern": "^https?://", "description": "the /v1 base for openai; https://api.anthropic.com by default for anthropic" },
         "key": { "type": "string", "description": "secret:NAME (secrets.json), env:VAR, or the key itself (not advised)" },
+        "timeout": { "type": "number", "exclusiveMinimum": 0, "description": "seconds to wait for an answer, the server's queue included; default 300" },
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "sendReasoning": { "type": "boolean", "description": "send reasoning_content back (llama.cpp templates); default: only to servers on this machine or network" }
       },

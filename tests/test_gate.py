@@ -14,6 +14,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPO)]
 
+import daexconfig  # noqa: E402
 import gate  # noqa: E402
 from harness import Agent, Reply, Tool, ToolCall  # noqa: E402
 import test_portal  # noqa: E402
@@ -345,8 +346,9 @@ class PortalGateTest(test_portal.PortalTest):
     def setUp(self):
         super().setUp()
         config = Path(self.tmp.name) / "config/daex/config.json"
-        saved = json.loads(config.read_text())
-        config.write_text(json.dumps({**saved, "hands": ["read", "write"]}))
+        cfg = daexconfig.load(config)
+        cfg["agent"].update(hands=["read", "write"], orchestrate=False)  # he writes himself here
+        daexconfig.save(cfg, config)
 
     def test_a_waiting_request_reaches_a_client_that_joins_and_is_recorded(self):
         self.model.script = [reply(calls=[("write_file", {"path": "a.txt", "content": "x"})]),

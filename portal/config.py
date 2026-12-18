@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,6 +30,8 @@ class Settings:
     endpoint: str = ""  # the main model's server, when it is OpenAI-compatible (lent to devices)
     budget: int = 0  # 0: sized from the model (harness.size_budget)
     max_turns: int = 15
+    worker_budget: int = 0  # the same for DAEX's own worker (agents.py)
+    worker_turns: int = 50
     hands: tuple[str, ...] = ("read",)  # what the agent may do; write and run are gated
     lend: str = "local"  # lend the main model to devices: local, any or off
     lent_key: str | None = None  # the key the lent model needs upstream, if any
@@ -40,10 +43,13 @@ class Settings:
         cfg = daexconfig.load()
         main = daexconfig.model_for(cfg, "main") or {}
         agent = cfg["agent"]
+        budget, own = int(agent.get("budget") or 0), (cfg.get("models") or {}).get("worker")
         return cls(
             root=str(cfg.get("root") or cls.root),
             endpoint=str(main.get("url") or "") if main.get("kind") == "openai" else "",
-            budget=int(agent.get("budget") or 0),
+            budget=budget,
+            worker_budget=0 if own else budget,  # a set budget was chosen for the main model
+            worker_turns=int((cfg.get("workers") or {}).get("maxTurns") or 0) or sys.maxsize,
             max_turns=int(agent.get("maxTurns") or cls.max_turns),
             hands=tuple(h for h in agent.get("hands") or ["read"] if h in ("read", "write", "run")),
             lend=str(cfg["portal"].get("lendModel") or "local"),

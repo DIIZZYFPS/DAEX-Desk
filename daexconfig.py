@@ -14,12 +14,14 @@ Everything reads its settings here: the Portal and the agents it runs, the `daex
       "models": {
         "main":   {"provider": "local", "model": "Qwen4-35B", "context": 0},
         "memory": null,                              summaries; null: the main model
+        "worker": null,                              DAEX's own worker (agents.py); null: the main model
         "embed":  {"provider": "embed"}              recall's vectors; null: keywords only
       },
       "agent":  {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
                  "compaction": "extractive"},
       "agents":  {"antigravity": {"model": "gemini-4-neon"}},   coding agents to hand work to (agents.py)
       "workers": {"max": 3},                       how many work at once; 0: no limit
+      "web":    {"search": "tavily", "key": "secret:tavily"},   looking things up (web.py)
       "portal": {"port": 8795, "lendModel": "local", "localOnly": false},
       "tui":    {"look": {...}}
     }
@@ -45,8 +47,9 @@ from urllib.parse import urlsplit
 
 VERSION = 2
 KINDS = ("openai", "anthropic", "chatgpt")  # chatgpt: a ChatGPT plan, signed in (chatgpt_auth.py)
-ROLES = ("main", "memory", "embed")
+ROLES = ("main", "worker", "memory", "embed")
 HANDS = ("read", "write", "run")
+WEB = ("tavily", "searxng", "off")
 LEND = ("local", "any", "off")
 COMPACTION = ("extractive", "summary")
 ANTHROPIC_URL = "https://api.anthropic.com"
@@ -57,11 +60,12 @@ DEFAULTS: dict = {
     "you": "",
     "root": "",
     "providers": {},
-    "models": {"main": None, "memory": None, "embed": None},
+    "models": {"main": None, "worker": None, "memory": None, "embed": None},
     "agent": {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
-              "compaction": "extractive"},
+              "compaction": "extractive", "orchestrate": True},
     "agents": {},
-    "workers": {"max": 3, "chain": 6, "copyMB": 1000},
+    "workers": {"max": 3, "prefer": "daex", "maxTurns": 50, "chain": 6, "copyMB": 1000},
+    "web": {"search": "tavily", "key": "secret:tavily", "url": ""},
     "portal": {"port": 8795, "lendModel": "local", "localOnly": False},
     "tui": {"look": {}},
 }
@@ -171,6 +175,8 @@ def validate(cfg: dict) -> list[str]:
             problems.append(f"provider {name}: kind must be one of {', '.join(KINDS)}")
         if p.get("kind") == "openai" and not p.get("url"):
             problems.append(f"provider {name}: an openai provider needs a url")
+        if "timeout" in p and (not isinstance(p["timeout"], (int, float)) or p["timeout"] <= 0):
+            problems.append(f"provider {name}: timeout must be a number of seconds")
         if p.get("url") and urlsplit(str(p["url"])).scheme not in ("http", "https"):
             problems.append(f"provider {name}: url must start with http:// or https://")
         if p.get("kind") == "anthropic" and not p.get("key"):
@@ -203,6 +209,8 @@ def validate(cfg: dict) -> list[str]:
         problems.append(f"agent.hands may hold only {', '.join(HANDS)}")
     if agent.get("compaction") not in COMPACTION:
         problems.append(f"agent.compaction must be one of {', '.join(COMPACTION)}")
+    if not isinstance(agent.get("orchestrate"), bool):
+        problems.append("agent.orchestrate must be true or false")
     agents = cfg.get("agents")
     if not isinstance(agents, dict):
         problems.append("agents must be an object of named agents")
@@ -214,12 +222,24 @@ def validate(cfg: dict) -> list[str]:
     most = (cfg.get("workers") or {}).get("max")
     if not isinstance(most, int) or most < 0:
         problems.append("workers.max must be a number, or 0 for no limit")
+    steps = (cfg.get("workers") or {}).get("maxTurns")
+    if not isinstance(steps, int) or steps < 0:
+        problems.append("workers.maxTurns must be a number of steps, or 0 for no limit")
+    if not isinstance((cfg.get("workers") or {}).get("prefer"), str):
+        problems.append("workers.prefer must be an agent's name")
     chain = (cfg.get("workers") or {}).get("chain")
     if not isinstance(chain, int) or chain < 0:
         problems.append("workers.chain must be a number of rounds, or 0 for no limit")
     size = (cfg.get("workers") or {}).get("copyMB")
     if not isinstance(size, int) or size < 0:
         problems.append("workers.copyMB must be a number of megabytes, or 0 for no limit")
+    web = cfg.get("web")
+    if not isinstance(web, dict) or web.get("search") not in WEB:
+        problems.append(f"web.search must be one of {', '.join(WEB)}")
+    elif web.get("url") and urlsplit(str(web["url"])).scheme not in ("http", "https"):
+        problems.append("web.url must start with http:// or https://")
+    elif web["search"] == "searxng" and not web.get("url"):
+        problems.append("web.url must name the SearXNG server")
     portal = cfg.get("portal") or {}
     if portal.get("lendModel") not in LEND:
         problems.append(f"portal.lendModel must be one of {', '.join(LEND)}")
@@ -282,9 +302,9 @@ def is_reference(ref: str | None) -> bool:
 # ---- what a role runs on ----
 def model_for(cfg: dict, role: str = "main") -> dict | None:
     """The provider and model a role uses, as one dict (kind, url, key, model, context...),
-    the key resolved. The memory role falls back to main; None when the role has none."""
+    the key resolved. The memory and worker roles fall back to main; None when the role has none."""
     m = (cfg.get("models") or {}).get(role)
-    if m is None and role == "memory":
+    if m is None and role in ("memory", "worker"):
         m = (cfg.get("models") or {}).get("main")
     if not isinstance(m, dict):
         return None
@@ -317,7 +337,7 @@ def is_local(url: str | None) -> bool:
 
 def signature(cfg: dict) -> str:
     """Changes when anything an agent was started with changes (a worker then restarts)."""
-    agent_part = {k: cfg.get(k) for k in ("providers", "models", "agent", "agents")}
+    agent_part = {k: cfg.get(k) for k in ("providers", "models", "agent", "agents", "workers")}
     keys = {name: resolve(p.get("key")) for name, p in (cfg.get("providers") or {}).items()
             if isinstance(p, dict)}
     blob = json.dumps([agent_part, keys], sort_keys=True, default=str)
@@ -365,7 +385,7 @@ def parse_value(text: str):
 def shown(cfg: dict) -> dict:
     """The config to print: keys written into it are hidden (references are not secret)."""
     out = copy.deepcopy(cfg)
-    for p in (out.get("providers") or {}).values():
+    for p in [*(out.get("providers") or {}).values(), out.get("web")]:
         if isinstance(p, dict) and p.get("key") and not is_reference(p["key"]):
             p["key"] = "••••" + str(p["key"])[-4:]
     return out

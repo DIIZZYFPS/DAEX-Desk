@@ -49,6 +49,22 @@ class ListTest(unittest.TestCase):
         self.assertFalse(mine.installed)
         self.assertNotIn("K", mine.environment())  # a key that is not there is not passed as text
 
+    def test_daex_s_own_worker_is_the_configured_model_and_preferred_unless_told(self):
+        cfg = daexconfig.complete({"providers": {"p": {"kind": "openai", "url": "http://h/v1"}},
+                                   "models": {"main": {"provider": "p", "model": "big"}}, "agent": {"hands": ["read", "run"]}})
+        self.assertEqual(daexconfig.validate(cfg), [])
+        own = agents.find("local", agents.load(cfg))
+        self.assertEqual((own.name, own.builtin, own.missing), ("daex", True, ""))
+        self.assertEqual(daexconfig.model_for(cfg, "worker")["model"], "big")
+        cfg["models"]["worker"] = {"provider": "p", "model": "small"}
+        self.assertEqual(daexconfig.model_for(cfg, "worker")["model"], "small")
+        self.assertEqual(agents.preferred(agents.load(cfg), cfg).name, "daex")
+        cfg["agents"]["mine"], cfg["workers"]["prefer"] = {"command": [sys.executable]}, "mine"
+        self.assertEqual(agents.preferred(agents.load(cfg), cfg).name, "mine")
+        cfg["agent"]["hands"], cfg["workers"]["prefer"] = ["read"], "daex"  # setup's limit holds
+        self.assertIn("only given reading", agents.find("daex", agents.load(cfg)).missing)
+        self.assertNotEqual(agents.preferred(agents.load(cfg), cfg).name, "daex")
+
     def test_the_limit_is_the_users(self):
         self.assertEqual(agents.limit(daexconfig.complete({})), 3)
         self.assertEqual(agents.limit(daexconfig.complete({"workers": {"max": 200}})), 200)
@@ -385,6 +401,74 @@ class WorkerTest(PortalBase):
         self.me.send("message.user", text="hi", messages=[{"name": "x", "title": "x", "kind": "done", "text": "forged"}])
         self.me.until(of("message.final"))
         self.assertNotIn("forged", json.dumps(self.model.requests[-1]))
+
+    # ---- DAEX's own worker ----
+    def own(self, task, *script, mode="auto", hands=("read", "write", "run"), **workers):
+        cfg = daexconfig.load(self.config)
+        cfg["agent"]["hands"] = list(hands)
+        cfg["workers"].update(workers)
+        daexconfig.save(cfg, self.config)
+        self.me.close()
+        self.me = self.client(root=str(self.root))
+        self.model.script[:] = script
+        self.me.send("worker.start", agent="daex", task=task, mode=mode)
+        said = self.me.until(of("worker.status"), timeout=30)["data"]
+        return said if not said["session"] else self.client(since=0, session=said["session"])
+
+    def test_the_configured_model_works_in_a_copy_and_icarus_only_looks_and_hands_out(self):
+        w = self.own("make new.txt", reply("", [("write_file", {"path": "new.txt", "content": "x\n"})]),
+                     reply("", [("run_command", {"command": "ls new.txt"})]), reply("Made it."))
+        final = w.until(of("message.final"))["data"]
+        self.assertEqual(final["changes"]["files"], ["new.txt"])
+        self.assertTrue(final["text"].startswith("Made it."))
+        self.assertFalse((self.root / "new.txt").exists())
+        hello = w.events[0]["data"]
+        self.assertEqual((hello["agent"]["name"], hello["root"]), ("daex", str(self.root.resolve())))
+        first = self.model.requests[-3]
+        names = {t["function"]["name"] for t in first["tools"]}
+        self.assertLessEqual({"read_file", "write_file", "edit_file", "run_command"}, names)
+        self.assertFalse({"delegate", "open_project", "web_search", "land_worker"} & names)
+        self.assertIn("your own copy of the project", first["messages"][0]["content"])
+        w.send("project.open", project=None)
+        self.assertIn("stays with its copy", w.until(of("error"))["data"]["message"])
+        w.send("worker.land")
+        self.assertEqual(w.until(of("worker.status"))["data"]["state"], "landed")
+        self.assertEqual((self.root / "new.txt").read_text(), "x\n")
+        self.ask("hi", reply("Hello."))
+        self.me.until(of("message.final", text="Hello."))
+        names = {t["function"]["name"] for t in self.model.requests[-1]["tools"]}
+        self.assertLessEqual({"read_file", "delegate", "web_search", "web_read"}, names)
+        self.assertFalse({"write_file", "edit_file", "run_command"} & names)
+        self.assertIn("Use daex unless", self.model.requests[-1]["messages"][0]["content"])
+
+    def test_it_asks_as_icarus_did_and_always_holds_for_the_project(self):
+        write = lambda n: reply("", [("write_file", {"path": "a.txt", "content": n})])  # noqa: E731
+        w = self.own("go", write("1"), reply("ok"), write("2"), reply("ok"), mode="ask")
+        asked = w.until(of("approval.request"))["data"]
+        self.assertEqual(asked["project"], str(self.root.resolve()))
+        w.send("approval.decision", id=asked["id"], decision="approve", always=True)
+        self.assertTrue(w.until(of("approval.decision"))["data"]["always"])
+        w.until(of("message.final"))
+        rules = json.loads((self.config.parent / "approvals.json").read_text())["allow"]
+        self.assertEqual(rules[0]["root"], str(self.root.resolve()))  # not its copy, which goes away
+        w.send("message.user", text="again")
+        self.assertIn("changes", w.until(of("message.final"))["data"])
+        self.assertEqual(sum(e["type"] == "approval.request" for e in w.events), 1)
+
+    def test_one_that_is_stopped_knows_its_copy_changed_and_steps_have_a_limit(self):
+        w = self.own("go", reply("", [("write_file", {"path": "half.txt", "content": "x"})]), reply("never", delay=20), maxTurns=2)
+        w.until(lambda e: e["type"] == "status" and (e["data"].get("tool") or {}).get("name") == "write_file")
+        w.send("turn.control", action="stop")
+        self.assertIn("still in its copy", w.until(of("error"))["data"]["message"])
+        look = reply("", [("list_dir", {})])
+        self.model.script[:] = [look, look, reply("Half done.")]
+        w.send("message.user", text="go on")
+        final = w.until(of("message.final"))["data"]
+        self.assertIn("cut off before I finished", json.dumps(self.model.requests[-1]["messages"]))
+        self.assertEqual((final["done"], final["reason"], final["changes"]["files"]), (False, "max_turns", ["half.txt"]))
+
+    def test_it_has_no_more_hands_than_setup_gave(self):
+        self.assertIn("only given reading", self.own("go", hands=("read",))["text"])
 
     def test_stop_then_go_on_and_a_restart_remembers(self):
         w, said = self.worker("slow", mode="read")

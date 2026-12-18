@@ -81,17 +81,23 @@ wrote before) is read as version 2 and rewritten as it on the next save, or with
 - **providers**: the servers. `kind` is `openai` (llama.cpp, Ollama, vLLM, LM Studio, OpenAI,
   OpenRouter, Groq: anything that speaks `/v1/chat/completions`) or `anthropic` (the Messages
   API, with prompt caching and thinking kept across tool calls). `url` is optional for
-  `anthropic`; or `chatgpt` (a ChatGPT plan, signed in: below). `headers` adds request headers (OpenRouter's `HTTP-Referer`, for one).
+  `anthropic`; or `chatgpt` (a ChatGPT plan, signed in: below). `timeout` is how many seconds to wait for an answer (300). `headers` adds request headers (OpenRouter's `HTTP-Referer`, for one).
 - **models**: which provider and model each role uses. `main` answers. `memory` writes the
-  summaries when the history is compacted (`null`: the main model). `embed` gives recall its
+  summaries when the history is compacted, and `worker` does the work Icarus hands to DAEX's own
+  worker (`null` for either: the main model). `embed` gives recall its
   vectors (`null`: keyword search only). `context` (0: ask the server) and `maxOutput` are
   optional.
 - **agent**: `budget` is the history's token budget (0: sized from the model), `maxTurns` the
-  steps per question, `hands` what it may do (`read`, `write`, `run`; the last two ask first),
+  steps per question, `orchestrate` whether Icarus leaves changes and commands to agents (`true`)
+  or makes them himself too, `hands` what your model may do, as Icarus or as that worker (`read`, `write`, `run`; the last two ask first),
   `temperature` (not sent to Claude, which thinks), `compaction` (`extractive` or `model`).
 - **agents**, **workers**: the other coding agents work can be handed to, and how many may work
   at once (`workers.max`, 0: no limit); `workers.chain` is how many rounds of work Icarus may
   hand out before you say something (0: no limit). None need an entry to start with: [agents.md](agents.md).
+- **web**: how Icarus searches. `search` is `tavily` (hosted; `daex config key set tavily` keeps its
+  key), `searxng` (your own server at `url`, with `json` among its `search.formats`) or `off`.
+  Reading a page works without any of it. He opens only public addresses that you, a search, a
+  file or a page showed him, and treats what they say as material, not as instructions.
 - **portal**: its port (the model it lends is on the next one); `lendModel` says which main
   model paired devices may use: `local` (only one on this machine or network), `any` (a hosted
   one too, on your key and bill) or `off`; `localOnly` listens on this machine only.

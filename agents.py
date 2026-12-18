@@ -1,4 +1,9 @@
-"""The coding agents Icarus can hand work to: programs that speak the Agent Client Protocol.
+"""The coding agents Icarus can hand work to: DAEX's own, and programs that speak the Agent
+Client Protocol.
+
+`daex` is this harness itself (agent_stdio.py) on the config's models.worker, or the main model:
+a local one, a hosted one, whatever is set up. It has the hands given in setup, and every change
+and command it makes goes through gate.py. The others are separate programs.
 
 DAEX runs each one as it is published and as its user set it up: its sign-in, models and
 plan are its own, and DAEX never reads its credentials. Any ACP agent works. The ones below
@@ -22,6 +27,7 @@ from dataclasses import dataclass, field
 import daexconfig
 
 KNOWN: dict[str, dict] = {
+    "daex": {"title": "DAEX", "builtin": True, "aliases": ["local"]},
     "antigravity": {"title": "Antigravity", "command": ["agy", "acp"], "aliases": ["agy"],
                     "modes": {"read": "plan"}, "install": "https://antigravity.google (1.5 or newer)"},
     "claude": {"title": "Claude Code", "command": ["claude-agent-acp"], "modes": {"read": "plan"},
@@ -47,10 +53,21 @@ class AgentSpec:
     aliases: list[str] = field(default_factory=list)
     install: str = ""
     uses: dict[str, str] = field(default_factory=dict)  # variables naming a program already installed
+    builtin: bool = False  # this harness (agent_stdio.py), not a program of its own
+    problem: str = ""  # why the built-in one cannot work
+
+    @property
+    def missing(self) -> str:
+        """Why it cannot be started, to follow its name; "" when it can."""
+        if self.builtin:
+            return self.problem
+        if self.command and shutil.which(self.command[0]):
+            return ""
+        return f"is not installed here ({self.command[0] if self.command else 'no command'})." + (f" {self.install}" if self.install else "")
 
     @property
     def installed(self) -> bool:
-        return bool(self.command) and shutil.which(self.command[0]) is not None
+        return not self.missing
 
     def environment(self) -> dict[str, str]:
         """What its process gets: this one's, the programs it can reuse, and the config's."""
@@ -71,14 +88,32 @@ def load(cfg: dict | None = None) -> list[AgentSpec]:
     for name in [*KNOWN, *(n for n in mine if n not in KNOWN)]:
         own = mine.get(name) if isinstance(mine.get(name), dict) else {}
         spec = {**KNOWN.get(name, {}), **own}
-        if own.get("enabled") is False or not spec.get("command"):
+        builtin = bool(KNOWN.get(name, {}).get("builtin")) and not own.get("command")
+        if own.get("enabled") is False or not (spec.get("command") or builtin):
             continue
-        out.append(AgentSpec(name=name, title=str(spec.get("title") or name),
-                             command=[str(c) for c in spec["command"]], env=dict(spec.get("env") or {}),
+        out.append(AgentSpec(name=name, title=str(spec.get("title") or name), builtin=builtin,
+                             problem=_unready(cfg) if builtin else "",
+                             command=[str(c) for c in spec.get("command") or []], env=dict(spec.get("env") or {}),
                              modes=dict(spec.get("modes") or {}), model=str(spec.get("model") or ""),
                              aliases=list(spec.get("aliases") or []), install=str(spec.get("install") or ""),
                              uses=dict(spec.get("uses") or {})))
     return out
+
+
+def _unready(cfg: dict) -> str:
+    if daexconfig.model_for(cfg, "worker") is None:
+        return "has no model to work with: daex config shows what is set up."
+    if not {"write", "run"} & set((cfg.get("agent") or {}).get("hands") or []):
+        return "was only given reading: /settings gives it changing files and running commands."
+    return ""
+
+
+def preferred(specs: list[AgentSpec], cfg: dict | None = None) -> AgentSpec | None:
+    """Who gets work nobody was named for: workers.prefer, else the first that can be started."""
+    cfg = daexconfig.load() if cfg is None else cfg
+    ready = [s for s in specs if s.installed]
+    wanted = find(str((cfg.get("workers") or {}).get("prefer") or ""), ready)
+    return wanted or (ready[0] if ready else None)
 
 
 def find(name: str, specs: list[AgentSpec] | None = None) -> AgentSpec | None:

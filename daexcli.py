@@ -147,7 +147,7 @@ def _summary(cfg: dict, path: Path) -> None:
         key = ""
         if m.get("keyRef"):
             key = f", key {m['keyRef']}" + ("" if m.get("key") else _c("31", " (missing)"))
-        same = "  (= main)" if role == "memory" and explicit is None else ""
+        same = "  (= main)" if role in ("memory", "worker") and explicit is None else ""
         print(f"  {role:<7} {m.get('model') or '(the server’s)'} on {m['name']} ({m['kind']}, {where}{key}){same}  {_c('2', local)}")
     a = cfg["agent"]
     print(f"  agent   budget {a['budget'] or 'auto'}, {a['maxTurns']} turns, hands {', '.join(a['hands'])}, "
@@ -1096,7 +1096,7 @@ class Doctor:
                 elif role == "embed":
                     self.ok("embed: none (recall searches by keyword)")
                 continue
-            if role == "memory" and (cfg.get("models") or {}).get("memory") is None:
+            if role in ("memory", "worker") and (cfg.get("models") or {}).get(role) is None:
                 continue  # it is main's
             label = f"{role}: {spec.get('model') or '(the server’s)'} on {spec['name']}"
             key = (spec["name"], spec.get("model"), role == "embed")

@@ -199,6 +199,16 @@ def changes(project: Path, path: Path, branch: str) -> dict | None:
     return {"branch": branch, "stat": stat, "files": files.splitlines()[:200]}
 
 
+def keep(project: Path, path: Path, branch: str, task: str, agent: str) -> tuple[dict | None, str]:
+    """Commit what a turn changed to the agent's branch: the changes not landed yet, and a line to say so."""
+    try:
+        commit(path, task, agent)
+        kept = changes(project, path, branch)
+    except WorktreeError as exc:
+        return None, f"({exc})"
+    return kept, f"({kept['stat']}, in its own copy; /land brings it into your project)" if kept else ""
+
+
 def diff(project: Path, path: Path, branch: str) -> str:
     """What landing would bring in, to approve from."""
     out = (_git(path, "diff", BASE, "HEAD") if _is_copy(path) else _git(project, "diff", f"HEAD...{branch}"))[1]
