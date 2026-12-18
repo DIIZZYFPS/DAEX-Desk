@@ -6,33 +6,38 @@ One command for this machine, run from the checkout it lives in:
 
 A first install, from a clone: `./install.sh`. It checks for Python 3.10+, `websockets` and
 bun (and names the command for any that is missing: it installs nothing system-wide), links
-`daex` into `~/.local/bin`, then runs `daex update`. Flags pass through: `./install.sh --skip-tests`.
+`daex` into `~/.local/bin`, then runs `daex update`. Flags pass through: `./install.sh --no-build`.
 
 ```sh
 python3 daexcli.py install     # just the link: ~/.local/bin/daex → bin/daex
 daex                           # the TUI, from any folder (daex --setup, daex ~/Projects/x ...)
 daex ask "question"            # one answer in the terminal (daex.py)
-daex update                    # apply this checkout: tests, build, restart the Portal
-daex doctor [--fix] [--live]   # what is wrong, and how to fix it
+daex update                    # pull upstream when safe, check, build, restart the Portal
+daex doctor [--fix] [--live] [--tests]   # what is wrong, how to fix it; --tests runs the suites
 daex config ...                # the config, its providers and keys (below)
 daex status | restart          # the Portal
 daex portal ...                # the Portal's own commands (python -m portal ...)
 ```
 
-**`daex update`** applies the checkout as it is (`--pull` does `git pull --ff-only` first, on a
-clean tree):
+**`daex update`** brings the checkout up to its upstream branch when that is safe, and runs it:
 
-1. migrates and validates the config
-2. installs the TUI's packages if `package.json` or `bun.lock` changed
-3. runs both test suites (`--skip-tests` skips them); a failure stops it before anything restarts
-4. builds `tui/dist/daex-tui` (`--no-build` skips it)
+1. asks upstream what is new, and fast-forwards to it, listing the commits it takes in; it
+   does not pull over uncommitted changes, or when this branch has commits upstream lacks
+   (it says so, and applies the checkout as it is). `--no-pull` skips asking.
+2. migrates and validates the config
+3. installs the TUI's packages if `package.json` or `bun.lock` changed
+4. checks that the new code loads (every module the agent and the Portal run) and that the TUI
+   builds (`--no-build` skips building)
 5. installs the Portal's systemd user unit if there is none (`--no-unit` skips it)
 6. waits until no answer is running and no approval is waiting (`--wait N`, default 120 s;
    `--force` cuts them short), then restarts the Portal, and checks that the new one reports
    the checkout's code hash
 
-If the Portal already runs this code, it is left alone. A Portal started by hand or by the TUI
-is stopped and handed to the unit.
+If the new code does not load, or the Portal does not come back on it, the checkout goes back
+to the commit it was on (and the Portal restarts on that). If the Portal already runs this
+code, it is left alone. A Portal started by hand or by the TUI is stopped and handed to the
+unit. The test suites are not part of an update: `daex doctor --tests` runs them, and
+`daex update --tests` runs them too, before restarting.
 
 **`daex doctor`** checks the code and what it needs, the config (version, validity, file modes,
 keys written in the clear), every model role (reachable, key accepted, model listed, a one-tool
@@ -41,6 +46,9 @@ paired devices and Tailscale, and leftovers from older versions. It exits 1 if a
 `--fix` does what is safe: migrate the config, make files private, move keys into
 `secrets.json`, install the unit, restart a Portal on old code (when idle), remove the stale
 agent copy. `--live` also asks hosted models one tiny question, which costs a few tokens.
+`--tests` then runs both test suites (about 2 minutes), showing their progress as they go:
+the agent's test by test, with its module and the time so far, the TUI's file by file, and
+each failure the moment it happens.
 
 ## The config
 

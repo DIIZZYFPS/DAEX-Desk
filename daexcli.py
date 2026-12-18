@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -427,9 +428,9 @@ def parser() -> argparse.ArgumentParser:
     kset.add_argument("name")
     krm = ksub.add_parser("remove")
     krm.add_argument("name")
-    up = sub.add_parser("update", help="apply this checkout: rebuild, test, restart the Portal")
-    up.add_argument("--pull", action="store_true", help="git pull --ff-only first (the tree must be clean)")
-    up.add_argument("--skip-tests", action="store_true")
+    up = sub.add_parser("update", help="pull upstream when safe, check, rebuild, restart the Portal")
+    up.add_argument("--no-pull", action="store_true", help="apply the checkout as it is, without asking upstream")
+    up.add_argument("--tests", action="store_true", help="run both test suites before restarting (as daex doctor --tests)")
     up.add_argument("--no-build", action="store_true", help="leave the TUI binary as it is")
     up.add_argument("--wait", type=int, default=120,
                     help="seconds to wait for a running answer or approval before restarting")
@@ -438,6 +439,7 @@ def parser() -> argparse.ArgumentParser:
 
     doc = sub.add_parser("doctor", help="check everything; say how to fix what is wrong")
     doc.add_argument("--fix", action="store_true", help="fix what is safe to fix")
+    doc.add_argument("--tests", action="store_true", help="run both test suites too, with their progress (about 2 minutes)")
     doc.add_argument("--live", action="store_true",
                      help="ask hosted models one tiny question too (costs tokens); local ones are always asked")
 
@@ -664,9 +666,9 @@ def _step(name: str) -> None:
     print(_c("1", f"\n{name}"))
 
 
-def _run(cmd: list[str], cwd: Path = REPO, quiet: bool = False, timeout: int = 900) -> tuple[int, str]:
-    try:
-        out = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+def _run(cmd: list[str], cwd: Path | None = None, quiet: bool = False, timeout: int = 900) -> tuple[int, str]:
+    try:  # cwd: the checkout as it is now (REPO is read when called, not when defined)
+        out = subprocess.run(cmd, cwd=cwd or REPO, capture_output=True, text=True, timeout=timeout,
                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     except subprocess.TimeoutExpired:
         return 1, f"{' '.join(cmd)} took longer than {timeout}s"
@@ -681,29 +683,36 @@ def _stamp_file() -> Path:
 
 
 def update_cmd(args) -> int:
+    """Bring the checkout up to its upstream when that is safe, check the new code, and restart
+    the Portal on it; if the new code does not load or the Portal does not come back, go back
+    to the commit it was on and restart that."""
     import hashlib
     import time
     started = time.time()
     port = portal_port()
     head(f"daex update  {_tilde(REPO)}")
+    before = git("rev-parse", "HEAD")
 
-    if args.pull:
-        _step("pull")
-        if git("status", "--porcelain", "--untracked-files=no"):
-            return die("the checkout has uncommitted changes: commit or stash them, or update without --pull")
-        code, out = _run(["git", "pull", "--ff-only"])
-        if code:
-            return die(f"git pull failed:\n{out}")
-        ok(out.strip().splitlines()[-1] if out.strip() else "up to date")
+    pulled = False
+    if not args.no_pull:
+        _step("upstream")
+        pulled = pull_upstream()
+        if pulled is None:
+            return 1
+
+    def fail(message: str) -> int:
+        if pulled and before:
+            rollback(before, port, restarted=False)
+        return die(message + ("" if not pulled else "; the checkout is back where it was"))
 
     _step("config")
     if migrate_config():
-        return 1
+        return fail("the config could not be migrated")
     cfg, problems = daexconfig.read()
     for p in problems:
         bad(p)
     if problems:
-        return die("fix the config first (daex config edit), then update again")
+        return fail("fix the config first (daex config edit), then update again")
     ok("the config is valid" if daexconfig.config_file().exists() else "no config yet: the TUI's setup writes one (run daex)")
 
     _step("dependencies")
@@ -711,7 +720,7 @@ def update_cmd(args) -> int:
         import websockets  # noqa: F401
         ok("python: websockets is there")
     except ImportError:
-        return die(f"python needs websockets: {sys.executable} -m pip install --user websockets")
+        return fail(f"python needs websockets: {sys.executable} -m pip install --user websockets")
     b = bun()
     tui = REPO / "tui"
     stamps = {}
@@ -723,36 +732,31 @@ def update_cmd(args) -> int:
     if not b:
         warn("bun is not installed: the TUI cannot be built or run", "https://bun.sh")
     elif lock != stamps.get("lock") or not (tui / "node_modules").exists():
+        print("  … installing the TUI's packages", flush=True)
         code, out = _run([b, "install"], cwd=tui)
         if code:
-            return die(f"bun install failed:\n{out}")
+            return fail(f"bun install failed:\n{out}")
         ok("the TUI's packages installed")
     else:
         ok("the TUI's packages are current")
 
-    if not args.skip_tests:
-        _step("tests")
-        code, out = _run([sys.executable, "-m", "unittest", "discover", "-s", "tests"])
-        summary = [l for l in out.splitlines() if l.startswith(("Ran ", "OK", "FAILED"))]
-        if code:
-            print(out[-3000:])
-            return die("the agent's tests failed: nothing was restarted")
-        ok(f"agent: {' '.join(summary)}")
-        if b:
-            code, out = _run([b, "test"], cwd=tui)
-            if code:
-                print(out[-3000:])
-                return die("the TUI's tests failed: nothing was restarted")
-            passed = next((l.strip() for l in out.splitlines() if l.strip().endswith("pass")), "passed")
-            ok(f"TUI: {passed}")
-
+    _step("check")
+    problem = smoke_check()
+    if problem:
+        return fail(f"the new code does not load: {problem}")
+    ok("the agent and the Portal load")
     if b and not args.no_build:
-        _step("build")
+        print("  … building the TUI", flush=True)
         code, out = _run([b, "run", "build"], cwd=tui)
         if code:
             print(out[-3000:])
-            return die("the TUI did not build")
-        ok(f"built {_tilde(tui / 'dist/daex-tui')}")
+            return fail("the TUI did not build")
+        ok(f"the TUI builds ({_tilde(tui / 'dist/daex-tui')})")
+
+    if args.tests:
+        _step("tests")
+        if not run_tests():
+            return fail("tests failed: nothing was restarted")
 
     _step("Portal")
     unit = systemd()
@@ -768,11 +772,197 @@ def update_cmd(args) -> int:
         code = 0
     else:
         code = restart_portal(port, args.wait, args.force)
+        if code and pulled and before and health(port) is None:
+            rollback(before, port, restarted=True)
+            return die("the Portal did not come back on the new code; the checkout is back where it was, "
+                       "and the Portal runs that")
     _stamp_file().parent.mkdir(parents=True, exist_ok=True)
-    _stamp_file().write_text(json.dumps({"lock": lock, "commit": git("rev-parse", "HEAD"), "code": checkout_code(),
-                                         "at": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n")
+    _stamp_file().write_text(json.dumps({"lock": lock, "commit": git("rev-parse", "HEAD"), "previous": before,
+                                         "code": checkout_code(), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n")
     print(f"\n{'done' if not code else 'finished with problems'} in {time.time() - started:.0f}s")
+    if not code and not args.tests:
+        print(_c("2", "the test suites are not run here: daex doctor --tests runs them"))
     return code
+
+
+def pull_upstream() -> bool | None:
+    """Fast-forward to the upstream branch, only when nothing here could be lost: no local
+    changes, and no local commits it lacks. True if it moved; False if it stayed (and why is
+    said); None if pulling failed in a way that should stop the update."""
+    if not (REPO / ".git").exists():
+        warn("not a git checkout: nothing to pull")
+        return False
+    branch = git("rev-parse", "--abbrev-ref", "HEAD")
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    if branch in ("", "HEAD") or not upstream:
+        warn(f"{'no branch is checked out' if branch in ('', 'HEAD') else f'{branch} has no upstream branch'}: nothing to pull",
+             "applying the checkout as it is")
+        return False
+    print(f"  … asking {upstream.split('/')[0]} what is new", flush=True)
+    code, out = _run(["git", "fetch", "--quiet"], timeout=90)
+    if code:
+        warn(f"could not reach {upstream.split('/')[0]}: {out.strip().splitlines()[-1] if out.strip() else 'no answer'}",
+             "applying the checkout as it is")
+        return False
+    counts = git("rev-list", "--left-right", "--count", f"HEAD...{upstream}").split()
+    ahead, behind = (int(counts[0]), int(counts[1])) if len(counts) == 2 else (0, 0)
+    if not behind:
+        ok(f"up to date with {upstream}" + (f" ({ahead} local commit(s) not pushed)" if ahead else ""))
+        return False
+    incoming = git("log", "--oneline", "--no-decorate", f"HEAD..{upstream}").splitlines()
+    if git("status", "--porcelain", "--untracked-files=no"):
+        warn(f"{upstream} has {behind} new commit(s), but this checkout has uncommitted changes: not pulling over them",
+             "commit or stash them, then update again; until then the checkout is applied as it is")
+        return False
+    if ahead:
+        warn(f"{branch} and {upstream} have both moved ({ahead} here, {behind} there): not pulling",
+             f"merge or rebase yourself (git pull --rebase), then update again")
+        return False
+    print(f"  {behind} new commit(s) on {upstream}:")
+    for line in incoming[:10]:
+        print(_c("2", f"    {line}"))
+    if len(incoming) > 10:
+        print(_c("2", f"    … and {len(incoming) - 10} more"))
+    code, out = _run(["git", "merge", "--ff-only", "--quiet", upstream])
+    if code:
+        bad(f"the fast-forward failed: {out.strip()[-400:]}", "nothing was changed; see git status")
+        return None
+    ok(f"moved to {git('rev-parse', '--short', 'HEAD')}")
+    return True
+
+
+def rollback(commit: str, port: int, restarted: bool) -> None:
+    """Back to the commit the update started from (the tree was clean, so nothing is lost)."""
+    code, out = _run(["git", "reset", "--keep", commit])
+    if code:
+        bad(f"could not go back to {commit[:7]}: {out.strip()[-300:]}", f"git reset --keep {commit[:7]}")
+        return
+    ok(f"back at {commit[:7]}")
+    b = bun()
+    if b and (REPO / "tui/node_modules").exists():
+        _run([b, "run", "build"], cwd=REPO / "tui")
+    if restarted:
+        start_portal(port)
+
+
+SMOKE_MODULES = ["daexconfig", "providers", "harness", "tools", "gate", "projects", "events", "memory_store",
+                 "chatgpt_auth", "agent_stdio", "portal.server", "portal.sessions", "portal.model", "portal.__main__"]
+
+
+def smoke_check() -> str | None:
+    """The new code loads (every module the agent and the Portal run), in a process of its own."""
+    probe = ("import importlib, json, sys\n"
+             f"for m in {SMOKE_MODULES!r}:\n"
+             "    importlib.import_module(m)\n"
+             "json.load(open('schema/v1/events.json')); json.load(open('schema/v1/config.json'))\n")
+    code, out = _run([sys.executable, "-c", probe], timeout=60)
+    if code:
+        lines = [l for l in out.strip().splitlines() if l.strip()]
+        where = next((l.strip() for l in reversed(lines) if l.strip().startswith("File ")), "")
+        found = re.search(r'File "([^"]+)", line (\d+)', where)
+        place = f" ({_tilde(found.group(1))}:{found.group(2)})" if found else ""
+        return (lines[-1] + place) if lines else "it exited with an error"
+    return None
+
+
+# ---------- the test suites, with their progress shown ----------
+def run_tests() -> bool:
+    """Both suites, as they run: the agent's test by test, the TUI's file by file."""
+    import re
+    import time
+
+    tty = sys.stdout.isatty()
+    passed_all = True
+
+    def line(text: str) -> None:  # one line that keeps changing, on a terminal
+        if tty:
+            width = shutil.get_terminal_size((100, 20)).columns - 1
+            sys.stdout.write("\r\033[K" + text[:width])
+            sys.stdout.flush()
+
+    def done_line() -> None:
+        if tty:
+            sys.stdout.write("\r\033[K")
+
+    # the agent's
+    try:
+        import jsonschema  # noqa: F401
+    except ImportError:
+        bad("the agent's tests need jsonschema", f"{sys.executable} -m pip install --user jsonschema")
+        return False
+    code, out = _run([sys.executable, "-c", "import unittest; print(unittest.defaultTestLoader.discover('tests').countTestCases())"], timeout=60)
+    total = int(out.strip().splitlines()[-1]) if code == 0 and out.strip().splitlines()[-1].isdigit() else 0
+    print(f"  agent: {total or 'its'} tests" + ("" if tty else ", one line per module"), flush=True)
+    t0 = time.time()
+    proc = subprocess.Popen([sys.executable, "-u", "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=REPO,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    n = failed = 0
+    module, report = "", []
+    result = re.compile(r"\(([\w.]+)\)")
+    for raw in proc.stdout:
+        report.append(raw)
+        text = raw.rstrip("\n")
+        name = result.search(text)
+        if name and " ... " in text:
+            mod = name.group(1).split(".")[1] if name.group(1).startswith("tests.") else name.group(1).split(".")[0]
+            if mod != module:
+                module = mod
+                if not tty:
+                    print(_c("2", f"    {mod}"), flush=True)
+        bare = text.strip()  # a test that prints leaves its result on a line of its own
+        if text.endswith(" ... ok") or bare == "ok" or " ... skipped" in text:
+            n += 1
+        elif text.endswith((" ... FAIL", " ... ERROR")) or bare in ("FAIL", "ERROR"):
+            n += 1
+            failed += 1
+            done_line()
+            bad(f"{text.split(' ... ')[0].split(' (')[0]} ({module})")
+        line(f"  agent  {n}/{total or '?'}  {module}  {time.time() - t0:.0f}s" + (f"  {failed} failed" if failed else ""))
+    proc.wait()
+    done_line()
+    if proc.returncode:
+        passed_all = False
+        text = "".join(report)
+        detail = text[text.find("=" * 70):] if "=" * 70 in text else text[-3000:]
+        print(_c("2", detail[:6000]))
+        bad(f"agent: {failed} of {n} failed ({time.time() - t0:.0f}s)")
+    else:
+        ok(f"agent: {n} passed ({time.time() - t0:.0f}s)")
+
+    # the TUI's, a file at a time
+    b = bun()
+    if not b:
+        warn("the TUI's tests need bun", "https://bun.sh")
+        return passed_all
+    files = sorted((REPO / "tui/test").glob("*.test.ts"))
+    print(f"  TUI: {len(files)} test files", flush=True)
+    for f in files:
+        t1 = time.time()
+        line(f"  TUI  {f.name}  …")
+        if not tty:
+            print(_c("2", f"    {f.name}"), flush=True)
+        proc = subprocess.Popen([b, "test", str(f.relative_to(REPO / "tui"))], cwd=REPO / "tui",
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        out_lines = []
+        for raw in proc.stdout:
+            out_lines.append(raw)
+            if raw.startswith("(fail)"):
+                done_line()
+                bad(raw.strip()[7:].rsplit(" [", 1)[0])
+            line(f"  TUI  {f.name}  {time.time() - t1:.0f}s")
+        proc.wait()
+        done_line()
+        out = "".join(out_lines)
+        npass = re.search(r"(\d+) pass", out)
+        nfail = re.search(r"(\d+) fail", out)
+        if proc.returncode:
+            passed_all = False
+            print(_c("2", out[-3000:]))
+            bad(f"TUI {f.name}: {nfail.group(1) if nfail else '?'} failed ({time.time() - t1:.0f}s)")
+        else:
+            ok(f"TUI {f.name}: {npass.group(1) if npass else '?'} passed ({time.time() - t1:.0f}s)")
+    return passed_all
 
 
 # ---------- daex doctor ----------
@@ -1057,7 +1247,14 @@ class Doctor:
 
 def doctor_cmd(args) -> int:
     head(f"daex doctor  {_tilde(REPO)}\n")
-    return Doctor(args.fix, args.live).run()
+    code = Doctor(args.fix, args.live).run()
+    if getattr(args, "tests", False):
+        head("\ntests  (about 2 minutes; Ctrl-C stops them)")
+        if not run_tests():
+            print(_c("31", "tests failed"))
+            return 1
+        print(_c("32", "tests passed"))
+    return code
 
 
 # ---------- daex login ----------

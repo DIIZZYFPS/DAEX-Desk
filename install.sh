@@ -1,6 +1,6 @@
 #!/bin/sh
 # DAEX's first install, from a clone:  ./install.sh  (any `daex update` flags pass through,
-# e.g. ./install.sh --skip-tests). It installs nothing outside your home: what it cannot install
+# e.g. ./install.sh --no-build). It installs nothing outside your home: what it cannot install
 # itself (python, websockets, bun) it names, with the command, and stops.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)

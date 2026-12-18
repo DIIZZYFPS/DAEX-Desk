@@ -5,7 +5,7 @@ A chat with the DAEX agent in the terminal, with Icarus falling beside it. Built
 ADR-0005). Team views, projects and approvals are left out for now.
 
 `daex` (the command at the repo root, installed by `./install.sh`) runs it from any folder, and
-`daex update` tests and builds it. By hand:
+`daex update` builds it, and `daex doctor --tests` runs these tests. By hand:
 
 ```sh
 bun install

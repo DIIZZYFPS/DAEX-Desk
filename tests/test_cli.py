@@ -121,6 +121,105 @@ class ConfigCommandTest(Sandbox, unittest.TestCase):
         self.assertEqual(daexconfig.load()["models"]["main"], {"provider": "local", "model": "qwen", "context": 8192})
 
 
+class UpdateTest(unittest.TestCase):
+    """daex update's pull: it moves only when nothing here can be lost, and goes back when asked."""
+
+    def setUp(self):
+        import subprocess
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                    "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        self.sh = lambda cwd, *cmd: subprocess.run(cmd, cwd=cwd, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        (base / "seed").mkdir()
+        (base / "seed/a.txt").write_text("one\n")
+        self.sh(base / "seed", "git", "init", "-q", "-b", "master")
+        self.sh(base / "seed", "git", "add", "-A")
+        self.sh(base / "seed", "git", "commit", "-qm", "base")
+        self.sh(base, "git", "clone", "-q", "--bare", "seed", "origin.git")
+        self.sh(base, "git", "clone", "-q", "origin.git", "mine")
+        self.sh(base, "git", "clone", "-q", "origin.git", "other")
+        self.mine, self.other = base / "mine", base / "other"
+        self._repo, self._env = daexcli.REPO, dict(os.environ)
+        # the real checkout, to prove it is never touched: its HEAD and its history of moves
+        self.real = lambda: (self.sh(self._repo, "git", "rev-parse", "HEAD"), self.sh(self._repo, "git", "reflog", "-1", "--format=%H %gs"))
+        self._real_before = self.real()
+        daexcli.REPO = self.mine
+        os.environ.update({k: v for k, v in self.env.items() if k.startswith("GIT_")})
+
+    def tearDown(self):
+        daexcli.REPO = self._repo
+        self.assertEqual(self.real(), self._real_before, "the test touched the real checkout")
+        os.environ.clear()
+        os.environ.update(self._env)
+        self.tmp.cleanup()
+
+    def upstream_commit(self, text="two"):
+        (self.other / "a.txt").write_text(text + "\n")
+        self.sh(self.other, "git", "commit", "-qam", f"upstream: {text}")
+        self.sh(self.other, "git", "push", "-q")
+
+    def pull(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            moved = daexcli.pull_upstream()
+        return moved, out.getvalue()
+
+    def test_a_clean_checkout_moves_to_upstream_and_can_go_back(self):
+        before = self.sh(self.mine, "git", "rev-parse", "HEAD")
+        self.upstream_commit()
+        moved, out = self.pull()
+        self.assertTrue(moved)
+        self.assertIn("1 new commit(s) on origin/master", out)
+        self.assertIn("upstream: two", out)
+        self.assertEqual((self.mine / "a.txt").read_text(), "two\n")
+        self.assertEqual(self.pull(), (False, self.pull()[1]))  # up to date now
+        with contextlib.redirect_stdout(io.StringIO()):
+            daexcli.rollback(before, 0, restarted=False)
+        self.assertEqual(self.sh(self.mine, "git", "rev-parse", "HEAD"), before)
+        self.assertEqual(self.sh(self.mine, "git", "status", "--porcelain"), "")
+
+    def test_local_changes_are_never_pulled_over(self):
+        self.upstream_commit()
+        (self.mine / "a.txt").write_text("mine\n")
+        moved, out = self.pull()
+        self.assertFalse(moved)
+        self.assertIn("uncommitted changes: not pulling over them", out)
+        self.assertEqual((self.mine / "a.txt").read_text(), "mine\n")
+
+    def test_a_diverged_branch_is_left_to_you(self):
+        self.upstream_commit()
+        (self.mine / "b.txt").write_text("local\n")
+        self.sh(self.mine, "git", "add", "b.txt")
+        self.sh(self.mine, "git", "commit", "-qm", "local work")
+        moved, out = self.pull()
+        self.assertFalse(moved)
+        self.assertIn("have both moved (1 here, 1 there)", out)
+        self.assertEqual(self.sh(self.mine, "git", "log", "-1", "--format=%s"), "local work")
+
+    def test_no_upstream_or_no_network_applies_the_checkout_as_it_is(self):
+        self.sh(self.mine, "git", "remote", "set-url", "origin", str(Path(self.tmp.name) / "gone.git"))
+        moved, out = self.pull()
+        self.assertFalse(moved)
+        self.assertIn("could not reach origin", out)
+        self.sh(self.mine, "git", "branch", "--unset-upstream")
+        moved, out = self.pull()
+        self.assertIn("has no upstream branch", out)
+
+    def test_the_smoke_check_names_what_does_not_load(self):
+        import shutil
+        daexcli.REPO = self._repo
+        self.assertIsNone(daexcli.smoke_check())  # this checkout loads
+        copy = Path(self.tmp.name) / "copy"
+        shutil.copytree(self._repo, copy, ignore=shutil.ignore_patterns(".git", "node_modules", "tui", "experiments", "__pycache__"))
+        with open(copy / "providers.py", "a") as f:
+            f.write("\ndef broken(:\n")
+        daexcli.REPO = copy
+        problem = daexcli.smoke_check()
+        self.assertIn("SyntaxError", problem)
+        self.assertIn("providers.py:", problem)
+
+
 class DoctorTest(Sandbox, unittest.TestCase):
     def setUp(self):
         super().setUp()

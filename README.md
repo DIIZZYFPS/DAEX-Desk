@@ -7,7 +7,8 @@ ChatGPT plan signed in with `daex login chatgpt`.
 ```sh
 ./install.sh                 # once: checks what it needs, puts `daex` on your PATH, runs daex update
 daex                         # the TUI: setup on the first run, then the chat
-daex update                  # after a change: tests, build, restart the Portal on it
+daex update                  # pull upstream when safe, check, build, restart the Portal
+daex doctor --tests          # the test suites, with their progress
 daex doctor                  # what is wrong, and how to fix it
 ```
 
