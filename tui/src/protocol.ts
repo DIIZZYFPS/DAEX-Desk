@@ -23,14 +23,21 @@ export interface Project { name: string; root: string }
 /** what answers: its provider's name in the config, and whether it runs here or is hosted */
 export interface ModelInfo { provider?: string; kind?: string; model?: string; local?: boolean }
 export interface Usage { input: number; cached: number; output: number }
-export interface CoreHello { session: string; conversation: string; surface: string; root: string | null; project?: string | null; projects?: Project[]; restored: number; connection?: string; last?: number; endpoint?: string; model?: ModelInfo; budget?: number; max_turns?: number; hands?: string[]; mode?: Mode; turns?: number[] }
+export interface CoreHello { session: string; conversation: string; surface: string; root: string | null; project?: string | null; projects?: Project[]; restored: number; connection?: string; last?: number; endpoint?: string; model?: ModelInfo; budget?: number; max_turns?: number; hands?: string[]; mode?: Mode; turns?: number[]
+  agent?: Who; agents?: AgentInfo[]; parent?: string; branch?: string }
+/** another agent than Icarus, answering in a session of its own */
+export interface Who { name: string; title: string; model?: string }
+/** an agent a task can be handed to */
+export interface AgentInfo { name: string; title: string; installed: boolean }
+/** a worker was started, or not; its work landed, or not */
+export interface WorkerStatus { session: string | null; agent: string; state: "working" | "failed" | "landed"; text: string; task?: string; branch?: string }
 /** what changes and commands do: refused, asked about, or only the risky ones asked about */
 export type Mode = "read" | "ask" | "auto"
 /** a question taken by the session, sent to everyone following it */
 export interface MessageUserEcho { turn: number; text: string; ref?: number | string | null; connection?: string | null }
 export interface Status {
   turn: Turn
-  kind: "thinking" | "tool" | "context" | "memory" | "approval"
+  kind: "thinking" | "tool" | "context" | "memory" | "approval" | "note"
   text: string
   tool?: { name: string; args: string; output: string; chars: number }
   context?: { tokens: number; budget: number; high: number; trims: number }
@@ -74,6 +81,8 @@ export type ClientEvent =
   | { type: "project.open"; data: { project: string | null } }
   | { type: "mode.set"; data: { mode: Mode } }
   | { type: "session.delete"; data: { session: string } }
+  | { type: "worker.start"; data: { agent: string; task: string; project?: string; mode?: Mode } }
+  | { type: "worker.land"; data: Record<string, never> }
   | { type: "device.decision"; data: { node: string; decision: "allow" | "deny"; approve?: boolean } }
 
 /** one line to send: the client's events carry no id, the core numbers only its own */
@@ -108,6 +117,8 @@ export function toAgentEvent(e: Envelope): Translated {
         ...((d as CoreHello).model && { model: (d as CoreHello).model }),
         ...((d as CoreHello).session && { session: (d as CoreHello).session }),
         ...((d as CoreHello).mode && { mode: (d as CoreHello).mode }),
+        ...((d as CoreHello).agent && { who: (d as CoreHello).agent }),
+        ...((d as CoreHello).agents && { agents: (d as CoreHello).agents }),
         ...("project" in d && { project: (d as CoreHello).project ?? null, root: (d as CoreHello).root ?? null, projects: (d as CoreHello).projects ?? [] }) } }
     case "status": {
       const s = d as Status
@@ -115,8 +126,8 @@ export function toAgentEvent(e: Envelope): Translated {
       if (s.kind === "tool" && s.tool)
         return { event: { type: "step", name: s.tool.name, args: s.tool.args, phrase: s.text, output: s.tool.output, chars: s.tool.chars } }
       if (s.kind === "context" && s.context) return { event: { type: "context", ...s.context } }
-      // memory at work (summarising, recalling) shows as a step of the turn
-      if (s.kind === "memory" || s.kind === "approval") return { event: { type: "step", name: s.kind, args: "", phrase: s.text, output: "", chars: 0 } }
+      // memory at work (summarising, recalling), and a worker's words on the way, show as steps of the turn
+      if (s.kind === "memory" || s.kind === "approval" || s.kind === "note") return { event: { type: "step", name: s.kind, args: "", phrase: s.text, output: "", chars: 0 } }
       return { ignored: `status ${s.kind}` }
     }
     case "message.final": {
@@ -138,6 +149,8 @@ export function toAgentEvent(e: Envelope): Translated {
     }
     case "session.mode":
       return { event: { type: "mode", mode: d.mode, by: String(d.by ?? "local") } }
+    case "worker.status":
+      return { event: { type: "worker", session: d.session ?? null, state: (d as WorkerStatus).state, text: String(d.text ?? "") } }
     case "device.request": {
       const x = d as DeviceRequest
       return { event: { type: "device", node: x.node, login: x.login ?? null, address: x.address } }

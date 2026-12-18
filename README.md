@@ -53,6 +53,9 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
   a session's agent between turns. How a client connects: [docs/portal.md](docs/portal.md)
 - `agent_stdio.py`: one session's agent, run by the Portal; speaks the event protocol on stdin
   and stdout
+- `agents.py`, `acp_worker.py`, `worktree.py`: other coding agents (Antigravity, OpenCode, Claude
+  Code, Codex, anything that speaks ACP) in sessions of their own, each in its own git worktree:
+  `/agent name task` in the TUI. See [docs/agents.md](docs/agents.md)
 - `events.py`, `schema/v1/events.json`: the event protocol (ADR-0003): envelope and event types
 - `tests/`: `python3 -m unittest discover tests` runs the agent and the Portal against a fake
   model and checks every event against the schema

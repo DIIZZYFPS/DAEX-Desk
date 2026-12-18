@@ -28,10 +28,12 @@ PROJECT_OPEN = "project.open"  # DAEX addition: open one of the user's projects,
 MODE_SET = "mode.set"  # DAEX addition: read, ask or auto (gate.MODES), from now on
 DEVICE_DECISION = "device.decision"  # DAEX addition: let a device connect (this machine only)
 SESSION_DELETE = "session.delete"  # DAEX addition: erase a session (this machine only)
+WORKER_START = "worker.start"  # DAEX addition: hand a task to another agent (agents.py)
+WORKER_LAND = "worker.land"  # DAEX addition: bring a worker's branch into the project's
 # Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
 CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET}
 CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW, PROJECT_OPEN,
-                DEVICE_DECISION, MODE_SET, SESSION_DELETE}
+                DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND}
 
 # Core to client (and message.user, echoed to every connection with the session's turn).
 STATUS = "status"
@@ -41,6 +43,7 @@ SESSION_RESET = "session.reset"  # DAEX addition: the conversation was forgotten
 APPROVAL_REQUEST = "approval.request"  # and approval.decision, echoed with who answered
 SESSION_PROJECT = "session.project"  # DAEX addition: the project open in the conversation changed
 SESSION_MODE = "session.mode"  # DAEX addition: the permission mode, and who changed it
+WORKER_STATUS = "worker.status"  # ADR-0003: a worker started, failed to, or its work landed
 DEVICE_REQUEST = "device.request"  # DAEX addition: an unknown device asked to connect
 
 ICARUS = {"kind": "icarus", "name": "Icarus"}

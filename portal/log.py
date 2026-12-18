@@ -25,6 +25,11 @@ class SessionRow:
     active: float
     title: str = ""  # its first question, to pick it from a list by; "" until one is asked
     mode: str = "ask"  # the permission mode (gate.MODES)
+    agent: str = ""  # who answers: "" is Icarus, else one of agents.py's (a worker)
+    parent: str = ""  # the session it was started from
+    role: str = ""  # what it is for; every one is a "worker" until there are leads (ADR-0002)
+    worktree: str = ""  # a worker's copy of the project, and the branch it is on
+    branch: str = ""
 
 
 class Log:
@@ -53,6 +58,9 @@ class Log:
                                 (self._first_question(session_id), session_id))
         if "mode" not in have:
             self.db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'ask'")
+        for column in ("agent", "parent", "role", "worktree", "branch"):
+            if column not in have:
+                self.db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         path.chmod(0o600)
 
     def close(self) -> None:
@@ -60,9 +68,10 @@ class Log:
 
     # ---- sessions ----
     def add_session(self, row: SessionRow) -> None:
-        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        self.db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (row.id, row.conversation, row.surface, row.root, row.memory,
-                         row.created, row.active, row.title, row.mode))
+                         row.created, row.active, row.title, row.mode,
+                         row.agent, row.parent, row.role, row.worktree, row.branch))
 
     def remove_session(self, session_id: str) -> None:
         self.db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))

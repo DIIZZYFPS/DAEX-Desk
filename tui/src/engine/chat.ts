@@ -80,6 +80,8 @@ export interface ChatFrame {
   hint: string
   status: string
   model?: string
+  /** who answers here, when it is not Icarus */
+  name?: string
   side?: boolean // the side panel is there, and says what the status line would
   lead?: { n: number; col: number } // a command at the start of the prompt
   hands?: string // what it may do, in a word or two ("reads only", "asks first")
@@ -109,6 +111,12 @@ export class Chat {
   full = false // set by the app each frame
   wants = false // a click asked for the full chat: the app takes it from here
   side = false
+  private name = "Icarus" // who answers, as of the last draw
+  /** the name in the column beside the words, which holds nine */
+  private get label() {
+    const n = this.name.toUpperCase()
+    return n.length > 9 ? n.slice(0, 8) + "…" : n
+  }
   drawer = 0 // eased toward the art being gone
   private sel = -1
   private jump = -1 // a message to bring to the top on the next draw
@@ -177,6 +185,7 @@ export class Chat {
   }
 
   draw(G: Grid, R: Layout, o: ChatFrame) {
+    this.name = o.name ?? "Icarus"
     if (this.full) return this.drawFull(G, R, o)
     const { h } = G, { x, w: cwid } = R.chat!, body = Math.max(16, Math.min(cwid - 12, 68)), L: Row[] = []
     const accent = o.accent
@@ -219,7 +228,7 @@ export class Chat {
     if (this.scroll) G.str(x + 10, bot, `${this.scroll} lines newer   PgDn`, accent)
     for (const q of L) {
       if (y > 2 && y < bot) {
-        if (q.who) G.str(x, y, q.who.slice(0, 9), q.me ? DIM : accent)
+        if (q.who) G.str(x, y, q.me ? q.who : this.label, q.me ? DIM : accent)
         if (q.s) G.str(x + 10, y, q.s, q.me ? SOFT : q.dim ? DIM : WHITE)
         if (q.meta) {
           const s = q.meta.slice(0, body), at = q.open!
@@ -233,7 +242,7 @@ export class Chat {
     // work: one line above the prompt that replaces itself
     if (strip && o.busy) {
       const [n, text] = this.work(), r = h - 6, dots = "⠁⠂⠄⡀⢀⠠⠐⠈"[((o.t * 8) | 0) % 8]!
-      G.str(x, r, "ICARUS", shade(accent, 0.5))
+      G.str(x, r, this.label.slice(0, 7), shade(accent, 0.5))
       G.chr(x + 8, r, dots, shade(accent, 0.8))
       const s = (text + (n > 1 ? `   ${n} steps` : "")).slice(0, body)
       G.str(x + 10, r, s, DIM)
@@ -269,7 +278,7 @@ export class Chat {
         rows.push({})
         prose(m.text, TW, accent).forEach(([q, col]) => rows.push({ s: q, col }))
         rows.push({})
-        const foot: [string, number][] = [["▣ ", accent], [m.who === "ICARUS" ? "Icarus" : m.who, accent]]
+        const foot: [string, number][] = [["▣ ", accent], [this.name, accent]]
         if (o.model) foot.push([` · ${o.model}`, DIM])
         if (m.secs) foot.push([` · ${took(m.secs)}`, DIM])
         if (steps) foot.push([` · ${plural(steps, "step")}`, DIM])
@@ -328,8 +337,8 @@ export class Chat {
     for (let r = h - 7; r <= h - 4; r++) G.fill(X, X + CW, r, FIELD), G.chr(X, r, "┃", accent, FIELD)
     o.editor.draw(G, X + 2, h - 6, CW - 3, o.inputOn, o.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, o.hint, "", o.lead)
     G.fill(X, X + CW, h - 6, FIELD)
-    G.str(X + 4, h - 4, "Icarus", accent, FIELD)
-    if (o.model) G.str(X + 12, h - 4, o.model.slice(0, CW - 30), DIM, FIELD)
+    G.str(X + 4, h - 4, this.name, accent, FIELD)
+    if (o.model) G.str(X + 6 + this.name.length, h - 4, o.model.slice(0, CW - 30), DIM, FIELD)
     const hands = o.hands ?? "reads only"
     G.str(X + CW - 2 - hands.length, h - 4, hands, FAINT, FIELD)
     G.chr(X, h - 3, "╹", accent)
@@ -358,7 +367,7 @@ export class Chat {
     this.log.forEach((m, i) => {
       if (i === this.sel) start = rows.length
       if (m.k === "say") {
-        rows.push([m.who, m.who === "you" ? DIM : accent])
+        rows.push([m.who === "you" ? m.who : this.name.toUpperCase(), m.who === "you" ? DIM : accent])
         wrap(m.text, W2 - 2).forEach((q) => rows.push([q, m.who === "you" ? SOFT : WHITE]))
       } else if (m.k === "tool") {
         wrap("$ " + m.raw, W2 - 2).forEach((q) => rows.push([q, TOOL]))
@@ -374,8 +383,8 @@ export class Chat {
     const most = Math.max(0, rows.length - vis)
     if (this.dscroll < 0) this.dscroll = this.sel >= 0 ? clamp(rows.length - start - vis, 0, most) : 0
     this.dscroll = clamp(this.dscroll, 0, most)
-    G.str(X, 3, "ICARUS", accent)
-    G.str(X + 8, 3, "everything, unfiltered", DIM)
+    G.str(X, 3, this.name.toUpperCase(), accent)
+    G.str(X + this.name.length + 2, 3, "everything, unfiltered", DIM)
     G.str(w - 16, 3, "Alt+T closes", DIM)
     const from = Math.max(0, rows.length - vis - this.dscroll)
     rows.slice(from, from + vis).forEach((q, i) => G.str(X, top + i, q[0].slice(0, W2), q[1]))

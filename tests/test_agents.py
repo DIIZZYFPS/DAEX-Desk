@@ -1,0 +1,281 @@
+"""Other agents as workers: the list of them, their copies of a project, what they ask leave
+for, and a whole one in a real Portal, played by fake_acp.py.
+
+    python -m unittest discover tests
+"""
+
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPO)]
+
+import agents  # noqa: E402
+import daexconfig  # noqa: E402
+import gate  # noqa: E402
+import worktree  # noqa: E402
+from test_portal import PortalBase, PortalProcess  # noqa: E402
+from test_protocol import of  # noqa: E402
+
+
+def git(cwd, *args) -> str:
+    return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def repository(root: Path) -> None:
+    git(root, "init", "-q", "-b", "main")
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "first")
+
+
+class ListTest(unittest.TestCase):
+    def test_known_ones_need_no_config_and_the_config_changes_and_adds(self):
+        cfg = daexconfig.complete({"agents": {"antigravity": {"model": "m"}, "gemini": {"enabled": False},
+                                              "mine": {"command": ["my-agent"], "env": {"K": "env:NOPE"}}}})
+        self.assertEqual(daexconfig.validate(cfg), [])
+        listed = agents.load(cfg)
+        self.assertEqual(agents.find("AGY", listed).command, ["agy", "acp"])
+        self.assertEqual(agents.find("antigravity", listed).model, "m")
+        self.assertIsNone(agents.find("gemini", listed))
+        mine = agents.find("mine", listed)
+        self.assertFalse(mine.installed)
+        self.assertNotIn("K", mine.environment())  # a key that is not there is not passed as text
+
+    def test_the_limit_is_the_users(self):
+        self.assertEqual(agents.limit(daexconfig.complete({})), 3)
+        self.assertEqual(agents.limit(daexconfig.complete({"workers": {"max": 200}})), 200)
+        self.assertEqual(agents.limit(daexconfig.complete({"workers": {"max": 0}})), 0)
+        self.assertTrue(daexconfig.validate(daexconfig.complete({"workers": {"max": -1}})))
+        self.assertTrue(daexconfig.validate(daexconfig.complete({"agents": {"x": {"command": "agy acp"}}})))
+
+
+class LeaveTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "proj/.daex/worktrees/w"
+        self.root.mkdir(parents=True)
+
+    def ask(self, **call):
+        return gate.describe_agent(call, self.root)
+
+    def test_reading_its_copy_needs_no_leave_and_reading_elsewhere_does(self):
+        self.assertIsNone(self.ask(kind="read", title="Read", locations=[{"path": str(self.root / "a.py")}]))
+        self.assertEqual(self.ask(kind="read", title="Read", locations=[{"path": "/etc/passwd"}]).risk, "sensitive")
+        self.assertEqual(self.ask(kind="read", title="Read", locations=[{"path": str(self.root / ".env")}]).risk, "sensitive")
+        self.assertEqual(self.ask(kind="read", title="Read something").risk, "sensitive")
+
+    def test_commands_are_assessed_as_icarus_s_are(self):
+        auto = lambda r: gate.Policy().decide(r, str(self.root), "auto")[0]  # noqa: E731
+        for raw in ({"command": "python3 -m unittest"}, {"CommandLine": "python3 -m unittest"},
+                    {"command": ["python3", "-m", "unittest"]}):
+            request = self.ask(kind="execute", title="Run", rawInput=raw)
+            self.assertEqual((request.tool, request.subject), ("run_command", "python3 -m unittest"))
+            self.assertEqual(auto(request), "allow")
+        self.assertEqual(auto(self.ask(kind="execute", title="Run", rawInput={"command": "git push"})), "ask")
+        # its title is only the agent's word for it
+        self.assertEqual(auto(self.ask(kind="execute", title="ls", rawInput={})), "ask")
+
+    def test_edits_stay_in_the_copy(self):
+        edit = lambda p: self.ask(kind="edit", title="Edit", content=[  # noqa: E731
+            {"type": "diff", "path": str(p), "oldText": "a\n", "newText": "b\n"}])
+        inside = edit(self.root / "a.py")
+        self.assertEqual((inside.risk, inside.subject), ("write", "a.py"))
+        self.assertIn("+b", inside.detail)
+        # the project the copy is of is outside the copy, though the copy lies in it
+        self.assertEqual(edit(self.root.parents[2] / "a.py").risk, "sensitive")
+
+    def test_rules_made_for_the_project_hold_in_its_copy(self):
+        policy = gate.Policy(Path(self.tmp.name) / "approvals.json")
+        request, project = self.ask(kind="execute", title="", rawInput={"command": "make test"}), "/proj"
+        self.assertEqual(policy.decide(request, str(self.root), "ask", project)[0], "ask")
+        policy.remember(request, project, "local")
+        self.assertEqual(policy.decide(request, str(self.root), "ask", project)[0], "allow")
+        self.assertEqual(policy.decide(request, str(self.root), "read", project)[0], "deny")
+
+
+class WorktreeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve() / "proj"
+        (self.root / "sub").mkdir(parents=True)
+        (self.root / "a.txt").write_text("one\n")
+        (self.root / "sub/b.txt").write_text("two\n")
+
+    def test_a_folder_that_cannot_have_a_copy_says_why(self):
+        with self.assertRaisesRegex(worktree.WorktreeError, "not a git repository"):
+            worktree.create(self.root, "x-1")
+        git(self.root, "init", "-q")
+        with self.assertRaisesRegex(worktree.WorktreeError, "no commit yet"):
+            worktree.create(self.root, "x-1")
+
+    def test_work_lands_without_touching_what_is_not_committed(self):
+        repository(self.root)
+        (self.root / "a.txt").write_text("mine\n")
+        copy = worktree.create(self.root, "x-1")
+        self.assertEqual((copy.uncommitted, copy.branch), (1, "daex/x-1"))
+        self.assertEqual((copy.path / "a.txt").read_text(), "one\n")
+        self.assertEqual(git(self.root, "status", "--porcelain"), "M a.txt")  # .daex is not seen
+        (copy.path / "new.txt").write_text("new\n")
+        worktree.commit(copy.path, "add new", "X")
+        self.assertEqual(worktree.changes(self.root, copy.branch)["files"], ["new.txt"])
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "moved on")
+        self.assertEqual(worktree.land(self.root, copy.path, copy.branch, "X")[0], True)
+        self.assertEqual((self.root / "new.txt").read_text(), "new\n")
+        self.assertEqual((self.root / "a.txt").read_text(), "mine\n")
+        # the same file, changed in both: refused, and nothing is lost
+        (copy.path / "a.txt").write_text("theirs\n")
+        landed, why = worktree.land(self.root, copy.path, copy.branch, "X")
+        self.assertFalse(landed)
+        self.assertIn("a.txt", why)
+        self.assertEqual((self.root / "a.txt").read_text(), "mine\n")
+        # and deleting it keeps the branch, because it has work nobody has
+        self.assertEqual(worktree.remove(self.root, copy.path, copy.branch), "daex/x-1")
+        self.assertFalse(copy.path.exists())
+        self.assertEqual(git(self.root, "show", "daex/x-1:a.txt"), "theirs")
+
+    def test_a_conflict_is_left_on_the_branch(self):
+        repository(self.root)
+        copy = worktree.create(self.root, "x-1")
+        (copy.path / "a.txt").write_text("theirs\n")
+        (self.root / "a.txt").write_text("mine\n")
+        git(self.root, "commit", "-qam", "mine")
+        landed, why = worktree.land(self.root, copy.path, copy.branch, "X")
+        self.assertFalse(landed)
+        self.assertIn("conflicts with main", why)
+        self.assertEqual((copy.path / "a.txt").read_text(), "theirs\n")
+
+    def test_a_project_within_a_repository_and_a_copy_with_nothing_in_it(self):
+        repository(self.root)
+        copy = worktree.create(self.root / "sub", "x-1")
+        self.assertEqual((copy.cwd / "b.txt").read_text(), "two\n")
+        self.assertEqual(worktree.remove(self.root / "sub", copy.path, copy.branch), "")
+        self.assertEqual(git(self.root, "branch", "--list", "daex/*"), "")
+
+
+class WorkerTest(PortalBase):
+    """The fake agent, in the Portal, as the TUI uses it."""
+
+    def setUp(self):
+        super().setUp()
+        repository(self.root)
+        base = Path(self.tmp.name)
+        self.config = base / "config/daex/config.json"
+        fake = [sys.executable, str(REPO / "tests/fake_acp.py")]
+        cfg = daexconfig.load(self.config)
+        cfg["agents"] = {"fake": {"title": "Fake", "command": fake, "modes": {"read": "look"},
+                                  "env": {"FAKE_STATE": str(base / "fake.json"), "FAKE_KEY": "secret:fake"}},
+                         "broken": {"title": "Broken", "command": [*fake, "--broken"], "env": {"FAKE_STATE": "x"}},
+                         "absent": {"title": "Absent", "command": ["no-such-agent"]}}
+        daexconfig.save(cfg, self.config)
+        daexconfig.set_secret("fake", "k1")
+        self.me = self.client(new=True, root=str(self.root))
+        self.me.until(of("session.project")) if not self.me.hello["data"]["root"] else None
+
+    def worker(self, task, mode="ask", **more):
+        self.me.send("worker.start", agent="fake", task=task, mode=mode, **more)
+        said = self.me.until(of("worker.status"))["data"]
+        self.assertEqual(said["state"], "working", said)
+        return self.client(session=said["session"], since=0), said
+
+    def listed(self, session):
+        rows = self.http("/v1/sessions", self.token)[1]["sessions"]
+        return next((r for r in rows if r["session"] == session), None)
+
+    def test_a_task_is_done_in_a_copy_and_lands_when_asked(self):
+        self.assertIn("fake", [a["name"] for a in self.me.hello["data"]["agents"]])
+        w, said = self.worker("write new.txt")
+        self.assertEqual(w.hello["data"]["agent"]["title"], "Fake")
+        final = w.until(of("message.final"))
+        self.assertEqual(final["actor"], {"kind": "worker", "name": "Fake"})
+        self.assertTrue(final["data"]["text"].startswith("Finished it."))
+        self.assertEqual(final["data"]["changes"]["files"], ["new.txt"])
+        kinds = [e["data"]["kind"] for e in w.events if e["type"] == "status"]
+        self.assertIn("note", kinds)  # "Looking first." was said on the way, and is not the reply
+        step = next(e["data"] for e in w.events if e["type"] == "status" and e["data"]["kind"] == "tool")
+        self.assertEqual(step["text"], "editing new.txt")
+        self.assertIn("+made", step["tool"]["output"])
+        self.assertTrue(any("without asking" in e["data"].get("text", "") for e in w.events))
+        row = self.listed(said["session"])
+        self.assertEqual((row["surface"], row["agent"], row["title"]), ("worker", "fake", "write new.txt"))
+        self.assertEqual(row["parent"], self.me.hello["data"]["session"])
+        self.assertFalse((self.root / "new.txt").exists())
+        w.send("worker.land")
+        self.assertEqual(w.until(of("worker.status"))["data"]["state"], "landed")
+        self.assertEqual((self.root / "new.txt").read_text(), "made\n")
+
+    def test_what_it_asks_goes_to_the_user_and_modes_hold(self):
+        w, _ = self.worker("ask-write a.txt")
+        asked = w.until(of("approval.request"))["data"]
+        self.assertEqual((asked["summary"], asked["risk"]), ("edit a.txt", "write"))
+        w.send("approval.decision", id=asked["id"], decision="deny")
+        self.assertNotIn("changes", w.until(of("message.final"))["data"])
+        w.send("mode.set", mode="auto")
+        w.until(of("session.mode"))
+        w.send("message.user", text="ask-write b.txt")
+        self.assertEqual(w.until(of("message.final"))["data"]["changes"]["files"], ["b.txt"])
+        w.send("message.user", text="run git push")
+        asked = w.until(of("approval.request"))["data"]
+        self.assertEqual(asked["risk"], "sensitive")
+        w.send("mode.set", mode="read")  # settles it
+        self.assertIn("not allowed", w.until(of("message.final"))["data"]["text"])
+
+    def test_stop_then_go_on_and_a_restart_remembers(self):
+        w, said = self.worker("slow", mode="read")
+        w.until(lambda e: e["type"] == "status" and e["data"]["text"] == "a long search")
+        self.assertEqual(self.listed(said["session"])["doing"], "a long search")
+        w.send("turn.control", action="stop")
+        self.assertEqual(w.until(of("error"))["data"]["code"], "stopped")
+        w.send("message.user", text="recall")
+        self.assertIn("2 prompts in mode look; env k1", w.until(of("message.final"))["data"]["text"])
+        self.portal.stop()
+        self.portal = PortalProcess(self.db)
+        w = self.client(session=said["session"])
+        self.assertEqual(w.hello["data"]["restored"], 1)
+        w.send("message.user", text="recall")
+        self.assertIn("3 prompts", w.until(of("message.final"))["data"]["text"])
+        self.assertFalse(any("the past" in str(e) for e in w.events))
+
+    def test_its_process_ending_is_said_and_the_next_question_starts_it_again(self):
+        w, _ = self.worker("die")
+        self.assertIn("out of luck", w.until(of("error"))["data"]["message"])
+        time.sleep(1)
+        w.send("message.user", text="write c.txt")
+        self.assertTrue(w.until(of("message.final"))["data"]["done"])
+
+    def test_refusals_leave_nothing_behind(self):
+        for data, why in (({"agent": "nobody", "task": "x"}, "no agent called"), ({"agent": "absent", "task": "x"}, "not installed"),
+                          ({"agent": "fake", "task": " "}, "needs a task"), ({"agent": "broken", "task": "x"}, "please sign in first")):
+            self.me.send("worker.start", **data)
+            said = self.me.until(of("worker.status"))["data"]
+            self.assertEqual((said["state"], said["session"]), ("failed", None))
+            self.assertIn(why, said["text"])
+        self.assertEqual([r for r in self.http("/v1/sessions", self.token)[1]["sessions"] if r["agent"]], [])
+        self.assertEqual(git(self.root, "branch", "--list", "daex/*"), "")
+
+    def test_the_limit_and_deleting_one_at_work(self):
+        cfg = daexconfig.load(self.config)
+        cfg["workers"]["max"] = 1
+        daexconfig.save(cfg, self.config)
+        w, said = self.worker("write kept.txt slow")
+        w.until(lambda e: e["type"] == "status" and e["data"]["text"] == "a long search")
+        self.me.send("worker.start", agent="fake", task="another")
+        self.assertIn("workers.max", self.me.until(of("worker.status"))["data"]["text"])
+        self.me.send("session.delete", session=said["session"])
+        branch, deadline = said["branch"], time.time() + 15
+        while (self.root / ".daex/worktrees" / branch.removeprefix("daex/")).exists() and time.time() < deadline:
+            time.sleep(0.2)
+        self.assertIsNone(self.listed(said["session"]))
+        self.assertEqual(git(self.root, "show", f"{branch}:kept.txt"), "made")  # not landed, so not lost
+
+
+
+if __name__ == "__main__":
+    unittest.main()

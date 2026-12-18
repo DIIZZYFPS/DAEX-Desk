@@ -32,6 +32,27 @@
         "compaction": { "enum": ["extractive", "summary"] }
       }
     },
+    "agents": {
+      "type": "object",
+      "description": "coding agents that speak the Agent Client Protocol, by name; the known ones (agents.py) need no entry",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "command": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "what starts it as an ACP server on stdio" },
+          "env": { "type": "object", "additionalProperties": { "type": "string" }, "description": "added to its environment; secret:NAME and env:VAR are resolved" },
+          "model": { "type": "string", "description": "the model to ask it for, by its own name; default: its own choice" },
+          "modes": { "type": "object", "propertyNames": { "enum": ["read", "ask", "auto"] }, "additionalProperties": { "type": "string" }, "description": "its own mode for each permission mode, where one fits" },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    },
+    "workers": {
+      "type": "object",
+      "properties": {
+        "max": { "type": "integer", "minimum": 0, "description": "how many agents may work at once; 0 is no limit" }
+      }
+    },
     "portal": {
       "type": "object",
       "properties": {

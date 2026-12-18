@@ -110,6 +110,11 @@ const app = createApp(
       agent?.deleteSession(id)
       pollSessions(1_500)
     },
+    startWorker: (name, task) => {
+      agent?.startWorker(name, task)
+      pollSessions(1_500)
+    },
+    land: () => agent?.land(),
     decideDevice: (node, allow, approve) => agent?.decideDevice(node, allow, approve),
     // a request waits for you: the bell marks the tab or window in most terminals, even when another one is in front
     bell: () => {
@@ -225,7 +230,7 @@ const app = createApp(
 if (cfg) {
   app.recall(remembered)
   const c = cfg
-  if (arg("--continue")) listSessions(true).then((s) => startAgent(c, s[0]?.id ?? null), () => startAgent(c))
+  if (arg("--continue")) listSessions(true).then((s) => startAgent(c, s.find((x) => !x.agent)?.id ?? null), () => startAgent(c))
   else startAgent(c)
 }
 

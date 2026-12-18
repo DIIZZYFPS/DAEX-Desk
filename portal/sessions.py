@@ -1,6 +1,7 @@
 """A session: one agent worker process and the connections following it (ADR-0003, section 2).
 
-The worker is agent_stdio.py, speaking the event protocol on its stdin and stdout. It keeps
+The worker is agent_stdio.py, or acp_worker.py when another agent answers (agents.py), speaking
+the event protocol on its stdin and stdout. It keeps
 the turn rules (questions queue; a stop skips the queue). The session logs each of its events,
 renumbered by the log, then sends it to every connection. A worker that dies is started
 again for the next question, and picks up the conversation from its file.
@@ -22,6 +23,8 @@ from .config import REPO, Settings, approvals_file, state_dir
 from .log import Log, SessionRow, title_of
 
 log = logging.getLogger("portal")
+READY_WITHIN = 30  # seconds for Icarus to start; another agent may first sign in or update itself
+AGENT_READY_WITHIN = 120
 LEGACY_MEMORY = "agent-memory.json"  # the TUI's conversation file before the Portal
 
 
@@ -66,35 +69,50 @@ class Session:
         async with self._lock:
             if self.running or self.deleted:
                 return
-            s = self.settings
             self._proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-u", str(REPO / "agent_stdio.py"),
-                *(["--root", self.row.root] if self.row.root else []),  # none: no project open
-                # The models, their keys and the embedder come from the config, read by the agent.
-                "--budget", str(s.budget),
-                "--max-turns", str(s.max_turns), "--memory", self.row.memory,
+                sys.executable, "-u", *self._command(),
                 "--session", self.row.id, "--conversation", self.row.conversation,
-                "--store", str(state_dir() / "memory.db"),
-                "--hands", ",".join(s.hands), "--approvals", str(approvals_file()),
-                "--mode", self.row.mode,
+                "--approvals", str(approvals_file()), "--mode", self.row.mode,
                 "--turns-from", str(self.last_turn),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                limit=2**20,
             )
             self._ready = asyncio.get_running_loop().create_future()
             asyncio.create_task(self._read(self._proc))
             asyncio.create_task(self._drain(self._proc))
             self._write({"type": events.HELLO, "data": {"surface": self.row.surface, "caps": self.caps}})
+            within = AGENT_READY_WITHIN if self.row.agent else READY_WITHIN
             try:
-                await asyncio.wait_for(asyncio.shield(self._ready), timeout=30)
+                await asyncio.wait_for(asyncio.shield(self._ready), timeout=within)
             except asyncio.TimeoutError:
-                raise RuntimeError("the agent did not start within 30 seconds") from None
+                raise RuntimeError(f"the agent did not start within {within} seconds") from None
+
+    def _command(self) -> list[str]:
+        row, s = self.row, self.settings
+        if row.agent:
+            return [str(REPO / "acp_worker.py"), "--agent", row.agent, "--cwd", row.worktree,
+                    "--project", row.root, "--branch", row.branch, "--state", row.memory]
+        return [str(REPO / "agent_stdio.py"),
+                *(["--root", row.root] if row.root else []),  # none: no project open
+                # The models, their keys and the embedder come from the config, read by the agent.
+                "--budget", str(s.budget), "--max-turns", str(s.max_turns), "--memory", row.memory,
+                "--store", str(state_dir() / "memory.db"), "--hands", ",".join(s.hands)]
+
+    def ask(self, text: str) -> None:
+        """A question from the Portal itself: the task a worker was started for."""
+        self._write({"type": events.MESSAGE_USER, "data": {"text": text}})
+
+    def say(self, kind: str, **data) -> None:
+        """An event of the Portal's own, on this session's record."""
+        self.publish({"v": events.V, "id": 0, "ts": events.now(), "stream": self.stream,
+                      "actor": events.SYSTEM, "type": kind, "data": data})
 
     async def restart(self, settings: Settings) -> None:
         """New settings take effect for the next turn; a turn being answered is not cut short:
         the worker is restarted when the last one ends (see publish)."""
         self.settings = settings
-        if not self.running:
+        if not self.running or self.row.agent:  # another agent has settings of its own
             return
         if self.pending:
             self.stale = True
@@ -304,7 +322,7 @@ def _error(session: Session, turn, code: str, message: str) -> dict:
             "data": {"turn": turn, "code": code, "message": message}}
 
 
-def new_row(log_: Log, surface: str, root: str, adopt: bool = True) -> SessionRow:
+def new_row(log_: Log, surface: str, root: str, adopt: bool = True, **more) -> SessionRow:
     """A new session for this folder and surface kind, continuing the TUI's pre-Portal
     conversation if there is one for this folder (unless not to `adopt` it)."""
     session_id, conversation = events.new_id("s"), events.new_id("c")
@@ -320,6 +338,6 @@ def new_row(log_: Log, surface: str, root: str, adopt: bool = True) -> SessionRo
         except (OSError, ValueError):
             pass
     now = time.time()
-    row = SessionRow(session_id, conversation, surface, root, str(memory), now, now)
+    row = SessionRow(session_id, conversation, surface, root, str(memory), now, now, **more)
     log_.add_session(row)
     return row

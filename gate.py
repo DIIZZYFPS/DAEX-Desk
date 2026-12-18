@@ -90,7 +90,7 @@ class Request:
     risk: str  # write, execute or sensitive
 
 
-def _diff(path: str, old: str, new: str) -> str:
+def diff(path: str, old: str, new: str) -> str:
     lines = difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
                                  f"a/{path}", f"b/{path}", n=2)
     text = "".join(lines)
@@ -123,14 +123,49 @@ def describe(tool: str, args: dict, root: Path) -> Request:
             detail = new if len(new) <= DETAIL_CHARS else new[:DETAIL_CHARS] + "\n… (cut here)"
         else:
             summary = f"overwrite {rel} ({len(old):,} → {len(new):,} chars)"
-            detail = _diff(rel, old, new)
+            detail = diff(rel, old, new)
     else:  # edit_file
         before, after = str(args.get("old", "")), str(args.get("new", ""))
         summary = f"edit {rel}"
-        detail = (_diff(rel, old, old.replace(before, after, 1))
+        detail = (diff(rel, old, old.replace(before, after, 1))
                   if old is not None and before and old.count(before) == 1
                   else f"replace\n{before}\nwith\n{after}")
     return Request(tool, rel, summary, detail, "sensitive" if _sensitive_path(rel) else "write")
+
+
+def describe_agent(call: dict, root: Path) -> Request | None:
+    """What another agent (agents.py) asks leave for: an ACP tool call, made in its folder `root`.
+    None when it only reads there. What cannot be told from the call is sensitive: it always asks."""
+    kind, title = str(call.get("kind") or "other"), _one_line(str(call.get("title") or "use a tool"), 120)
+    raw = call.get("rawInput") if isinstance(call.get("rawInput"), dict) else {}
+    parts = [c for c in call.get("content") or [] if isinstance(c, dict)]
+    if kind == "execute":
+        command = next((raw[k] for k in ("command", "CommandLine", "cmd") if raw.get(k)), None)
+        if isinstance(command, list):
+            command = shlex.join(str(c) for c in command)
+        if isinstance(command, str):
+            return describe("run_command", {"command": command}, root)
+    diffs = [c for c in parts if c.get("type") == "diff" and c.get("path")]
+    paths = [str(p["path"]) for p in [*(call.get("locations") or []), *diffs] if isinstance(p, dict) and p.get("path")]
+    rels, inside = [], bool(paths)
+    for path in dict.fromkeys(paths):
+        target = (root / path).resolve()
+        if target.is_relative_to(root.resolve()):
+            rels.append(str(target.relative_to(root.resolve())))
+        else:
+            rels.append(path)
+            inside = False
+    plain = inside and not any(_sensitive_path(r) for r in rels)
+    if kind in ("read", "search") and plain:
+        return None
+    if kind in ("edit", "delete", "move") and paths:
+        detail = "\n".join(diff(rels[0] if len(rels) == 1 else str(d["path"]), str(d.get("oldText") or ""),
+                                 str(d.get("newText") or "")) for d in diffs)[:DETAIL_CHARS]
+        return Request("edit_file", ", ".join(rels), f"{kind} {_one_line(', '.join(rels), 120)}",
+                       detail or title, "write" if plain else "sensitive")
+    said = "\n".join(str((c.get("content") or {}).get("text") or "") for c in parts if c.get("type") == "content")
+    detail = said.strip() or json.dumps(raw, indent=1)
+    return Request("agent_tool", title, title, detail[:DETAIL_CHARS], "sensitive")
 
 
 def assess(request: Request, root: str) -> str:
@@ -198,17 +233,20 @@ class Policy:
         self.allow = [r for r in saved.get("allow", []) if isinstance(r, dict)]
         self.deny = [r for r in saved.get("deny", []) if isinstance(r, dict)]
 
-    def decide(self, request: Request, root: str, mode: str = "ask") -> tuple[str, dict | None]:
-        """("deny" | "allow" | "ask", what decided: the rule, {"mode": mode}, or None)."""
+    def decide(self, request: Request, root: str, mode: str = "ask",
+               project: str | None = None) -> tuple[str, dict | None]:
+        """("deny" | "allow" | "ask", what decided: the rule, {"mode": mode}, or None).
+        `root` is where it happens; `project` the folder rules name, when that is another
+        (an agent works in a copy of the project: worktree.py)."""
         self.load()  # edited by hand, or by another session's "always"
         for rule in self.deny:
-            if _matches(rule, request, root):
+            if _matches(rule, request, project or root):
                 return "deny", rule
         if mode == "read":
             return "deny", {"mode": mode}
         if request.risk != "sensitive":
             for rule in self.allow:
-                if _matches(rule, request, root):
+                if _matches(rule, request, project or root):
                     return "allow", rule
         if self.default == "deny":
             return "deny", None

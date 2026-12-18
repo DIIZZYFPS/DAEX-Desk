@@ -1,0 +1,587 @@
+"""Run another coding agent as a DAEX session: the event protocol on one side, ACP on the other.
+
+    python acp_worker.py --agent NAME --cwd COPY --project FOLDER --branch BRANCH --session ID
+                         --conversation ID --state FILE [--mode read|ask|auto] [--approvals FILE]
+                         [--turns-from N]
+
+The Portal starts this in place of agent_stdio.py for a session whose agent is not Icarus, and
+it speaks the same events (schema/v1/events.json), so clients follow, steer, approve and stop
+it as they do Icarus. The agent (agents.py) is a subprocess speaking the Agent Client
+Protocol v1: JSON-RPC 2.0, one message per line, on its stdin and stdout.
+
+    message.user            session/prompt, one at a time; the reply's last words are message.final
+    session/update          status: steps, what it says on the way, how full its context is
+    session/request_permission   gate.py decides; what it leaves open is an approval.request
+    turn.control stop       session/cancel
+    mode.set                gate.py's mode, and the agent's own where one fits
+
+The agent uses its own tools, under its own settings: gate.py only sees what it asks leave for.
+It starts in a copy of the project (worktree.py), but nothing here confines it to that; when it
+acts without asking, that is said.
+
+The agent's session id is kept in --state, so a worker started again goes on where it was.
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import signal
+import shutil
+import sys
+import threading
+import time
+from pathlib import Path
+
+import agents
+import events
+import gate
+import worktree
+
+STOP_GRACE = 15.0  # how long a stopped agent has to end its turn
+LINE = 64 * 2**20  # the longest message read, in bytes: a tool call can carry whole files
+ACTS = ("edit", "delete", "move", "execute")
+
+BRIEF = """You are working on your own copy of the project {project}: a git worktree on the branch {branch}. \
+Work only inside this folder. Do not push, switch branches or change the project's other checkouts; your \
+changes are committed for you after each reply. When you are done, finish with a short plain-text summary: \
+what you found or changed, how you checked it, and anything the user should know.
+
+The task:
+{task}"""
+
+
+class AgentGone(RuntimeError):
+    """The agent's process ended, or stopped answering."""
+
+
+class RpcError(RuntimeError):
+    pass
+
+
+class Acp:
+    """The client's end of an ACP connection to a subprocess."""
+
+    def __init__(self, on_update, on_permission):
+        self.on_update, self.on_permission = on_update, on_permission
+        self.proc: asyncio.subprocess.Process | None = None
+        self.errors: list[str] = []  # the last lines it wrote to stderr
+        self._calls: dict[int, asyncio.Future] = {}
+        self._next = 0
+        self._tasks: set[asyncio.Task] = set()
+        self.gone = asyncio.Event()
+
+    async def start(self, command: list[str], cwd: Path, env: dict) -> None:
+        program = shutil.which(command[0], path=env.get("PATH")) or command[0]  # a .cmd on Windows needs its full name
+        self.proc = await asyncio.create_subprocess_exec(
+            program, *command[1:], cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=LINE, start_new_session=True)
+        self._keep(self._read())
+        self._keep(self._drain())
+
+    def _keep(self, work) -> None:
+        task = asyncio.ensure_future(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _drain(self) -> None:
+        async for line in self.proc.stderr:
+            self.errors = [*self.errors, line.decode(errors="replace").rstrip()][-8:]
+
+    async def _read(self) -> None:
+        try:
+            async for line in self.proc.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue  # something it printed
+                if isinstance(message, dict):
+                    self._take(message)
+        except ValueError:
+            self.errors.append("it sent a message too long to read")
+        self.gone.set()
+        for future in self._calls.values():
+            if not future.done():
+                future.set_exception(AgentGone(self.why()))
+        self._calls.clear()
+
+    def why(self) -> str:
+        said = next((e for e in reversed(self.errors) if e.strip()), "")
+        return "the agent's process ended" + (f": {said[:300]}" if said else "")
+
+    def _take(self, m: dict) -> None:
+        if "method" in m:
+            params = m.get("params") if isinstance(m.get("params"), dict) else {}
+            if "id" in m:
+                self._keep(self._answer(m["id"], m["method"], params))
+            elif m["method"] == "session/update" and isinstance(params.get("update"), dict):
+                self.on_update(params["update"])
+            return
+        future = self._calls.pop(m.get("id"), None)
+        if future is None or future.done():
+            return
+        if "error" in m:
+            error = m["error"] if isinstance(m["error"], dict) else {}
+            data = error.get("data")
+            more = data if isinstance(data, str) else (data or {}).get("details") if isinstance(data, dict) else ""
+            future.set_exception(RpcError(": ".join(str(x) for x in (error.get("message"), more) if x) or "it failed"))
+        else:
+            future.set_result(m.get("result") if isinstance(m.get("result"), dict) else {})
+
+    async def _answer(self, id_, method: str, params: dict) -> None:
+        if method != "session/request_permission":  # no files or terminals are offered: it has its own
+            return self._send({"id": id_, "error": {"code": -32601, "message": f"{method} is not offered"}})
+        try:
+            outcome = await self.on_permission(params)
+        except Exception as exc:  # no answer would leave it waiting for good
+            print(f"a permission request failed: {exc!r}", file=sys.stderr)
+            outcome = None
+        self._send({"id": id_, "result": {"outcome": {"outcome": "selected", "optionId": outcome} if outcome
+                                          else {"outcome": "cancelled"}}})
+
+    def _send(self, message: dict) -> None:
+        if not self.gone.is_set() and not self.proc.stdin.is_closing():
+            self.proc.stdin.write((json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode())
+
+    def notify(self, method: str, **params) -> None:
+        self._send({"method": method, "params": params})
+
+    async def call(self, method: str, **params) -> dict:
+        if self.gone.is_set():
+            raise AgentGone(self.why())
+        self._next += 1
+        future = self._calls[self._next] = asyncio.get_running_loop().create_future()
+        self._send({"id": self._next, "method": method, "params": params})
+        return await future
+
+    async def close(self) -> None:
+        """End it and what it started: it leads a process group of its own, where there are such."""
+        if self.proc is None:
+            return
+        for hard, wait in ((False, 2.0), (True, 1.0)):
+            try:
+                if hasattr(os, "killpg"):
+                    os.killpg(self.proc.pid, signal.SIGKILL if hard else signal.SIGTERM)
+                else:
+                    self.proc.kill() if hard else self.proc.terminate()
+                await asyncio.wait_for(self.proc.wait(), wait)
+            except (ProcessLookupError, PermissionError, asyncio.TimeoutError):
+                pass
+
+
+def phrase(call: dict, root: Path) -> str:
+    """The work line for a step, worded from its kind as Icarus's are."""
+    kind, title = call.get("kind"), " ".join(str(call.get("title") or call.get("name") or "working").split())[:100]
+    paths = [p.get("path") for p in call.get("locations") or [] if isinstance(p, dict) and p.get("path")]
+    where = str(paths[0]).removeprefix(f"{root}/") if paths else ""
+    doing = {"read": "reading", "edit": "editing", "delete": "deleting", "move": "moving"}.get(kind)
+    if doing and where:
+        return f"{doing} {where}" + (f" and {len(paths) - 1} more" if len(paths) > 1 else "")
+    return f"running `{title}`" if kind == "execute" else title
+
+
+def plain(text: str) -> str:
+    """Links to files are to the agent's own copy: their words are enough."""
+    return re.sub(r"\[([^\]\n]+)\]\(file://[^)\n]*\)", r"\1", text).strip()
+
+
+def output(call: dict) -> str:
+    out = []
+    for c in call.get("content") or []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("type") == "diff":
+            out.append(gate.diff(str(c.get("path") or ""), str(c.get("oldText") or ""), str(c.get("newText") or "")))
+        elif c.get("type") == "content" and isinstance(c.get("content"), dict):
+            out.append(str(c["content"].get("text") or ""))
+    return "\n".join(out).strip()
+
+
+class Worker:
+    def __init__(self, args: argparse.Namespace, spec: agents.AgentSpec):
+        self.args, self.spec = args, spec
+        self.stream = events.Stream(args.session, args.conversation)
+        self.actor = {"kind": "worker", "name": spec.title}
+        self.policy = gate.Policy(args.approvals)
+        self.mode = args.mode
+        self.acp = Acp(self.update, self.permission)
+        self.id = ""  # the agent's own session
+        self.started = False  # the agent has had its first task, and the brief with it
+        self.restored = False
+        self.quiet = False  # what it sends now is the past, being replayed
+        self.modes: list[str] = []
+        self.first_mode = ""
+        self.model = ""
+        self.turn: int | None = None
+        self.turns = args.turns_from
+        self.queue: "asyncio.Queue[dict | None]" = asyncio.Queue()
+        self.cancelled: set[int] = set()
+        self.stopping = asyncio.Event()
+        self.calls: dict[str, dict] = {}  # the turn's tool calls, as far as they are known
+        self.shown: set[str] = set()
+        self.asked: set[str] = set()  # the calls it asked leave for
+        self.unasked_said = False
+        self.words: list[str] = []  # what it is saying, since its last step
+        self.waiting: dict[str, dict] = {}
+
+    # ---- events out ----
+    def emit(self, event_type: str, actor: dict | None = None, **data) -> None:
+        sys.stdout.write(json.dumps(self.stream.event(event_type, data, actor or self.actor)) + "\n")
+        sys.stdout.flush()
+
+    def status(self, kind: str, text: str, **more) -> None:
+        self.emit(events.STATUS, turn=self.turn, kind=kind, text=text, **more)
+
+    def error(self, code: str, message: str, turn: int | None = None) -> None:
+        self.emit(events.ERROR, events.SYSTEM, turn=turn, code=code, message=message)
+
+    # ---- the agent's session ----
+    async def open(self) -> None:
+        await self.acp.start(self.spec.command, self.args.cwd, self.spec.environment())
+        hello = await self.acp.call("initialize", protocolVersion=1, clientInfo={"name": "daex", "title": "DAEX", "version": "1"},
+                                    clientCapabilities={"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False})
+        if hello.get("protocolVersion") != 1:
+            raise RpcError(f"it speaks version {hello.get('protocolVersion')} of the protocol, and DAEX version 1")
+        can = hello.get("agentCapabilities") or {}
+        saved = self._saved()
+        if saved:
+            how = "session/resume" if "resume" in (can.get("sessionCapabilities") or {}) else "session/load" if can.get("loadSession") else ""
+            self.quiet = True
+            try:
+                if how:
+                    opened = await self.acp.call(how, sessionId=saved, cwd=str(self.args.cwd), mcpServers=[])
+                    self.id, self.started, self.restored = saved, True, True
+                    return await self._settle(opened)
+            except RpcError as exc:  # it no longer has it
+                print(f"{how} failed: {exc}", file=sys.stderr)
+            finally:
+                self.quiet = False
+        await self.fresh()
+
+    async def fresh(self) -> None:
+        opened = await self.acp.call("session/new", cwd=str(self.args.cwd), mcpServers=[])
+        self.id, self.started = str(opened.get("sessionId") or ""), False
+        if not self.id:
+            raise RpcError("it did not start a session")
+        await self._settle(opened)
+
+    async def _settle(self, opened: dict) -> None:
+        """Its modes and model, from what it offers."""
+        modes = opened.get("modes") or {}
+        self.modes = [str(m.get("id")) for m in modes.get("availableModes") or []]
+        self.first_mode = self.first_mode or str(modes.get("currentModeId") or "")
+        options = [o for o in opened.get("configOptions") or [] if isinstance(o, dict)]
+        option = next((o for o in options if o.get("category") == "model" or o.get("id") == "model"), None)
+        self.model = str((option or {}).get("currentValue") or (opened.get("models") or {}).get("currentModelId") or "")
+        if self.spec.model and self.spec.model != self.model:
+            try:
+                if option:
+                    await self.acp.call("session/set_config_option", sessionId=self.id, configId=option["id"], value=self.spec.model)
+                else:
+                    await self.acp.call("session/set_model", sessionId=self.id, modelId=self.spec.model)
+            except RpcError as exc:
+                raise RpcError(f"it would not use the model {self.spec.model} (config: agents.{self.spec.name}.model): {exc}") from exc
+            self.model = self.spec.model
+        await self.apply_mode()
+
+    async def apply_mode(self) -> None:
+        wanted = self.spec.modes.get(self.mode) or self.first_mode
+        if wanted in self.modes:
+            try:
+                await self.acp.call("session/set_mode", sessionId=self.id, modeId=wanted)
+            except RpcError as exc:  # gate.py's mode holds all the same
+                print(f"its mode was not set: {exc}", file=sys.stderr)
+
+    def _saved(self) -> str:
+        try:
+            return str(json.loads(self.args.state.read_text()).get("acp") or "")
+        except (OSError, ValueError, AttributeError):
+            return ""
+
+    def _save(self) -> None:
+        self.args.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = self.args.state.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"agent": self.spec.name, "acp": self.id}))
+        tmp.chmod(0o600)
+        tmp.replace(self.args.state)
+
+    # ---- what it does, as it does it ----
+    def update(self, u: dict) -> None:
+        if self.quiet or self.turn is None:
+            return
+        kind = u.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            self.words.append(str((u.get("content") or {}).get("text") or ""))
+        elif kind in ("tool_call", "tool_call_update"):
+            call_id = str(u.get("toolCallId"))
+            new = call_id not in self.calls
+            call = self.calls.setdefault(call_id, {})
+            call.update({k: v for k, v in u.items() if v is not None})
+            if new:
+                self.say_so_far()
+                self.status("thinking", phrase(call, self.args.cwd))  # under way: the list of sessions shows it
+            if call.get("status") in ("completed", "failed") and call_id not in self.shown:
+                self.shown.add(call_id)
+                self.step(call_id, call)
+        elif kind == "plan":
+            entries = [e for e in u.get("entries") or [] if isinstance(e, dict)]
+            now = next((e for e in entries if e.get("status") == "in_progress"), None)
+            if now:
+                done = sum(e.get("status") == "completed" for e in entries)
+                self.status("note", f"step {done + 1} of {len(entries)}: {now.get('content')}")
+        elif kind == "usage_update" and u.get("size"):
+            used, size = int(u.get("used") or 0), int(u["size"])
+            self.status("context", f"{used} of {size} tokens", context={"tokens": used, "budget": size, "high": 1.0, "trims": 0})
+
+    def say_so_far(self) -> None:
+        """What it said before a step is said on the way; only its last words are the reply."""
+        text = plain("".join(self.words))
+        self.words = []
+        if text:
+            self.status("note", text)
+
+    def step(self, call_id: str, call: dict) -> None:
+        text, out = phrase(call, self.args.cwd), output(call)
+        if call.get("status") == "failed":
+            text += " (failed)"
+        raw = call.get("rawInput")
+        if call.get("kind") in ACTS and call_id not in self.asked and self.mode != "auto" and not self.unasked_said:
+            self.unasked_said = True
+            self.status("approval", f"{self.spec.title} acts without asking: its own settings allow it, whatever the mode here")
+        self.status("tool", text, tool={"name": str(call.get("name") or call.get("kind") or "tool"),
+                                        "args": json.dumps(raw)[:2000] if raw else "", "output": out[:2000], "chars": len(out)})
+
+    # ---- what it asks leave for ----
+    async def permission(self, params: dict) -> str | None:
+        """The option to answer with; None: cancelled."""
+        given = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
+        call_id = str(given.get("toolCallId"))
+        call = {**self.calls.get(call_id, {}), **{k: v for k, v in given.items() if v is not None}}
+        self.asked.add(call_id)
+        options = {str(o.get("kind")): str(o.get("optionId")) for o in params.get("options") or [] if isinstance(o, dict)}
+        # "Always" is kept in DAEX's own policy, never in the agent's settings, if it can be helped.
+        yes = options.get("allow_once") or options.get("allow_always")
+        no = options.get("reject_once") or options.get("reject_always")
+        if self.turn is None or self.stopping.is_set():
+            return None
+        request = gate.describe_agent(call, self.args.cwd)
+        return yes if request is None or await self.allowed(request) else no
+
+    def decide(self, request: gate.Request) -> tuple[str, dict | None]:
+        return self.policy.decide(request, str(self.args.cwd), self.mode, str(self.args.project))
+
+    async def allowed(self, request: gate.Request) -> bool:
+        verdict, rule = self.decide(request)
+        by_mode = bool(rule and rule.get("mode"))
+        if verdict != "ask":
+            said = (("auto" if by_mode else "allowed by your rule") if verdict == "allow"
+                    else "read only, so not done" if by_mode else "refused by your policy")
+            self.status("approval", f"{said}: {request.summary}")
+            return verdict == "allow"
+        request_id, turn = events.new_id("a"), self.turn
+        slot = self.waiting[request_id] = {"request": request, "answer": asyncio.get_running_loop().create_future()}
+        why = gate.assess(request, str(self.args.cwd)) if self.mode == "auto" else ""
+        expires = time.time() + self.policy.expire_after
+        self.emit(events.APPROVAL_REQUEST, events.SYSTEM, id=request_id, turn=turn, tool=request.tool,
+                  summary=request.summary, detail=request.detail + (f"\n(auto mode asks because {why})" if why else ""),
+                  risk=request.risk, project=str(self.args.project),
+                  expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
+        try:
+            answer = await asyncio.wait_for(slot["answer"], self.policy.expire_after)
+        except asyncio.TimeoutError:
+            answer = {"decision": "expired", "by": "core"}
+        finally:
+            self.waiting.pop(request_id, None)
+        by, yes = str(answer.get("by") or "local"), answer["decision"] == "approve"
+        rule = self.policy.remember(request, str(self.args.project), by) if yes and answer.get("always") else None
+        self.emit(events.APPROVAL_DECISION, events.SYSTEM if by == "core" else events.USER, id=request_id, turn=turn,
+                  decision={"approve": "approved", "deny": "denied"}.get(answer["decision"], answer["decision"]),
+                  by=by, connection=answer.get("connection"), always=bool(rule),
+                  **({"reason": str(answer["reason"])[:500]} if answer.get("reason") else {}))
+        return yes
+
+    def answer(self, data: dict) -> str:
+        """A client's decision. "" if taken; otherwise why it was refused."""
+        if data.get("decision") not in ("approve", "deny") or not isinstance(data.get("id"), str):
+            return "an approval.decision needs an id and a decision of approve or deny"
+        slot = self.waiting.get(data["id"])
+        if slot is None or slot["answer"].done():
+            return f"approval {data['id']} is not waiting (answered, expired or stopped)"
+        slot["answer"].set_result(data)
+        return ""
+
+    async def set_mode(self, data: dict) -> None:
+        if data.get("mode") not in gate.MODES:
+            return self.error("protocol", f"mode.set needs a mode: {', '.join(gate.MODES)}")
+        self.mode, by = data["mode"], str(data.get("by") or "local")
+        self.emit(events.SESSION_MODE, events.USER, mode=self.mode, by=by)
+        for slot in self.waiting.values():
+            verdict, _ = self.decide(slot["request"])
+            if verdict != "ask" and not slot["answer"].done():
+                slot["answer"].set_result({"decision": "approve" if verdict == "allow" else "deny", "by": by,
+                                           "connection": data.get("connection")})
+        try:
+            await self.apply_mode()
+        except AgentGone:
+            pass  # the turn says so
+
+    def stop(self) -> None:
+        self.stopping.set()
+        for slot in self.waiting.values():
+            if not slot["answer"].done():
+                slot["answer"].set_result({"decision": "cancelled", "by": "core"})
+        self.acp.notify("session/cancel", sessionId=self.id)
+
+    # ---- a turn ----
+    async def ask(self, turn: int, text: str) -> None:
+        self.turn, self.words, self.calls, self.shown, self.asked = turn, [], {}, set(), set()
+        self.stopping.clear()
+        self.status("thinking", "thinking")
+        prompt = text if self.started else BRIEF.format(project=self.args.project.name, branch=self.args.branch, task=text)
+        running = asyncio.ensure_future(self.acp.call("session/prompt", sessionId=self.id, prompt=[{"type": "text", "text": prompt}]))
+        stopped = asyncio.ensure_future(self.stopping.wait())
+        try:
+            await asyncio.wait({running, stopped}, return_when=asyncio.FIRST_COMPLETED)
+            if not running.done():
+                await asyncio.wait({running}, timeout=STOP_GRACE)
+                if not running.done():
+                    running.cancel()
+                    raise AgentGone("it did not stop when told to, so it was ended")
+            result = running.result()
+            self.started = True
+            self._save()  # only now: many agents keep no session that nothing was asked in
+            reason = str(result.get("stopReason") or "end_turn")
+            if self.stopping.is_set() or reason == "cancelled":
+                return self.error("stopped", "stopped; what it had changed is still in its copy", turn)
+            reply = plain("".join(self.words))
+            kept, said = await asyncio.to_thread(self.keep, text)
+            self.emit(events.MESSAGE_FINAL, turn=turn, text="\n\n".join(x for x in (reply or "Done.", said) if x),
+                      done=reason == "end_turn", reason=reason, turns=1, **({"changes": kept} if kept else {}))
+        except RpcError as exc:
+            self.error("model", f"{self.spec.title}: {exc}", turn)
+        except AgentGone as exc:
+            self.error("stopped" if self.stopping.is_set() else "model", f"{self.spec.title}: {exc}", turn)
+            raise
+        finally:
+            stopped.cancel()
+            self.turn = None
+
+    def keep(self, task: str) -> tuple[dict | None, str]:
+        """Commit what the turn changed to the agent's branch, and say where it is."""
+        if self.mode == "read":
+            return None, ""
+        try:
+            worktree.commit(self.args.cwd, task, self.spec.title)
+        except worktree.WorktreeError as exc:
+            return None, f"({exc})"
+        kept = worktree.changes(self.args.project, self.args.branch)
+        return kept, f"({kept['stat']} on {kept['branch']}; /land brings it into your branch)" if kept else ""
+
+    # ---- events in ----
+    async def read(self) -> None:
+        # A thread reads stdin: asyncio cannot read a pipe it was given on every system.
+        loop, lines = asyncio.get_running_loop(), asyncio.Queue()
+
+        def pump() -> None:
+            for line in sys.stdin.buffer:
+                loop.call_soon_threadsafe(lines.put_nowait, line)
+            loop.call_soon_threadsafe(lines.put_nowait, None)
+        threading.Thread(target=pump, daemon=True).start()
+        while (line := await lines.get()) is not None:
+            if not line.strip():
+                continue
+            try:
+                event = events.parse(line.decode())
+            except (events.ProtocolError, UnicodeDecodeError) as exc:
+                self.error("protocol", str(exc))
+                continue
+            kind, data = event["type"], event["data"]
+            if kind == events.MESSAGE_USER:
+                self.turns += 1
+                self.emit(events.MESSAGE_USER, events.USER, turn=self.turns, text=str(data.get("text", "")),
+                          ref=data.get("ref"), connection=data.get("connection"))
+                self.queue.put_nowait({"type": kind, "turn": self.turns, "text": str(data.get("text", ""))})
+            elif kind == events.SESSION_NEW:
+                self.queue.put_nowait({"type": kind})
+            elif kind == events.APPROVAL_DECISION:
+                if refused := self.answer(data):
+                    self.error("conflict", refused)
+            elif kind == events.MODE_SET:
+                asyncio.ensure_future(self.set_mode(data))
+            elif kind == events.TURN_CONTROL and data.get("action") == "stop":
+                if self.turn is not None and data.get("turn") in (None, self.turn):
+                    self.stop()
+                elif isinstance(data.get("turn"), int):
+                    self.cancelled.add(data["turn"])
+            elif kind != events.HELLO:
+                self.error("unsupported", f"{self.spec.title} does not take {kind}: it stays with its copy of {self.args.project.name}")
+        self.queue.put_nowait(None)  # the Portal lets it go
+
+    async def serve(self) -> None:
+        while (event := await self.queue.get()) is not None:
+            if event["type"] == events.SESSION_NEW:
+                await self.fresh()
+                self.args.state.unlink(missing_ok=True)
+                self.stream.conversation = events.new_id("c")
+                self.emit(events.SESSION_RESET, events.SYSTEM, conversation=self.stream.conversation)
+            elif event["turn"] in self.cancelled:
+                self.error("stopped", "stopped before it started", event["turn"])
+            else:
+                await self.ask(event["turn"], event["text"])
+
+    async def run(self) -> int:
+        reading = asyncio.ensure_future(self.read())
+        try:
+            try:
+                await self.open()
+            except (RpcError, AgentGone, OSError) as exc:
+                hint = f" (install: {self.spec.install})" if isinstance(exc, FileNotFoundError) and self.spec.install else ""
+                self.error("fatal", f"{self.spec.title} did not start: {exc}{hint}. It needs to be installed and signed in: "
+                                    f"run {self.spec.command[0]} once by itself to check")
+                return 1
+            self.emit(events.HELLO, events.SYSTEM, session=self.stream.session, conversation=self.stream.conversation,
+                      surface="worker", root=str(self.args.project), restored=int(self.restored),
+                      hands=["read", "write", "run"], mode=self.mode,
+                      agent={"name": self.spec.name, "title": self.spec.title, "model": self.model})
+            serving, gone = asyncio.ensure_future(self.serve()), asyncio.ensure_future(self.acp.gone.wait())
+            # `reading` ends the queue when stdin closes; a turn still running then is cut
+            await asyncio.wait({serving, gone, reading}, return_when=asyncio.FIRST_COMPLETED)
+            if gone.done() and not serving.done():
+                await asyncio.wait({serving}, timeout=1)  # to say how its turn ended
+            for task in (serving, reading):
+                if task.done() and task.exception():
+                    print(f"ended: {task.exception()!r}", file=sys.stderr)
+            return 0
+        finally:
+            await self.acp.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--agent", required=True)
+    parser.add_argument("--cwd", type=Path, required=True, help="the agent's copy of the project")
+    parser.add_argument("--project", type=Path, required=True)
+    parser.add_argument("--branch", required=True)
+    parser.add_argument("--session", required=True)
+    parser.add_argument("--conversation", required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--mode", choices=gate.MODES, default="ask")
+    parser.add_argument("--approvals", type=Path)
+    parser.add_argument("--turns-from", type=int, default=0)
+    args = parser.parse_args()
+    spec = agents.find(args.agent)
+    worker = Worker(args, spec or agents.AgentSpec(args.agent, args.agent, []))
+    if spec is None:
+        worker.error("fatal", f"there is no agent called {args.agent} in the config any more")
+        return 1
+    if not args.cwd.is_dir():
+        worker.error("fatal", f"{spec.title}'s copy of the project is gone: {args.cwd}")
+        return 1
+    return asyncio.run(worker.run())
+
+
+if __name__ == "__main__":
+    code = main()
+    sys.stdout.flush()
+    os._exit(code)  # the thread of a commit still running must not hold it

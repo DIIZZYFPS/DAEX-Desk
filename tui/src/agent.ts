@@ -92,8 +92,9 @@ export async function listSessions(start = false): Promise<SessionInfo[]> {
   if (!r.ok) throw new Error(`the Portal answered ${r.status}`)
   const { sessions } = (await r.json()) as { sessions: any[] }
   return sessions
-    .filter((s) => s.surface === TUI_HELLO.surface && s.title)
-    .map((s) => ({ id: s.session, title: s.title, project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? "") }))
+    .filter((s) => (s.surface === TUI_HELLO.surface || s.agent) && s.title)
+    .map((s) => ({ id: s.session, title: s.title, project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? ""),
+      ...(s.agent && { agent: String(s.agent), parent: String(s.parent ?? "") }) }))
 }
 
 export class AgentConnector {
@@ -303,6 +304,14 @@ export class AgentConnector {
   /** erase a session for good, stopping what it is doing */
   deleteSession(id: string) {
     this.send({ type: "session.delete", data: { session: id } })
+  }
+  /** hand a task to another agent, in a session of its own; worker.status says how it went */
+  startWorker(name: string, task: string) {
+    if (this.alive) this.send({ type: "worker.start", data: { agent: name, task } })
+  }
+  /** bring this worker's branch into the one the project has checked out */
+  land() {
+    if (this.alive) this.send({ type: "worker.land", data: {} })
   }
   forget() {
     if (this.alive) this.send({ type: "session.new", data: {} })

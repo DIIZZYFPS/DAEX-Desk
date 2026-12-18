@@ -69,6 +69,8 @@ Every message is one JSON object per WebSocket text frame.
      follows it: `busy` (questions being answered), `doing` (the latest step) and `waiting` (the
      approval it needs). Only the desktop can delete one; whoever follows it is closed with the
      reason "no session". `"since": 0` replays its past.
+     A session with an `agent` belongs to another coding agent, started from the session
+     `parent` ([agents.md](agents.md)); its surface kind is `"worker"`, so it is only followed by id.
    - `new`: `true` starts a session of its own instead. Each TUI window does, so the latest
      text session is usually the desktop's latest window. A session nobody follows rests after a
      minute (its agent ends; the next `hello` or question starts it again where it was), and one

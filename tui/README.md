@@ -42,7 +42,7 @@ toggles it).
 | Shift+Tab | the permission mode: read only, asks first, auto. The prompt's box says which |
 | `/` | the commands, as you type: ↑ ↓ choose, Tab completes, Enter runs. A known command is shown in his colour |
 
-Commands: `/new` starts another session with the same project open, `/resume [words]` opens the sessions panel, `/mode read|ask|auto`, `/project`, `/view` switches between the chat and him, `/settings`, `/setup`, `/help`, `/exit` (or `/quit`).
+Commands: `/new` starts another session with the same project open, `/resume [words]` opens the sessions panel, `/agent name task` hands a task to another agent and `/land` brings its work in ([docs/agents.md](../docs/agents.md)), `/mode read|ask|auto`, `/project`, `/view` switches between the chat and him, `/settings`, `/setup`, `/help`, `/exit` (or `/quit`).
 
 ## How it fits together
 

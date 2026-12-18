@@ -84,7 +84,7 @@ class Client:
         self.ws.close()
 
 
-class PortalTest(unittest.TestCase):
+class PortalBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         base = Path(self.tmp.name)
@@ -135,6 +135,9 @@ class PortalTest(unittest.TestCase):
                 return e.code, json.load(e)
 
     # ---- auth ----
+
+
+class PortalTest(PortalBase):
     def test_health_is_open_the_rest_needs_the_token(self):
         status, health = self.http("/v1/health")
         self.assertEqual((status, health["ok"], health["v"]), (200, True, 1))

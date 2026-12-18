@@ -286,6 +286,22 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "worker.status"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/worker_status"
+              }
+            }
+          }
         }
       ]
     },
@@ -405,6 +421,56 @@
             "type": "integer"
           },
           "description": "the turns being answered or queued now"
+        },
+        "agent": {
+          "type": "object",
+          "description": "who answers, in a worker's session; absent when it is Icarus",
+          "required": [
+            "name",
+            "title"
+          ],
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "model": {
+              "type": "string"
+            }
+          }
+        },
+        "parent": {
+          "type": "string",
+          "description": "the session a worker was started from"
+        },
+        "branch": {
+          "type": "string",
+          "description": "the git branch a worker's changes are on"
+        },
+        "agents": {
+          "type": "array",
+          "description": "the agents a task can be handed to (worker.start)",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "title",
+              "installed"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "installed": {
+                "type": "boolean"
+              }
+            }
+          }
         }
       }
     },
@@ -426,9 +492,10 @@
             "tool",
             "context",
             "memory",
-            "approval"
+            "approval",
+            "note"
           ],
-          "description": "memory: what the conversation's memory is doing; approval: a gated call the policy allowed or refused without asking"
+          "description": "memory: what the conversation's memory is doing; approval: a gated call the policy allowed or refused without asking; note: what a worker says on the way to its reply"
         },
         "text": {
           "type": "string",
@@ -527,6 +594,29 @@
         "turns": {
           "type": "integer",
           "description": "model calls made"
+        },
+        "changes": {
+          "type": "object",
+          "description": "a worker's changes so far that the project's branch does not have",
+          "required": [
+            "branch",
+            "stat",
+            "files"
+          ],
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "stat": {
+              "type": "string"
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
         }
       }
     },
@@ -598,7 +688,9 @@
             "project.open",
             "device.decision",
             "mode.set",
-            "session.delete"
+            "session.delete",
+            "worker.start",
+            "worker.land"
           ]
         },
         "data": {
@@ -730,6 +822,22 @@
             "properties": {
               "data": {
                 "$ref": "#/$defs/session_delete"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "worker.start"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/worker_start"
               }
             }
           }
@@ -1196,6 +1304,71 @@
       ],
       "properties": {
         "session": {
+          "type": "string"
+        }
+      }
+    },
+    "worker_start": {
+      "description": "Hand a task to another agent, in a session and a git worktree of its own. Needs the approve permission: the agent acts under its own settings. Answered with worker.status.",
+      "type": "object",
+      "required": [
+        "agent",
+        "task"
+      ],
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string",
+          "description": "default: the one open in this session"
+        },
+        "mode": {
+          "enum": [
+            "read",
+            "ask",
+            "auto"
+          ],
+          "description": "default: this session's"
+        }
+      }
+    },
+    "worker_status": {
+      "description": "About a worker (ADR-0003). On the session it was started from: working, with its session, or failed when it was not started. On its own: landed, or failed when its branch could not be brought into the project's (worker.land).",
+      "type": "object",
+      "required": [
+        "session",
+        "agent",
+        "state",
+        "text"
+      ],
+      "properties": {
+        "session": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "working",
+            "failed",
+            "landed"
+          ]
+        },
+        "task": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "text": {
           "type": "string"
         }
       }

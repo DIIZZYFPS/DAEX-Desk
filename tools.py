@@ -19,7 +19,7 @@ from pathlib import Path
 
 from harness import PAGE_MARK, Tool
 
-SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
+SKIP_DIRS = {".git", ".daex", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 MAX_SEARCH_FILE_BYTES = 2_000_000
 # read_file pages its own output instead of being cut by harness.truncate. 8,000 was the
 # cheapest page size for reading whole documents (experiments/doc_read.py).

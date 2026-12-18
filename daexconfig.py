@@ -18,6 +18,8 @@ Everything reads its settings here: the Portal and the agents it runs, the `daex
       },
       "agent":  {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
                  "compaction": "extractive"},
+      "agents":  {"antigravity": {"model": "gemini-4-neon"}},   coding agents to hand work to (agents.py)
+      "workers": {"max": 3},                       how many work at once; 0: no limit
       "portal": {"port": 8795, "lendModel": "local", "localOnly": false},
       "tui":    {"look": {...}}
     }
@@ -58,6 +60,8 @@ DEFAULTS: dict = {
     "models": {"main": None, "memory": None, "embed": None},
     "agent": {"budget": 0, "maxTurns": 15, "temperature": 0.7, "hands": ["read"],
               "compaction": "extractive"},
+    "agents": {},
+    "workers": {"max": 3},
     "portal": {"port": 8795, "lendModel": "local", "localOnly": False},
     "tui": {"look": {}},
 }
@@ -199,6 +203,17 @@ def validate(cfg: dict) -> list[str]:
         problems.append(f"agent.hands may hold only {', '.join(HANDS)}")
     if agent.get("compaction") not in COMPACTION:
         problems.append(f"agent.compaction must be one of {', '.join(COMPACTION)}")
+    agents = cfg.get("agents")
+    if not isinstance(agents, dict):
+        problems.append("agents must be an object of named agents")
+    for name, a in (agents if isinstance(agents, dict) else {}).items():
+        if not isinstance(a, dict):
+            problems.append(f"agent {name} must be an object")
+        elif "command" in a and (not isinstance(a["command"], list) or not a["command"]):
+            problems.append(f'agent {name}: command must be a list, such as ["agy", "acp"]')
+    most = (cfg.get("workers") or {}).get("max")
+    if not isinstance(most, int) or most < 0:
+        problems.append("workers.max must be a number, or 0 for no limit")
     portal = cfg.get("portal") or {}
     if portal.get("lendModel") not in LEND:
         problems.append(f"portal.lendModel must be one of {', '.join(LEND)}")
