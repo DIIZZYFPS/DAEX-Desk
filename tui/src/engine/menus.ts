@@ -296,10 +296,12 @@ export function createMenus(x: Ctx) {
     const tokens = (t: Tokens) => (t.input || t.output ? `${count(t.input)} in${t.cached ? ` (${count(t.cached)} of it cached)` : ""} · ${count(t.output)} out` : "nothing yet")
     const rows = (u: Used | null): Choice[] => {
       const own = u?.chat ?? (a.who ? undefined : a.usage)
+      const task = (name: string) => x.sessions().find((s) => s.agent && s.role !== "lead" && s.name === name)?.title
+      const cut = (s: string) => (s.length > 32 ? s.slice(0, 31) + "…" : s)
       const all: [string, string, string][] = [
         ...(own ? [["This chat", "Icarus", tokens(own)] as [string, string, string]] : []),
         ["This chat", "context", `${a.tokens.toLocaleString("en-US")} of ${a.budget.toLocaleString("en-US")} tokens${a.who ? ", this agent's" : ""}`],
-        ...(u?.agents ?? []).map((w): [string, string, string] => ["Its agents", w.name, [w.title === w.name ? "" : w.title, w.used || "nothing yet", w.busy ? "at work" : ""].filter(Boolean).join(" · ")]),
+        ...(u?.agents ?? []).map((w): [string, string, string] => ["Its agents", cut(task(w.name) ?? w.name), [task(w.name) ? w.name : w.title === w.name ? "" : w.title, w.used || "nothing yet", w.busy ? "at work" : ""].filter(Boolean).join(" · ")]),
         ...(u?.used ? [["Its agents", "together", u.used] as [string, string, string]] : []),
         ...(u?.budget ? [["Its agents", "budget", u.budget] as [string, string, string]] : []),
         ...(u ? [["Icarus and DAEX's worker, in every session kept", "today", tokens(u.today)], ["Icarus and DAEX's worker, in every session kept", "last 7 days", tokens(u.week)]] as [string, string, string][] : []),

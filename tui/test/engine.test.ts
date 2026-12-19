@@ -400,12 +400,16 @@ describe("sessions", () => {
       said(2, "ask", w, me, "which port?") // sent again
       said(3, "done", w, me, "Fixed.", { files: 2 })
       let s = h.text(h.step(0.4))
-      expect(s).toContain("Icarus gives claude-1a2b a task")
-      expect(s.match(/claude-1a2b asks Icarus/g)).toHaveLength(1)
-      expect(s).toContain("claude-1a2b tells Icarus it is done")
+      expect(s).toContain("Icarus gives fix the gate a task")
+      expect(s.match(/fix the gate asks Icarus/g)).toHaveLength(1)
+      expect(s).toContain("fix the gate tells Icarus it is done")
       expect(s).toContain("2 files changed in its copy")
       expect(s).not.toContain("codex-9f") // on another project
-      if (size[0] > 120) expect(s).toContain("reading gate.py")
+      if (size[0] > 120) {
+        expect(s).toContain("reading gate.py")
+        const side = s.split("\n").map((r) => r.slice(size[0] - 42)), at = side.findIndex((r) => r.includes("fix the gate"))
+        expect(side[at + 1]).toContain("claude-1a2b") // the title heads it, and under it what @ calls it
+      }
       h.type("@cl")
       expect(h.text(h.step(0.2))).toContain("@claude-1a2b")
       h.key("Tab")
@@ -415,10 +419,24 @@ describe("sessions", () => {
       h.type("how is it going?")
       h.key("Enter")
       expect(calls.slice(1)).toEqual(["claude-1a2b: use 81", "icarus: how is it going?"])
-      const rows = h.text(h.step(0.2)).split("\n"), y = rows.findIndex((r) => r.includes("claude-1a2b asks Icarus"))
-      h.app.click(rows[y]!.indexOf("claude-1a2b") + 1, y) // a name opens its session
+      const rows = h.text(h.step(0.2)).split("\n"), y = rows.findIndex((r) => r.includes("fix the gate asks Icarus"))
+      h.app.click(rows[y]!.indexOf("fix the gate") + 1, y) // a name opens its session
       expect(calls.slice(3)).toEqual(["team false", "session s_w"])
     }
+  })
+  test("the team chat: agents with the same task, and one whose session is gone, go by their names", () => {
+    const h = harness(CFG, [160, 48], undefined, undefined, undefined, undefined, undefined, { openTeam: () => {}, openSession: () => {} })
+    h.app.recall(null)
+    h.step(5)
+    h.app.onAgent({ type: "ready", restored: 0, session: "s_me", project: "p", root: "/tmp/p", projects: [] })
+    const w = (id: string, name: string, title: string) => one(id, title, { agent: "claude", parent: "s_me", name, root: "/tmp/p" })
+    h.app.onSessions([w("s_a", "claude-aa", "same"), w("s_b", "claude-bb", "same"), w("s_c", "claude-cc", "a task with far more words than a heading has room for")])
+    h.key("g", { altKey: true })
+    ;["aa", "cc", "gone"].forEach((n, i) => h.app.onAgent({ type: "said", line: { id: i + 1, at: Date.now(), kind: "done", from: { name: `claude-${n}`, session: `s_${n[0]}`.replace("s_g", "s_gone") }, to: { name: "icarus", session: "s_me" }, text: "ok", files: 0, approval: false } }))
+    const s = h.text(h.step(0.4))
+    expect(s).toContain("claude-aa tells Icarus")
+    expect(s).toContain("claude-gone tells Icarus")
+    expect(s).toContain("a task with far more words than… tells Icarus")
   })
   test("the team chat needs a project, and Esc leaves it", () => {
     const calls: string[] = []

@@ -450,6 +450,12 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const all = (sessions ?? []).filter((s) => s.agent && s.name && s.root === agent.root)
     return [...all.filter(working), ...all.filter((s) => !working(s))]
   }
+  /** an agent by its task, which says more than claude-1a2b3c4d; by its name where the task is not known, or is another's too */
+  function label(p: Party): string {
+    const all = sessions ?? [], s = p.session ? all.find((x) => x.id === p.session && x.agent) : undefined
+    if (!s?.title || all.some((x) => x !== s && x.agent && x.root === s.root && x.title === s.title)) return called(p)
+    return s.title.length > 32 ? s.title.slice(0, 31) + "…" : s.title
+  }
   function openTeam() {
     if (!env.openTeam) return say("The team chat comes with the Portal.")
     if (agent.state !== "ready") return say("Not connected yet.")
@@ -489,7 +495,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (!chat.side) {
       let x = 5
       for (const s of all) {
-        const t = `${s.waiting ? "◆" : s.busy ? "●" : "○"} ${s.name}`
+        const t = `${s.waiting ? "◆" : s.busy ? "●" : "○"} ${label({ name: s.name!, session: s.id })}`
         if (x + t.length > w - 4) break
         G.str(x, 1, t, s.waiting ? DANGER : s.busy ? accent : DIM)
         hits.push([x, 1, t.length, () => enter(s.id)])
@@ -506,13 +512,13 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     put(2, folder(), FAINT)
     const list: { name: string; does: string; state: [string, number]; act: () => void }[] = [
       { name: "Icarus", does: "hands out the work", state: !agent.who && busy ? [chat.work()[1], DIM] : ["", DIM], act: () => visit({ name: "icarus", session: agent.parent ?? agent.session ?? null }) },
-      ...all.map((s) => ({ name: s.name!, does: s.title, state: standing(s), act: () => enter(s.id) })),
+      ...all.map((s) => ({ name: s.title, does: s.name!, state: standing(s), act: () => enter(s.id) })),
     ]
     let y = 4
     const room = Math.max(1, ((h - 3 - y) / 4) | 0)
     for (const m of list.slice(0, room)) {
-      put(y, m.name, m.name === "Icarus" ? accent : WHITE)
-      put(y + 1, m.does, SOFT)
+      put(y, m.name.length > W ? m.name.slice(0, W - 1) + "…" : m.name, m === list[0] ? accent : WHITE)
+      put(y + 1, m.does, SOFT) // an agent's: what @ calls it
       if (m.state[0]) put(y + 2, m.state[0], m.state[1])
       for (let i = 0; i < 3; i++) hits.push([x0, y + i, SIDE, m.act])
       y += 4
@@ -702,7 +708,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       team.draw(G, R, {
         accent, t: art.t, busy, hits, editor, inputOn: !focus, hint: asking.length ? approvalHint() : "to Icarus, or @name to one agent",
         status: status(), name: `to ${to}`, side: chat.side, hands: `team · ${folder()}`, lead: commandMark(accent),
-      }, chat.side ? 1 : 3, visit)
+      }, chat.side ? 1 : 3, visit, label)
       drawMembers(accent)
       return drawOver(R.chat.x, h - 8, Math.min(R.chat.w, 76), accent)
     }

@@ -53,8 +53,8 @@ export class TeamChat {
     return Math.max(3, this.visible - 2)
   }
 
-  /** `top`: the first row that is its own; `enter` opens the session a name stands for */
-  draw(G: Grid, R: Layout, o: ChatFrame, top: number, enter: (p: Party) => void) {
+  /** `top`: the first row that is its own; `enter` opens the session a name stands for; `label`: what to show for it */
+  draw(G: Grid, R: Layout, o: ChatFrame, top: number, enter: (p: Party) => void, label: (p: Party) => string = called) {
     const { h } = G, { x: X, w: CW } = R.chat!, TW = Math.max(16, Math.min(CW - 6, 100)), rows: TRow[] = []
     for (const l of this.lines) {
       const mine = l.from.name === "user"
@@ -80,7 +80,7 @@ export class TeamChat {
         G.join[y] = q.join ?? 0
         const bg = q.mine ? RAISED : undefined
         if (q.mine) G.fill(X, X + CW, y, RAISED), G.chr(X, y, "┃", o.accent, RAISED)
-        if (q.head) this.heading(G, X + 3, y, CW - 4, q.head, o, bg, enter)
+        if (q.head) this.heading(G, X + 3, y, CW - 4, q.head, o, bg, enter, label)
         else if (q.foot) G.str(X + 3, y, q.foot, FAINT)
         else if (q.s) {
           G.str(X + 3, y, q.s, WHITE, bg)
@@ -97,7 +97,7 @@ export class TeamChat {
     composer(G, R, o, [["@", "to one agent"], ["alt+g", "back to the chat"]])
   }
 
-  private heading(G: Grid, x: number, y: number, w: number, l: TeamLine, o: ChatFrame, bg: any, enter: (p: Party) => void) {
+  private heading(G: Grid, x: number, y: number, w: number, l: TeamLine, o: ChatFrame, bg: any, enter: (p: Party) => void, label: (p: Party) => string) {
     const [does, after] = SAYS[l.kind] ?? SAYS.note!, verb = l.from.name === "user" ? does.slice(0, -1) : does, hits: Hit[] = []
     let c = x
     const put = (s: string, col: number, p?: Party) => {
@@ -107,9 +107,9 @@ export class TeamChat {
       c += t.length
     }
     const colour = (p: Party) => (p.name === "icarus" ? o.accent : p.name === "user" ? WHITE : SOFT)
-    put(called(l.from), colour(l.from), l.from)
+    put(label(l.from), colour(l.from), l.from)
     put(` ${l.approval && l.kind === "ask" ? "waits for" : verb} `, l.approval && l.kind === "ask" ? WARN : DIM)
-    put(called(l.to), colour(l.to), l.to)
+    put(label(l.to), colour(l.to), l.to)
     if (after) put(` ${after}`, l.kind === "blocked" ? WARN : DIM)
     put(`  ${clock(l.at)}`, FAINT)
     o.hits.push(...hits)

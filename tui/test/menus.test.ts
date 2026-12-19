@@ -124,9 +124,11 @@ describe("/usage", () => {
   test("the chat, its agents and the week", async () => {
     const asked: (string | undefined)[] = []
     const h = harness({ usage: async (s) => (asked.push(s), { chat: t(120_000, 90_000, 4_000), today: t(1_500_000, 0, 20_000), week: t(0, 0, 0), agents: [{ name: "claude-1a2b", title: "Claude Code", used: "3 turns, 5m", busy: true }], used: "3 turns, 5m", budget: "3 turns of 20 turns" }) })
+    h.app.onSessions([{ id: "s_w", title: "fix the gate", project: null, active: 0, busy: true, doing: "", waiting: "", agent: "claude", parent: "s_1", name: "claude-1a2b" }])
     await h.run("/usage")
     const s = h.text()
-    for (const w of ["120k in (90k of it cached) · 4,000 out", "Claude Code · 3 turns, 5m · at work", "3 turns of 20 turns", "1.5M in · 20k out", "nothing yet"]) expect(s).toContain(w)
+    expect(s).toMatch(/fix the gate +claude-1a2b · 3 turns, 5m/)
+    for (const w of ["120k in (90k of it cached) · 4,000 out", "3 turns, 5m · at work", "3 turns of 20 turns", "1.5M in · 20k out", "nothing yet"]) expect(s).toContain(w)
     expect(asked).toEqual(["s_1"])
   })
   test("an older Portal: what this window knows, and why not more", async () => {
