@@ -722,6 +722,12 @@ class WorkerTest(PortalBase):
         row = self.listed_chat()
         self.assertIn("1000 tokens", row["used"])  # what was read from a cache is not counted
         self.assertIn("2 turns of 2 turns", row["budget"])
+        chat = self.me.hello["data"]["session"]
+        for asked in (chat, next(s["session"] for s in self.http("/v1/sessions", self.token)[1]["sessions"] if s["parent"] == chat)):  # from an agent's session: its chat's
+            use = self.http(f"/v1/usage?session={asked}", self.token)[1]
+            self.assertEqual((use["used"], use["budget"]), (row["used"], row["budget"]))
+            self.assertEqual([a["used"].split(",")[0] for a in use["agents"]], ["1 turn", "1 turn"])
+            self.assertEqual(use["chat"], use["today"])  # the only one here that counts its own tokens
         w, _ = self.worker("recall")  # what the user starts is never held back
         w.until(of("message.final"))
         self.assertEqual(sum(e["type"] == "approval.request" for e in self.me.events), 1)  # asked once

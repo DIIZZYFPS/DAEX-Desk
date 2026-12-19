@@ -61,6 +61,7 @@ import sqlite3
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, os.environ.get("DAEX_AGENT_DIR") or str(Path(__file__).resolve().parent))
 
@@ -162,7 +163,7 @@ def phrase(call: ToolCall, args: dict) -> str:
         doing = {"message_worker": "telling {}", "stop_worker": "stopping {}", "land_worker": "landing the work of {}"}
         return doing[call.name].format(args.get("worker", "a worker"))
     if call.name == "open_project":
-        name = str(args.get("name") or "")
+        name = str(args.get("name") or args.get("folder") or "")
         return "putting the project away" if name in ("", "none") else f"opening {name}"
     return call.name.replace("_", " ")
 
@@ -469,7 +470,7 @@ class Approvals:
         session.emit(events.APPROVAL_REQUEST, events.SYSTEM, id=request_id, turn=session.turn,
                      tool=tool.name, summary=request.summary,
                      detail=request.detail + (f"\n(auto mode asks because {why})" if why else ""),
-                     risk=request.risk, project=project, **gate.offer(request, root),
+                     risk=request.risk, project=project if session.root else "", **gate.offer(request, root),
                      expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
         try:
             slot["done"].wait(max(0.0, expires - time.time()))
@@ -529,6 +530,8 @@ class Approvals:
             slot = self.waiting.get(data["id"])
             if slot is None:
                 return f"approval {data['id']} is not waiting (answered, expired or stopped)"
+            if slot["request"].tool == "open_project" and data["decision"] == "approve" and data.get("by", "local") != "local":
+                return "only the machine itself may let him open another folder"
             if slot["answer"] is not None:
                 return f"approval {data['id']} was already answered"
             slot["answer"] = data
@@ -675,17 +678,17 @@ class Session:
         tools = agent_tools(self.root, self.hands, page=page, box=self.box) if self.root else []
         if self.worker:  # it stays in its copy, and hands nothing on
             return tools + (self.team.tools() if self.team else [])
-        listed = [] if self.lead else self.projects()  # it stays with the one it leads
-        if listed:
-            names = [p.name for p in listed]
+        if not self.lead:  # it stays with the one it leads
+            names = [p.name for p in self.projects()]
             tools.append(Tool(
                 "open_project",
                 "Open one of the user's projects, so its files can be looked at"
                 + (" and changed" if {"write", "run"} & self.hands else "")
                 + ". The project open before is put away. \"none\" puts the open one away, "
-                "for talk about other things.",
-                {"type": "object", "properties": {"name": {"type": "string", "enum": names + ["none"]}},
-                 "required": ["name"]},
+                "for talk about other things. Another folder of theirs, when they name one: give `folder` and no name; they are asked.",
+                {"type": "object", "properties": {
+                    "name": {"type": "string", "enum": names + ["none"]},
+                    "folder": {"type": "string", "description": "a whole path, such as ~/code/thing"}}},
                 self._open_project_tool,
             ))
         if self.web:
@@ -694,7 +697,11 @@ class Session:
             tools += self.team.tools(self.root is not None)
         return tools
 
-    def _open_project_tool(self, name: str) -> str:
+    def _open_project_tool(self, name: str = "", folder: str = "") -> str:
+        if not name and not folder:
+            return "Error: give the name of a project, or a folder."
+        if not name:
+            return self._open_folder(folder)
         if name == "none":
             if self.root is None:
                 return "No project is open."
@@ -710,6 +717,23 @@ class Session:
         names = ", ".join(n for n in self.agent.tools if n not in ("open_project", "save_note", "recall"))
         return (f"Opened {found.name} ({found.root}). You now have these tools for it: {names}. "
                 "Paths are relative to its folder.")
+
+    def _open_folder(self, folder: str) -> str:
+        """One that is not a project yet: the user decides, whatever the mode."""
+        path = Path(folder.strip()).expanduser()
+        if not path.is_absolute():
+            return f"Error: {folder} is not a whole path. Ask the user where it is."
+        path = path.resolve()
+        if known := projects.find(str(path), self.projects()):
+            return self._open_project_tool(known.name)
+        if not path.is_dir():
+            return f"Error: there is no folder {path}. Ask the user where it is."
+        if projects.is_home(path, above=True):
+            return f"Error: {path} is the whole machine's, not a project. Ask which folder in it they mean."
+        call = ToolCall("", "open_project", json.dumps({"folder": str(path)}))
+        if refused := self.approvals(call, SimpleNamespace(name="open_project"), {"folder": str(path)}):
+            return refused
+        return self._open_project_tool(projects.add(path, path=self.projects_file).name)
 
     def switch(self, root: Path | None, by: str) -> None:
         """Open another project, or none, keeping the conversation; tell everyone following."""

@@ -125,6 +125,12 @@ export function saveConfig(c: Config, file = CONFIG_FILE) {
   writeJson(file, merged(readJson<Raw>(file), c))
 }
 
+/** only the colours, so that nothing this window remembers of the rest is written over it */
+export function saveColours(scheme: string, accent?: string, file = CONFIG_FILE) {
+  const raw = migrate(readJson<Raw>(file) ?? {}), { accent: _, ...look } = raw.tui?.look ?? {}
+  writeJson(file, { ...raw, tui: { ...raw.tui, look: { ...look, scheme, ...(accent && { accent }) } } })
+}
+
 /** keep a key in secrets.json (0600), returning the reference the config holds */
 export function saveSecret(name: string, value: string, file = SECRETS_FILE): string {
   const saved = readJson<{ keys?: Record<string, string> }>(file) ?? {}

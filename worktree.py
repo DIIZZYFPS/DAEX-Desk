@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from tools import SKIP_DIRS
+from tools import Closed, SKIP_DIRS
 
 
 class WorktreeError(RuntimeError):
@@ -72,13 +72,13 @@ def _is_copy(path: Path) -> bool:
 
 
 def _copy(project: Path, path: Path, branch: str, copy_mb: int) -> Worktree:
-    files, size = [], 0
+    files, size, closed = [], 0, Closed.under(project.resolve())  # keys stay out of the copy of a home folder
     for folder, dirs, names in os.walk(project):
         links = [d for d in dirs if (Path(folder) / d).is_symlink()]
-        dirs[:] = [d for d in dirs if d not in LEFT_OUT and d not in links]
+        dirs[:] = [d for d in dirs if d not in LEFT_OUT and d not in links and not closed.passes((Path(folder) / d).resolve())]
         for name in [*names, *links]:
             file = Path(folder) / name
-            if name in LEFT_OUT or not (file.is_symlink() or file.is_file()):
+            if name in LEFT_OUT or closed.holds(file.resolve()) or not (file.is_symlink() or file.is_file()):
                 continue  # a socket and the like
             files.append(file)
             size += file.lstat().st_size

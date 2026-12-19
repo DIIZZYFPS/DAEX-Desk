@@ -28,7 +28,8 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
 - `web.py`: his `web_search` (Tavily or SearXNG) and `web_read`
 - `projects.py`: the projects a conversation can open (`~/.config/daex/projects.json`, and the
   setup's folder). A conversation starts with none open and talks about anything; the user
-  (`/project` in the TUI, `project.open` from the phone) or the agent (`open_project`) opens one
+  (`/project` in the TUI, `project.open` from the phone) or the agent (`open_project`) opens one.
+  From this machine, `/project <path>` opens any folder; the agent needs your approval for one not listed
 - `gate.py`: execution gating: every change or command is shown as a diff or command and waits
   for an approval from the TUI or the phone, unless the policy in `~/.config/daex/approvals.json`
   allows or forbids it; `python -m portal approvals` lists who approved what. Each session has a

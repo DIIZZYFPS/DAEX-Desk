@@ -8,6 +8,7 @@ stream (ADR-0003 leaves retention open).
 import json
 import sqlite3
 import time
+from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -195,6 +196,30 @@ class Log:
         rows = self.db.execute("SELECT body FROM events WHERE stream = ? AND id > ? ORDER BY id",
                                (stream, after))
         return [json.loads(body) for (body,) in rows]
+
+    def usage(self) -> dict[str, dict[str, dict]]:
+        """Tokens by stream and day (this machine's), of the agents that run here: Icarus and `daex`.
+        Each event has its process's count so far, which starts again at 0 with the process."""
+        out: dict[str, dict[str, dict]] = {}
+        before: dict[str, dict] = {}
+        for stream, body in self.db.execute(
+                "SELECT stream, body FROM events WHERE type = 'status' AND body LIKE '%\"usage\"%' ORDER BY stream, id"):
+            event = json.loads(body)
+            context = event["data"].get("context") or {}
+            now = context.get("usage")
+            if not now:
+                continue
+            now = {k: int(now.get(k) or 0) for k in ("input", "cached", "output")}
+            was = before.get(stream) or dict.fromkeys(now, 0)
+            # a new process: its whole count is this one step, which is what the context holds
+            if any(now[k] < was[k] for k in now) or now["input"] + now["output"] <= int(context.get("tokens") or 0):
+                was = dict.fromkeys(now, 0)
+            before[stream] = now
+            day = datetime.fromisoformat(event["ts"].replace("Z", "+00:00")).astimezone().date().isoformat()
+            at = out.setdefault(stream, {}).setdefault(day, dict.fromkeys(now, 0))
+            for k in now:
+                at[k] += now[k] - was[k]
+        return out
 
 
 def title_of(text: str) -> str:

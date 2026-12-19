@@ -67,7 +67,28 @@ toggles it).
 
 Not tried on a Mac yet: the tests use the bytes terminals are known to send.
 
-Commands: `/new` starts another session with the same project open, `/resume [words]` opens the sessions panel, `/agent name task` hands a task to another agent and `/land` brings its work in ([docs/agents.md](../docs/agents.md)), `/mode read|ask|auto`, `/project`, `/view` switches between the chat and him, `/settings`, `/setup`, `/help`, `/exit` (or `/quit`).
+## Commands
+
+Type `/` for the list. It leaves out what is of no use where you are (`/land` outside an agent's
+session), says how things stand, and forgives a wrong letter (`/thmee`). Those marked … open a list when
+typed alone: ↑ ↓ move, typing finds, Enter chooses, Esc leaves. While a list is open it has the keys, so
+a request for approval waits under it.
+
+| | |
+|---|---|
+| `/new`, `/resume [words]` | another session with the same project open; the sessions panel |
+| `/rename [name]`, `/copy`, `/stop`, `/back` | name this session; copy the last answer; end the one under way; from an agent to its chat |
+| `/team`, `/agent …`, `/lead …`, `/budget`, `/land` | the agents ([docs/agents.md](../docs/agents.md)) |
+| `/project …`, `/project ~/any/folder` | open a project by name, or any folder by its path (Tab completes); it is then on the list. Your home folder (also `daex ~`) is opened once you say that you trust him with it; folders above it are refused |
+| `/model …`, `/model opus`, `/model worker …` | what he, DAEX's worker and leads think with, in every session ([docs/config.md](../docs/config.md)) |
+| `/mode …` | read, ask or auto |
+| `/devices` | paired devices: who is connected, `c` chat, `a` answer requests, `x` twice removes; `y`, `a` or `n` answers one that asks to connect |
+| `/theme …`, `/theme gold`, `/theme #7fd4ff` | the colours, shown as you move; a colour of your own is the accent |
+| `/usage` | tokens: this chat, each of its agents, and what Icarus and DAEX's worker used today and in the last 7 days. What a subscription has left is not known here |
+| `/status`, `/help`, `/view`, `/settings`, `/setup`, `/exit` | how things are; every command and key; the chat or him |
+
+Icarus can also open a folder that is not on the list, if you name it to him. That always asks you, in
+every mode, and only this machine can allow it.
 
 ## How it fits together
 
@@ -80,10 +101,12 @@ src/detect.ts       what setup finds: models on :8080 and :11434, which hosted p
 src/link.ts         local or SSH, and so how many frames and bytes the terminal gets
 src/config.ts       ~/.config/daex/config.json (version 2, as daexconfig.py reads it), secrets.json,
                     and ~/.local/state/daex/
+src/folders.ts      folders typed after /project: found, and completed
 src/engine/         the interface, with no idea what it is drawn on or who answers
   app.ts            layout, intro, keys, agent events
   art.ts            Icarus and the tracking layer      figure.ts  particles from assets/maps.png
   chat.ts           speech, the work line, the trace   setup.ts   setup and settings
+  menus.ts          what the commands open             picker.ts  the list they open it in
   grid.ts           the shared cell grid               input.ts   the prompt line
 ```
 

@@ -50,6 +50,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import projects
+
 EXPIRE_AFTER = 30 * 60  # seconds; ADR-0004's example policy
 DETAIL_CHARS = 4_000  # of a diff or a file shown in a request
 
@@ -149,6 +151,13 @@ def describe(tool: str, args: dict, root: Path) -> Request:
     if tool == "land_worker":  # work nobody has looked at yet: always asked
         worker = str(args.get("worker", ""))
         return Request(tool, worker, f"bring {worker}'s work into {root.name if root else 'the project'}", "", "sensitive")
+
+    if tool == "open_project":  # a folder the user has not listed: theirs to decide, each time
+        folder = str(args.get("folder", ""))
+        home = projects.is_home(folder)
+        return Request(tool, folder, f"open {'your whole home folder' if home else 'the folder'} {_one_line(folder, 120)}",
+                       f"{folder}\n" + ("Do you trust him and the agents with it? They could read everything in it, but not where keys and "
+                                        "sign-ins are usually kept.\n" if home else "") + "(it becomes one of your projects: he and the agents can read it, and change it as the mode allows)", "sensitive")
 
     path = str(args.get("path", "")).strip()
     target = (root / path).resolve()
@@ -425,7 +434,7 @@ class Policy:
         for rule in self.deny:
             if _matches(rule, request, project or root):
                 return "deny", rule
-        if mode == "read":
+        if mode == "read" and request.tool != "open_project":  # that is for reading too
             return "deny", {"mode": mode}
         if request.risk != "sensitive":
             for rule in self.allow:

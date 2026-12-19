@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -149,6 +150,7 @@ class PortalTest(PortalBase):
         self.assertEqual(self.http("/v1/sessions")[0], 401)
         self.assertEqual(self.http("/v1/sessions", "wrong")[0], 401)
         self.assertEqual(self.http("/v1/sessions", self.token), (200, {"sessions": []}))
+        self.assertEqual(self.http("/v1/usage")[0], 401)
         with self.assertRaises(InvalidStatus) as caught:
             Client(self.portal.port, None)
         self.assertEqual(caught.exception.response.status_code, 401)
@@ -318,6 +320,19 @@ class PortalTest(PortalBase):
         asyncio.run(portal.receive(session, phone, json.dumps(
             {"v": 1, "type": "session.delete", "data": {"session": "s_1"}})))
         self.assertIn("only this machine", phone.outbox.get_nowait()["data"]["message"])
+
+    def test_usage_adds_up_across_agent_restarts_by_day(self):
+        from portal.log import Log
+        path = Path(self.tmp.name) / "usage.db"
+        log = Log(path)
+        now = datetime.now(timezone.utc)
+        for i, (days, used) in enumerate([(30, (100, 0, 10)), (2, (250, 80, 30)), (2, (40, 0, 5)), (0, (90, 20, 9)), (0, (95, 20, 9))], 1):
+            ts = (now - timedelta(days=days)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            body = {"ts": ts, "data": {"context": {"tokens": 104 if i == 5 else 50, "usage": dict(zip(("input", "cached", "output"), used))}}}
+            log.db.execute("INSERT INTO events VALUES ('session:a', ?, 'status', ?)", (i, json.dumps(body)))
+        days = [tuple(d.values()) for _, d in sorted(log.usage()["session:a"].items())]
+        log.close()  # the third is lower than the second, and the fifth is all in one step: other processes, from 0
+        self.assertEqual(days, [(100, 0, 10), (190, 80, 25), (145, 40, 13)])
 
     def test_a_log_from_before_gets_titles(self):
         import sqlite3

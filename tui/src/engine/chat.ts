@@ -15,7 +15,7 @@ export const SOFT = hex(T.soft), META = hex(T.meta), TOOL = hex(T.tool), BODY = 
 export const RAISED = hex(S.raised), FIELD = hex(S.field), PANEL = hex(S.panel), WARN = hex(S.warn)
 
 export type Entry =
-  | { k: "say"; who: string; text: string; done?: boolean; reason?: string; secs?: number }
+  | { k: "say"; who: string; text: string; done?: boolean; reason?: string; secs?: number; model?: string }
   | { k: "tool"; who: string; text: string; raw: string; out: string; chars: number }
   | { k: "sys"; who: string; text: string } // stopped, failed, a fresh conversation: shown as text, never as speech
 
@@ -325,7 +325,7 @@ export class Chat {
         prose(m.text, TW, accent).forEach(([s, col, links, join]) => rows.push({ s, col, links, join }))
         rows.push({})
         const foot: [string, number][] = [["▣ ", accent], [this.name, accent]]
-        if (o.model) foot.push([` · ${o.model}`, DIM])
+        if (m.model) foot.push([` · ${m.model}`, DIM])
         if (m.secs) foot.push([` · ${took(m.secs)}`, DIM])
         if (steps) foot.push([` · ${plural(steps, "step")}`, DIM])
         if (m.done === false && m.reason) foot.push([` · ${UNFINISHED[m.reason] ?? m.reason}`, WARN])

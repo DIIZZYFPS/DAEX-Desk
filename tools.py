@@ -14,13 +14,17 @@ import fnmatch
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from harness import PAGE_MARK, Tool
+from sandbox import CACHES, private_places
 
 SKIP_DIRS = {".git", ".daex", "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache"}
 MAX_SEARCH_FILE_BYTES = 2_000_000
+SEARCH_SECONDS = 30  # a home folder, or a slow disk, could take many minutes: it says where it stopped
 # read_file pages its own output instead of being cut by harness.truncate. 8,000 was the
 # cheapest page size for reading whole documents (experiments/doc_read.py).
 READ_PAGE_CHARS = 8_000
@@ -42,17 +46,54 @@ def _resolve(root: Path, path: str) -> Path:
     return target
 
 
+@dataclass(frozen=True)
+class Closed:
+    """What the tools that ask nobody keep out of, when the folder holds it, as a home folder does:
+    where keys and sign-ins are kept, and caches, which are only passed over when searching."""
+    private: tuple[Path, ...] = ()
+    caches: tuple[Path, ...] = ()
+
+    @classmethod
+    def under(cls, root: Path) -> "Closed":
+        def inside(places) -> tuple[Path, ...]:
+            return tuple(r for p in places if (r := p.resolve()) != root and r.is_relative_to(root))
+        return cls(inside(private_places()), inside([*(Path.home() / c for c in CACHES), Path.home() / "Library/Caches"]))
+
+    def holds(self, target: Path) -> bool:
+        return any(target.is_relative_to(p) for p in self.private)
+
+    def passes(self, folder: Path) -> bool:
+        return folder in self.caches or self.holds(folder)
+
+
+def _open(root: Path, closed: Closed, path: str) -> Path:
+    """Where a path leads, for the tools that read without asking."""
+    target = _resolve(root, path)
+    if closed.holds(target):
+        raise OutsideRoot(f"{path} is where keys or sign-ins are kept, which is closed to you. Do without it, or ask the user")
+    return target
+
+
 def _page(text: str, offset: int) -> str:
     return text[max(0, offset) :]
 
 
-def _walk(root: Path, start: Path) -> Iterator[Path]:
-    """Files under `start`, sorted, skipping caches and links that leave the root."""
+def _walk(root: Path, start: Path, closed: Closed, stopped: list[str]) -> Iterator[Path]:
+    """Files under `start`, sorted, skipping caches, links that leave the root, and what is no plain
+    file (reading a pipe never ends). Out of time, it leaves a note of that in `stopped`."""
+    until = time.monotonic() + SEARCH_SECONDS
     for folder, dirs, files in os.walk(start):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not closed.passes(Path(folder, d))]
+        # in a home folder, programs' own folders (.local, .config) come after the user's
+        dirs.sort(key=lambda d: (bool(closed.private) and d.startswith("."), d))
         for name in sorted(files):
+            if time.monotonic() > until:
+                stopped.append(f"\n(stopped after {SEARCH_SECONDS} s, at {Path(folder, name).relative_to(root)}: "
+                               "there is more. Give a smaller folder as path.)")
+                return
             path = Path(folder, name)
-            if path.resolve().is_relative_to(root):
+            target = path.resolve()
+            if target.is_relative_to(root) and not closed.holds(target) and path.is_file():
                 yield path
 
 
@@ -64,11 +105,15 @@ def _is_binary(path: Path) -> bool:
 def read_file_tool(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS) -> Tool:
     """`page` may be a function, for a page that follows the budget (harness.page_chars)."""
     root = root.resolve()
+    closed = Closed.under(root)
     page_size = page if callable(page) else (lambda: page)
 
     def read_file(path: str, offset: int = 0) -> str:
         size = page_size()
-        text = _resolve(root, path).read_text(errors="replace")
+        target = _open(root, closed, path)
+        if target.exists() and not target.is_file():
+            return f"Error: {path} is {'a folder: use list_dir' if target.is_dir() else 'not a plain file'}"
+        text = target.read_text(errors="replace")
         offset = max(0, offset)
         end = min(len(text), offset + size)
         if end >= len(text):
@@ -98,9 +143,10 @@ def read_file_tool(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS) 
 
 def list_dir_tool(root: Path) -> Tool:
     root = root.resolve()
+    closed = Closed.under(root)
 
     def list_dir(path: str = ".", depth: int = 1, offset: int = 0) -> str:
-        start = _resolve(root, path)
+        start = _open(root, closed, path)
         if not start.is_dir():
             return f"Error: {path} is not a folder"
         depth = max(1, min(depth, 5))
@@ -117,6 +163,9 @@ def list_dir_tool(root: Path) -> Tool:
                 if entry.is_symlink():
                     # Shown, never followed: a link can loop back up or leave the project.
                     lines.append(f"{indent}{entry.name} -> {os.readlink(entry)}")
+                    continue
+                if closed.holds(entry):
+                    lines.append(f"{indent}{entry.name} [closed: keys or sign-ins]")
                     continue
                 if entry.is_dir():
                     if entry.name in SKIP_DIRS:
@@ -153,20 +202,22 @@ def list_dir_tool(root: Path) -> Tool:
 
 def find_files_tool(root: Path) -> Tool:
     root = root.resolve()
+    closed = Closed.under(root)
 
     def find_files(pattern: str, path: str = ".", offset: int = 0) -> str:
-        start = _resolve(root, path)
+        start = _open(root, closed, path)
         if not start.is_dir():
             return f"Error: {path} is not a folder"
+        stopped: list[str] = []
         # A pattern with a slash matches the path from the project folder, otherwise the name.
         found = [
             str(file.relative_to(root))
-            for file in _walk(root, start)
+            for file in _walk(root, start, closed, stopped)
             if fnmatch.fnmatch(str(file.relative_to(root)) if "/" in pattern else file.name, pattern)
         ]
         if not found:
-            return f"No files match {pattern!r}"
-        return _page(f"{len(found)} files\n" + "\n".join(found), offset)
+            return f"No files match {pattern!r}" + "".join(stopped)
+        return _page(f"{len(found)} files\n" + "\n".join(found) + "".join(stopped), offset)
 
     return Tool(
         "find_files",
@@ -187,6 +238,7 @@ def find_files_tool(root: Path) -> Tool:
 
 def search_tool(root: Path) -> Tool:
     root = root.resolve()
+    closed = Closed.under(root)
 
     def search(
         pattern: str,
@@ -199,8 +251,8 @@ def search_tool(root: Path) -> Tool:
             regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
         except re.error as exc:
             return f"Error: bad pattern: {exc}"
-        start = _resolve(root, path)
-        targets = [start] if start.is_file() else _walk(root, start)
+        start, stopped = _open(root, closed, path), []
+        targets = [start] if start.is_file() else _walk(root, start, closed, stopped)
         lines: list[str] = []
         for file in targets:
             if files and not fnmatch.fnmatch(file.name, files):
@@ -219,8 +271,8 @@ def search_tool(root: Path) -> Tool:
                     lines.append(f"{name}:{number} (offset {position}): {line.rstrip()[:300]}")
                 position += len(line)
         if not lines:
-            return f"No matches for {pattern!r}"
-        return _page(f"{len(lines)} matches\n" + "\n".join(lines), offset)
+            return f"No matches for {pattern!r}" + "".join(stopped)
+        return _page(f"{len(lines)} matches\n" + "\n".join(lines) + "".join(stopped), offset)
 
     return Tool(
         "search",

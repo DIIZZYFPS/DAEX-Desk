@@ -8,6 +8,7 @@ import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { configDir, readJson, stateDir, tilde } from "./config"
 import type { AgentEvent, Config, SessionInfo } from "./engine/app"
+import type { Devices, Used } from "./engine/menus"
 import { decode, encode, toAgentEvent, TUI_HELLO, type ClientEvent, type Envelope, type Mode, type Scope } from "./protocol"
 
 const MODULES = ["harness.py", "tools.py", "client.py", "daex.py", "events.py", "agent_stdio.py", "portal/__main__.py"]
@@ -99,6 +100,20 @@ export async function listSessions(start = false): Promise<SessionInfo[]> {
       ...(s.used && { used: String(s.used), budget: String(s.budget ?? "") }), ...(s.role && { role: String(s.role) }),
       ...(s.agent && { agent: String(s.agent), parent: String(s.parent ?? ""), name: String(s.name ?? ""), root: String(s.root ?? "") }) }))
 }
+
+/** ask the running Portal for something; null when it does not answer */
+async function portalGet<T>(path: string): Promise<T | null> {
+  try {
+    const token = readFileSync(join(configDir(), "portal-token"), "utf8").trim()
+    const r = await fetch(`http://127.0.0.1:${portalPort()}${path}`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5_000) })
+    return r.ok ? ((await r.json()) as T) : null
+  } catch {
+    return null
+  }
+}
+export const listDevices = () => portalGet<Devices>("/v1/devices")
+export const getUsage = (session = "") => portalGet<Used>(`/v1/usage?session=${encodeURIComponent(session)}`)
+export const portalHealth = () => portalGet<{ started: string; busy: number }>("/v1/health")
 
 export class AgentConnector {
   private ws: WebSocket | null = null
@@ -244,7 +259,13 @@ export class AgentConnector {
     }
     const t = toAgentEvent(e)
     if ("fatal" in t) return void this.note(t.fatal)
-    if ("ignored" in t) return void (e.type === "error" && this.note(t.ignored))
+    if ("ignored" in t) {
+      if (e.type === "error") {
+        this.note(t.ignored)
+        if (d.code !== "conflict") this.onEvent({ type: "refused", message: String(d.message ?? "") }) // a conflict: it was settled elsewhere
+      }
+      return
+    }
     if (t.ends && this.mine.delete(d.turn)) {
       this.busy = this.mine.size > 0
       if (this.current === d.turn) this.current = this.mine.values().next().value ?? null
@@ -316,6 +337,24 @@ export class AgentConnector {
   /** erase a session for good, stopping what it is doing */
   deleteSession(id: string) {
     this.send({ type: "session.delete", data: { session: id } })
+  }
+  /** name a session. "": done, else why not: the list says which, as an older Portal knows no names */
+  async rename(id: string, title: string): Promise<string> {
+    if (!this.ready) return "Not connected yet."
+    this.send({ type: "session.rename", data: { session: id, title } })
+    const want = title.split(/\s+/).join(" ").slice(0, 20)
+    for (let i = 0; i < 5; i++) {
+      await Bun.sleep(150)
+      const got = await portalGet<{ sessions: { session: string; title: string }[] }>("/v1/sessions")
+      if (got?.sessions.find((s) => s.session === id)?.title.startsWith(want)) return ""
+    }
+    return "It was not renamed: the Portal may run older code (daex restart)."
+  }
+  /** what a paired device may do, or no longer connect; the list as it is then */
+  async setDevice(name: string, change: { may: string[] } | { remove: true }): Promise<Devices | null> {
+    if (this.ready) this.send({ type: "device.set", data: { name, ...change } })
+    await Bun.sleep(200)
+    return listDevices()
   }
   /** hand a task to another agent, in a session of its own; worker.status says how it went */
   startWorker(name: string, task: string) {

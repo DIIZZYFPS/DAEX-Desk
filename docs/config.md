@@ -121,6 +121,32 @@ is refused with the reason, and nothing is written. A key typed into a provider'
 moved to `secrets.json`, and the config names it. The Portal applies a saved change within
 seconds.
 
+`/model` lists what every configured provider offers and switches to the one you choose, for the main
+model, the worker (`/model worker …`) or leads (`/model lead …`). It runs these two, which other
+programs can use too:
+
+```sh
+daex config models --json                                  # every provider's models, and each role's
+daex config use anthropic claude-opus-5-5 --role lead --json   # only if the provider lists it
+```
+
+With `--json`, `use` asks the provider first and writes nothing unless it answers and has the model;
+`use main --role worker --json` puts a role back on the main model. It changes the config, so every
+session, and changing models restarts each session's agent after any turn it is running. What was said
+is kept. A local server offers only what it lists: DAEX does not start or load models on it.
+
+`/theme` writes `tui.look.scheme` and, for a colour of your own, `tui.look.accent` (`"#7fd4ff"`),
+which takes the place of the scheme's. It restarts nothing.
+
+### Your home folder as a project
+
+It can be opened, after a question. He then reads everything in it without asking, so the places where
+keys and sign-ins are usually kept (`sandbox.HIDDEN`: `~/.ssh`, browser profiles, DAEX's own folders and the
+like) are closed to his file tools, left out of agents' copies, and hidden in the sandbox. This holds for any
+project that has such a place in it. A key in a file elsewhere, such as a `.env`, can be read. Agents of other
+makers have tools of their own: only the copy they work in is DAEX's doing. `daex portal projects` lists the
+projects, and `daex portal projects remove NAME` takes one off, after which home asks again.
+
 ### Keys
 
 A provider's `key` is a reference, never the key:

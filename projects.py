@@ -2,8 +2,9 @@
 
 A conversation is not tied to a folder. It starts with none (the agent talks, recalls and
 takes notes) and opens one of these when the talk turns to it, by the user's choice or the
-agent's own `open_project`. Only folders listed here can be opened that way, so a device
-that may chat can switch between your projects but never point the agent at any other folder.
+agent's own `open_project`. A device that
+may chat can only switch between the folders listed here. Any other folder is opened from this
+machine: by its path, or by the agent once you approve it here. It is then on the list.
 
 The list lives in ~/.config/daex/projects.json, next to the devices and the approvals policy,
 and the folder chosen in the TUI's setup (config.json's `root`) is always on it.
@@ -88,6 +89,12 @@ def add(root: str | Path, name: str | None = None, path: Path | None = None) -> 
     project = Project(wanted or _unique(name_for(folder), others), str(folder))
     _write(path, kept + [{"name": project.name, "root": project.root}])
     return project
+
+
+def is_home(folder: str | Path, above: bool = False) -> bool:
+    """The user's home folder (opened only when they say they trust it), or with `above` one that holds it."""
+    folder, home = Path(folder).expanduser().resolve(), Path.home().resolve()
+    return folder != home and home.is_relative_to(folder) if above else folder == home
 
 
 def remove(name: str, path: Path | None = None) -> bool:

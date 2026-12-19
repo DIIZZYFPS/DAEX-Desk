@@ -8,13 +8,14 @@
 // Ctrl+C stops an answer, or leaves when there is none. Ctrl+Q always leaves.
 import { FrameBufferRenderable, RGBA, createCliRenderer, createClipboard, createHostClipboard, createRendererClipboardAdapter, createTextAttributes } from "@opentui/core"
 import { LinkProbe } from "./probe"
-import { appendFileSync, readFileSync, statSync } from "node:fs"
+import { appendFileSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { userInfo } from "node:os"
 import { join, resolve } from "node:path"
 import MAPS from "../assets/maps.png" with { type: "file" }
-import { AgentConnector, listSessions, locateAgent, tryAgent } from "./agent"
-import { CONFIG_FILE, WINDOW_FILE, folderHere, hasSecret, listedProjects, loadConfig, persist, readJson, resolveKey, tilde, writeJson } from "./config"
+import { AgentConnector, getUsage, listDevices, listSessions, locateAgent, portalHealth, portalPort, tryAgent } from "./agent"
+import { complete, findFolder } from "./folders"
+import { CONFIG_FILE, WINDOW_FILE, folderHere, hasSecret, listedProjects, loadConfig, persist, readJson, resolveKey, saveColours, tilde, writeJson } from "./config"
 import { detect, listModels } from "./detect"
 import { createApp, type Config, type Machine, type Remembered } from "./engine/app"
 import { bytesFor, link } from "./link"
@@ -42,6 +43,14 @@ if (folderArg && !statSync(opened, { throwIfNoEntry: false })?.isDirectory()) {
   console.error(`${folderArg} is not a folder`)
   process.exit(1)
 }
+// a home folder is opened when you say that you trust it, or have before: not by naming it here
+const named = folderArg ? findFolder(opened, opened) : null
+if (named && "problem" in named) {
+  console.error(named.problem)
+  process.exit(1)
+}
+const opens = named?.home && !listedProjects().includes(opened) ? opened : ""
+if (opens) opened = ""
 const remembered = arg("--fresh") ? null : readJson<Remembered>(WINDOW_FILE)
 
 // ---------- the terminal ----------
@@ -181,6 +190,49 @@ const app = createApp(
       } catch {}
     },
     folder: () => opened,
+    opens,
+    menus: {
+      models: async () => {
+        const got = (await daexLines(["config", "models", "--json"], 45_000)).at(-1)
+        wake()
+        return got?.ok ? { providers: got.providers, roles: got.roles } : null
+      },
+      useModel: async (role, provider, model) => {
+        const r = (await daexLines(["config", "use", provider, ...(model ? [model] : []), "--role", role, "--json"], 45_000)).at(-1)
+        wake()
+        return r?.ok ? "" : r?.problem || "it could not be written"
+      },
+      saveColours: (scheme, accent) => {
+        try {
+          saveColours(scheme, accent)
+        } catch (e: any) {
+          app.say(`The colours hold for this window only: ${e?.message ?? e}`)
+        }
+      },
+      devices: () => listDevices().finally(() => wake()),
+      setDevice: async (name, change) => (agent ? agent.setDevice(name, change).finally(() => wake()) : null),
+      completeFolder: (typed, base) => complete(typed, base || process.cwd()),
+      findFolder: (typed, base) => findFolder(typed, base || process.cwd()),
+      leads: (root) => {
+        try {
+          return readdirSync(join(root, ".daex", "leads")).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5))
+        } catch {
+          return []
+        }
+      },
+      rename: async (id, title) => {
+        const problem = agent ? await agent.rename(id, title) : "Not connected yet."
+        pollSessions(0)
+        setTimeout(wake, 0)
+        return problem
+      },
+      usage: (session) => getUsage(session).finally(() => wake()),
+      portal: async () => {
+        const h = await portalHealth()
+        wake()
+        return h && { ...h, port: portalPort() }
+      },
+    },
     quit: () => quit(),
     save: (c) => {
       let kept = c

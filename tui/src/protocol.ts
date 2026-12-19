@@ -85,6 +85,8 @@ export type ClientEvent =
   | { type: "project.open"; data: { project: string | null } }
   | { type: "mode.set"; data: { mode: Mode } }
   | { type: "session.delete"; data: { session: string } }
+  | { type: "session.rename"; data: { session: string; title: string } }
+  | { type: "device.set"; data: { name: string; may?: string[]; remove?: true } }
   | { type: "worker.start"; data: { agent?: string; lead?: string; task: string; project?: string; mode?: Mode } }
   | { type: "worker.land"; data: Record<string, never> }
   | { type: "budget.set"; data: { limit?: string } }

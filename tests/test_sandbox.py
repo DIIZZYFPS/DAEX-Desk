@@ -78,6 +78,19 @@ class BoxTest(CopyBase):
         self.assertEqual(self.run_("cat /tmp/note").stdout, "kept\n")
 
     @unittest.skipUnless((sandbox.available() or ("", False))[1], "no layers here")
+    def test_keys_stay_hidden_when_home_itself_is_the_project(self):
+        (self.home / "notes.txt").write_text("plain words")
+        box = sandbox.find("auto", worktree.create(self.home, "x-2").path, self.home)
+        self.addCleanup(box.close)
+        run = lambda c: subprocess.run(box.wrap(["/bin/sh", "-c", c], box.copy, False), cwd=box.copy, env=box.environment(),  # noqa: E731
+                                       capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+        out = run(f"cat {self.home}/notes.txt {self.home}/.ssh/id; echo mine > made && cat made; ls -a")
+        self.assertIn("plain words", out.stdout)
+        self.assertIn("mine", out.stdout)
+        self.assertNotIn("private key", out.stdout)
+        self.assertNotIn(".ssh", out.stdout)  # and not in the copy either
+        self.assertIn("notes.txt", out.stdout)
+
     def test_caches_can_be_read_and_what_is_written_there_is_dropped(self):
         out = self.run_(f"cat {self.home}/.cache/kept && echo new > {self.home}/.cache/new && cat {self.home}/.cache/new")
         self.assertEqual(out.stdout, "fetched beforenew\n")

@@ -721,7 +721,9 @@
             "worker.land",
             "team.open",
             "team.say",
-            "budget.set"
+            "budget.set",
+            "device.set",
+            "session.rename"
           ]
         },
         "data": {
@@ -917,6 +919,38 @@
             "properties": {
               "data": {
                 "$ref": "#/$defs/budget_set"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "device.set"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/device_set"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {
+                "const": "session.rename"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "data": {
+                "$ref": "#/$defs/session_rename"
               }
             }
           }
@@ -1446,6 +1480,49 @@
       "properties": {
         "session": {
           "type": "string"
+        }
+      }
+    },
+    "session_rename": {
+      "description": "Call a session something else in the lists. Only this machine may.",
+      "type": "object",
+      "required": [
+        "session",
+        "title"
+      ],
+      "properties": {
+        "session": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      }
+    },
+    "device_set": {
+      "description": "Change what a paired device may do, or remove it. Only this machine may. It holds at once, also for connections that are open; those of a removed device are closed with the reason \"this device was removed\", and it is not asked about again for an hour. GET /v1/devices shows the result.",
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "as GET /v1/devices lists it"
+        },
+        "may": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "chat",
+              "read",
+              "approve"
+            ]
+          },
+          "description": "everything it may do from now on; reading is always among it"
+        },
+        "remove": {
+          "type": "boolean"
         }
       }
     },

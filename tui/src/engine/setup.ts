@@ -11,6 +11,7 @@ import { ConfigPage, type ConfigHost } from "./configpage"
 
 export interface Look {
   scheme: string
+  accent?: string // "#rrggbb", in place of the scheme's own
   space: "share" | "crop"
   fall: number // 0 still, 1 drift, 2 plunge
   boxes: (typeof BOXES)[number]
@@ -105,7 +106,7 @@ export const HOSTED: Hosted[] = [
 const hosted = (name: string) => HOSTED.find((p) => p.name === name)
 const MOTION = ["still", "drift", "plunge"]
 const LOOK: [string, string[], (c: Config) => string, (c: Config, v: string) => void][] = [
-  ["scheme", SCHEME_NAMES, (c) => c.look.scheme, (c, v) => (c.look.scheme = v)],
+  ["scheme", SCHEME_NAMES, (c) => c.look.scheme, (c, v) => ((c.look.scheme = v), delete c.look.accent)],
   ["size", ["share", "crop"], (c) => c.look.space, (c, v) => (c.look.space = v as Look["space"])],
   ["motion", MOTION, (c) => MOTION[c.look.fall]!, (c, v) => (c.look.fall = MOTION.indexOf(v))],
   ["boxes", [...BOXES], (c) => c.look.boxes, (c, v) => (c.look.boxes = v as Look["boxes"])],

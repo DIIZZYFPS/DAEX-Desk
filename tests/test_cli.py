@@ -127,6 +127,38 @@ class ConfigCommandTest(Sandbox, unittest.TestCase):
         self.assertEqual(daexconfig.load()["models"]["main"], {"provider": "local", "model": "qwen", "context": 8192})
 
 
+    def test_the_models_on_offer_and_switching_only_to_one_that_is_there(self):
+        local, hosted = FakeModel(), FakeModel()
+        try:
+            self.daex("config", "provider", "add", "local", "--kind", "openai", "--url", local.endpoint, "--model", "qwen")
+            self.daex("config", "provider", "add", "other", "--kind", "openai", "--url", hosted.endpoint)
+            self.daex("config", "provider", "add", "gone", "--kind", "openai", "--url", f"http://127.0.0.1:{free_port()}/v1")
+            names = {local.endpoint: ["/models/Big-Model-Q4_K_XL-00001-of-00002.gguf", "hf.co/org/tiny:Q4"], hosted.endpoint: ["vendor/a", "vendor/b"]}
+            with mock.patch("providers.OpenAIProvider.models", lambda p: names[p.url] if p.url in names else p._request("GET", p.url, None, {}, retries=0)):
+                self.daex("config", "set", "models.main.model", "Big-Model-Q4_K_XL")
+                self.daex("config", "set", "models.main.context", "8192")
+                got = json.loads(self.daex("config", "models", "--json")[1])
+                by = {p["provider"]: p for p in got["providers"]}
+                self.assertEqual(by["local"]["models"], ["Big-Model-Q4_K_XL", "hf.co/org/tiny:Q4"])
+                self.assertEqual((by["local"]["local"], by["gone"]["models"]), (True, []))
+                self.assertIn("unreachable", by["gone"]["problem"])
+                self.assertEqual(got["roles"]["main"], {"provider": "local", "model": "Big-Model-Q4_K_XL"})
+                before = daexconfig.load()["models"]
+                for provider, model in (("other", "vendor/z"), ("gone", "x"), ("nobody", "x")):
+                    code, out = self.daex("config", "use", provider, model, "--json")
+                    self.assertFalse(json.loads(out)["ok"], out)
+                self.assertEqual(daexconfig.load()["models"], before)
+                self.assertTrue(json.loads(self.daex("config", "use", "other", "vendor/b", "--role", "worker", "--json")[1])["ok"])
+                self.assertEqual(daexconfig.load()["models"]["worker"], {"provider": "other", "model": "vendor/b"})
+                self.assertTrue(json.loads(self.daex("config", "use", "main", "--role", "worker", "--json")[1])["ok"])
+                self.assertIsNone(daexconfig.load()["models"]["worker"])
+                self.assertTrue(json.loads(self.daex("config", "use", "local", "hf.co/org/tiny:Q4", "--json")[1])["ok"])
+                self.assertEqual(daexconfig.load()["models"]["main"], {"provider": "local", "model": "hf.co/org/tiny:Q4", "context": 8192})
+        finally:
+            local.close()
+            hosted.close()
+
+
 class UpdateTest(unittest.TestCase):
     """daex update's pull: it moves only when nothing here can be lost, and goes back when asked."""
 

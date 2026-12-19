@@ -1,4 +1,4 @@
-"""The Portal's endpoints: /v1/stream (WebSocket), /v1/health, /v1/sessions and /v1/model (HTTP),
+"""The Portal's endpoints: /v1/stream (WebSocket), /v1/health, /v1/sessions, /v1/devices, /v1/usage and /v1/model (HTTP),
 and on the next port the desktop's model for paired devices (model.py).
 
 A connection starts with the client's hello, which names a session to follow: a session id,
@@ -21,6 +21,7 @@ import logging
 import os
 import signal
 import time
+from datetime import date, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -29,6 +30,7 @@ from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed
 
 import agents
+import budget
 import daexconfig
 import events
 import memory_store
@@ -41,10 +43,11 @@ from .log import Log
 from .model import ModelProxy, describe
 from .pairing import Pairing
 from .sessions import Connection, Session, new_row
-from .team import Team, name_of
+from .team import Team, name_of, title as team_title
 
 log = logging.getLogger("portal")
 HELLO_TIMEOUT = 10.0
+TITLE = 80  # characters of a name given to a session
 WATCH_EVERY = 5.0  # how often pairing requests are checked against the device records
 REST_AFTER = 60.0  # how long nobody follows a session before its agent ends
 CONFIG_EVERY = 2.0  # how often the config file is looked at for changes
@@ -88,7 +91,7 @@ class Portal:
         url = urlsplit(request.path)
         if url.path == "/v1/health":
             return _json(connection, HTTPStatus.OK, self.health())
-        if url.path not in ("/v1/stream", "/v1/sessions", "/v1/devices", "/v1/model"):
+        if url.path not in ("/v1/stream", "/v1/sessions", "/v1/devices", "/v1/usage", "/v1/model"):
             return _json(connection, HTTPStatus.NOT_FOUND, {"error": "not found"})
         try:
             caller = await self.gate.check(connection.remote_address[0], request.headers,
@@ -103,12 +106,17 @@ class Portal:
             return _json(connection, HTTPStatus.OK, {"sessions": self.listing()})
         if url.path == "/v1/model":
             return await self.model_info(connection, request, caller)
+        if url.path == "/v1/usage":
+            if caller.who != "local":
+                return _json(connection, HTTPStatus.FORBIDDEN, {"error": "only this machine"})
+            return _json(connection, HTTPStatus.OK, self.usage((parse_qs(url.query).get("session") or [""])[0]))
         if url.path == "/v1/devices":
             if caller.who != "local":
                 return _json(connection, HTTPStatus.FORBIDDEN, {"error": "only this machine"})
             return _json(connection, HTTPStatus.OK, {
                 "pending": [k.data() for k in self.pairing.pending()],
-                "devices": [d.__dict__ for d in load_devices()]})
+                "devices": [{**d.__dict__, "connected": sum(c.who == d.name for c in self.connections())}
+                            for d in load_devices()]})
         self._callers[id(connection)] = caller
         return None  # go on and open the WebSocket
 
@@ -202,6 +210,51 @@ class Portal:
                         {"node": knock.node, "decision": "allowed", "by": "local", "may": may})
         return None
 
+    def connections(self) -> list[Connection]:
+        return [c for s in self.sessions.values() for c in s.connections.values()]
+
+    def set_device(self, connection: Connection, data: dict) -> dict | None:
+        """Change what a paired device may do, or remove it: at once, also where it is connected now.
+        A refusal to send back, or None."""
+        if connection.who != "local":
+            return refusal("protocol", "only this machine may change what devices may do")
+        name, may = str(data.get("name") or ""), data.get("may")
+        devices = load_devices()
+        device = next((d for d in devices if d.name == name), None)
+        if device is None:
+            return refusal("conflict", f"there is no device called {name}")
+        open_ = [c for c in self.connections() if c.who == name]
+        if data.get("remove") is True:
+            save_devices([d for d in devices if d is not device])
+            self.pairing.deny(device.node)  # or it would ask again within seconds
+            for c in open_:
+                c.may = set()
+                c.closing = "this device was removed"
+                c.put(None)
+            log.info("%s removed; %d connection(s) closed", name, len(open_))
+            return None
+        if not isinstance(may, list) or not set(map(str, may)) <= {"chat", "read", "approve"}:
+            return refusal("protocol", "device.set needs remove, or may: a list of chat, read and approve")
+        device.may = [m for m in ("chat", "read", "approve") if m in may or m == "read"]  # whoever connects can read
+        save_devices(devices)
+        for c in open_:
+            c.may = set(device.may)
+        log.info("%s may now: %s", name, ", ".join(device.may))
+        return None
+
+    def rename(self, connection: Connection, data: dict) -> dict | None:
+        wanted, title = str(data.get("session") or ""), " ".join(str(data.get("title") or "").split())[:TITLE]
+        if connection.who != "local":
+            return refusal("protocol", "only this machine may rename a session")
+        if not title:
+            return refusal("protocol", "session.rename needs a title")
+        if self.log.session(wanted) is None:
+            return refusal("conflict", f"no session {wanted}")
+        self.log.set_title(wanted, title)
+        if wanted in self.sessions:
+            self.sessions[wanted].row.title = title
+        return None
+
     async def watch_pairing(self) -> None:
         """Settle requests that were answered from the command line, or that went quiet."""
         while True:
@@ -289,6 +342,29 @@ class Portal:
                         **spending.get(row.id, {}),
                         "followers": len(live.connections) if live else 0,
                         "last": self.log.last(f"session:{row.id}")})
+        return out
+
+    def usage(self, session_id: str) -> dict:
+        """What a chat and its agents used, and what was used today and this week by all that are kept."""
+        logged, today = self.log.usage(), date.today()
+        week = (today - timedelta(days=6)).isoformat()
+
+        def total(days) -> dict:
+            days = list(days)
+            return {k: sum(d[k] for d in days) for k in ("input", "cached", "output")}
+
+        every = [(day, used) for days in logged.values() for day, used in days.items()]
+        out = {"today": total(u for day, u in every if day == today.isoformat()),
+               "week": total(u for day, u in every if day >= week),
+               "days": len({day for day, _ in every if day >= week}), "chat": None, "agents": [], "used": "", "budget": ""}
+        row = self.log.session(session_id) if session_id else None
+        if row:
+            chat = self.team.top(self.team._session(row.id))
+            used, (limit, _) = self.team.used(chat), self.team._limits(chat.row)
+            out |= {"chat": total(logged.get(f"session:{chat.row.id}", {}).values()),
+                    "used": budget.words(used) if used else "", "budget": budget.against(used, limit),
+                    "agents": [{"name": name_of(s.row), "title": team_title(s.row), "used": budget.words(s.spent) if s.spent else "",
+                                "busy": bool(s.pending)} for s in self.team.under(chat)]}
         return out
 
     # ---- a WebSocket connection ----
@@ -380,6 +456,10 @@ class Portal:
                                           session.stream))
         if event["type"] == events.DEVICE_DECISION:  # the Portal's own business, not the agent's
             refused = self.decide_device(connection, event["data"])
+            return connection.put(refused) if refused else None
+        if event["type"] in (events.DEVICE_SET, events.SESSION_RENAME):
+            act = self.set_device if event["type"] == events.DEVICE_SET else self.rename
+            refused = act(connection, event["data"])
             return connection.put(refused) if refused else None
         if event["type"] == events.SESSION_DELETE:
             wanted = str(event["data"].get("session") or "")

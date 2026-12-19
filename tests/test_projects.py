@@ -10,10 +10,12 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(REPO)]
 
+import gate  # noqa: E402
 import projects  # noqa: E402
 import test_portal  # noqa: E402
 from portal.auth import Caller, Refused  # noqa: E402
@@ -116,6 +118,45 @@ class WorkerProjectsTest(unittest.TestCase):
         self.assertIn("read_file", self.tools(self.model.requests[1]))
         self.assertIn("the answer is 42", self.model.requests[2]["messages"][-1]["content"])
         self.assertIn(str(self.proj.resolve()), self.model.requests[2]["messages"][0]["content"])
+
+    def test_a_folder_that_is_not_listed_is_opened_only_if_the_user_says_so(self):
+        other = Path(self.tmp.name) / "Other Thing"
+        other.mkdir()
+        ask = reply(calls=[("open_project", {"folder": str(other)})])
+        self.bridge.send("mode.set", mode="auto")
+        self.model.script = [ask, reply("Not opened.")]
+        self.bridge.send("message.user", ref=1, text="open it")
+        asked = self.bridge.until(of("approval.request"))["data"]  # in auto too
+        self.assertEqual((asked["tool"], asked["risk"], asked["summary"]), ("open_project", "sensitive", f"open the folder {other.resolve()}"))
+        self.bridge.send("approval.decision", id=asked["id"], decision="approve", by="pixel")
+        self.assertIn("only the machine itself", self.bridge.until(of("error"))["data"]["message"])
+        self.bridge.send("approval.decision", id=asked["id"], decision="deny", by="pixel")
+        self.bridge.until(of("message.final"))
+        self.assertEqual([p.name for p in projects.load(self.list)], ["proj"])
+        self.bridge.send("mode.set", mode="read")  # reading is what it is for
+        self.model.script = [ask, reply("Open.")]
+        self.bridge.send("message.user", ref=2, text="open it")
+        asked = self.bridge.until(of("approval.request"))["data"]
+        self.bridge.send("approval.decision", id=asked["id"], decision="approve", by="local")
+        self.assertEqual(self.bridge.until(of("session.project"))["data"]["project"], "other-thing")
+        self.bridge.until(of("message.final"))
+        self.assertIn("read_file", self.tools(self.model.requests[-1]))
+        self.model.script = [reply(calls=[("open_project", {"folder": f}) for f in ("/", "/nowhere/at/all", "some/where")]), reply("No.")]
+        self.bridge.send("message.user", ref=3, text="and those")
+        self.bridge.until(of("message.final"))
+        said = [m["content"] for m in self.model.requests[-1]["messages"][-3:]]
+        self.assertIn("the whole machine's", said[0])
+        self.assertIn("no folder", said[1])
+        self.assertIn("not a whole path", said[2])
+
+    def test_the_request_to_open_home_says_what_that_is(self):
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
+            request = gate.describe("open_project", {"folder": str(Path(self.tmp.name).resolve())}, None)
+            self.assertIn("your whole home folder", request.summary)
+            self.assertIn("Do you trust", request.detail)
+            self.assertTrue(projects.is_home("~"))
+            self.assertTrue(projects.is_home("/", above=True))
+            self.assertFalse(projects.is_home(self.tmp.name + "/x", above=True))
 
     def test_a_client_opens_and_closes_projects(self):
         self.bridge.send("project.open", project=str(self.proj), by="pixel")
@@ -271,6 +312,72 @@ class PortalPairingTest(unittest.TestCase):
         self.assertEqual(refused["type"], "error")
         self.assertIn("no project called /etc", refused["data"]["message"])
         phone.close()
+
+    def phone(self, node="pixel", **hello):
+        ws = connect(f"ws://127.0.0.1:{self.portal.port}/v1/stream", additional_headers={"X-Node": node}, open_timeout=5)
+        ws.send(json.dumps({"v": 1, "type": "hello", "data": {"surface": "text", "caps": {}, **hello}}))
+        self.assertEqual(json.loads(ws.recv(timeout=10))["type"], "hello")
+        return ws
+
+    def devices(self):
+        import urllib.request
+        request = urllib.request.Request(f"http://127.0.0.1:{self.portal.port}/v1/devices", headers={"Authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(request, timeout=5) as r:
+            return json.load(r)["devices"]
+
+    def test_what_a_device_may_do_changes_at_once_and_removing_it_ends_its_connections(self):
+        from websockets.exceptions import ConnectionClosed
+        from portal.config import Device, save_devices
+        save_devices([Device("pixel", "pixel", "me@x"), Device("other", "other", "me@x")])
+        tui = self.local()
+        one, two, other = self.phone(), self.phone(), self.phone("other")
+        self.assertEqual({d["name"]: d["connected"] for d in self.devices()}, {"pixel": 2, "other": 1})
+
+        def says(ws, kind, **data):
+            ws.send(json.dumps({"v": 1, "type": kind, "data": data}))
+            while (e := json.loads(ws.recv(timeout=10)))["type"] not in ("error", "session.mode"):
+                pass
+            if e["type"] == "session.mode" and kind != "mode.set":  # told to everyone
+                return says(ws, kind, **data)
+            return e
+        self.assertIn("may not approve", says(one, "mode.set", mode="read")["data"]["message"])
+        tui.send("device.set", name="pixel", may=["approve"])
+        time.sleep(0.5)
+        self.assertEqual(self.devices()[0]["may"], ["read", "approve"])
+        self.assertEqual(says(one, "mode.set", mode="read")["type"], "session.mode")  # on the connection it has
+        self.assertIn("may not chat", says(two, "message.user", text="hi")["data"]["message"])
+        # a device changes nothing about devices, or names
+        self.assertIn("only this machine", says(other, "device.set", name="other", may=["approve"])["data"]["message"])
+        self.assertIn("only this machine", says(other, "session.rename", session="x", title="y")["data"]["message"])
+        tui.send("device.set", name="pixel", may=["everything"])
+        self.assertIn("a list of", tui.until(of("error"))["data"]["message"])
+        tui.send("device.set", name="pixel", remove=True)
+        for ws in (one, two):
+            with self.assertRaises(ConnectionClosed) as closed:
+                while True:
+                    ws.recv(timeout=10)
+            self.assertIn("removed", closed.exception.rcvd.reason)
+        self.assertEqual([d["name"] for d in self.devices()], ["other"])
+        self.assertIn("turned away", json.loads(self.knock().body)["error"])  # it does not come back by itself
+        while says(other, "mode.set", mode="read")["data"].get("message") != "other may not approve":  # still here
+            pass  # what it was told before comes first
+
+    def test_a_session_can_be_called_something_else(self):
+        import urllib.request
+        tui = self.local()
+        session = tui.hello["data"]["session"]
+        title = lambda: next(s["title"] for s in json.load(urllib.request.urlopen(urllib.request.Request(  # noqa: E731
+            f"http://127.0.0.1:{self.portal.port}/v1/sessions", headers={"Authorization": f"Bearer {self.token}"})))["sessions"] if s["session"] == session)
+        tui.send("session.rename", session=session, title="  the   gate " + "x" * 200)
+        time.sleep(0.3)
+        self.assertEqual(title()[:9], "the gate ")
+        self.assertEqual(len(title()), 80)
+        self.model.script = [reply("ok")]
+        tui.send("message.user", text="something else")
+        tui.until(of("message.final"))
+        self.assertEqual(title()[:9], "the gate ")  # its first question does not undo it
+        tui.send("session.rename", session=session, title=" ")
+        self.assertIn("needs a title", tui.until(of("error"))["data"]["message"])
 
     def test_turned_away_it_is_not_asked_about_again(self):
         tui = self.local()

@@ -73,6 +73,8 @@ PRESETS = {  # what `provider add` fills in when only a kind or a well-known nam
 
 def config_cmd(args) -> int:
     action = args.action or "show"
+    if action == "models":
+        return models_cmd(args)
     path = daexconfig.config_file()
     if action == "path":
         print(path)
@@ -212,21 +214,95 @@ def edit_config() -> int:
             return 1
 
 
+def _models_of(cfg: dict, name: str) -> dict:
+    """The models a provider offers, as it lists them; or why it does not."""
+    import providers as prov
+
+    p = cfg["providers"][name]
+    out = {"provider": name, "kind": p.get("kind"), "models": [], "local": daexconfig.is_local(p.get("url"))}
+    spec = {**p, "name": name, "key": daexconfig.resolve(p.get("key"))}
+    if p.get("key") and not spec["key"]:
+        return {**out, "problem": f"its key {p['key']} is not there"}
+    try:
+        return {**out, "models": [_plain(m) for m in prov.make(spec).models()]}
+    except prov.ProviderError as exc:
+        return {**out, "problem": str(exc)}
+
+
+def models_cmd(args) -> int:
+    """What each provider offers, and which model each role runs on."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg, _ = daexconfig.read()
+    roles = {r: m for r, m in (cfg.get("models") or {}).items() if isinstance(m, dict)}
+    # a server that only makes embeddings has nothing to talk with
+    only_embeds = {m.get("provider") for r, m in roles.items() if r == "embed"} - {m.get("provider") for r, m in roles.items() if r != "embed"}
+    names = [n for n in cfg.get("providers") or {} if n not in only_embeds]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        listed = list(pool.map(lambda n: _models_of(cfg, n), names))
+    if args.json:
+        print(json.dumps({"ok": True, "providers": listed, "roles": {
+            r: {"provider": m.get("provider"), "model": next((x for p in listed if p["provider"] == m.get("provider") for x in p["models"]
+                                                             if _same_model(str(m.get("model") or ""), x)), m.get("model") or "")}
+            for r, m in roles.items()}}))
+        return 0
+    for p in listed:
+        head(p["provider"])
+        if p.get("problem"):
+            warn(p["problem"])
+        for m in p["models"]:
+            uses = [r for r, x in roles.items() if x.get("provider") == p["provider"] and _same_model(str(x.get("model") or ""), m)]
+            print(f"  {m}" + (f"  ({', '.join(uses)})" if uses else ""))
+    return 0
+
+
+def _plain(model: str) -> str:
+    """llama.cpp calls a model by its file: without the folder and the ending it reads as a name."""
+    return re.sub(r"(-\d{5}-of-\d{5})?\.gguf$", "", re.split(r"[\\/]", model)[-1]) if model.endswith(".gguf") else model
+
+
+def _same_model(configured: str, listed: str) -> bool:
+    """The TUI's setup keeps no more than 30 characters of a local model's name, and no folder."""
+    return _plain(configured) == listed or (len(configured) == 30 and listed.split("/")[-1].startswith(configured))
+
+
 def use_model(cfg: dict, args) -> int:
     providers = cfg.get("providers") or {}
+    role = args.role
+    if args.json:  # the TUI's /model: nothing is written unless the provider answers and has it
+        problem = ""
+        if args.provider == "main" and role != "main":
+            cfg["models"][role] = None
+        elif args.provider not in providers:
+            problem = f"no provider called {args.provider}"
+        else:
+            found = _models_of(cfg, args.provider)
+            problem = found.get("problem") or (
+                f"{args.provider} does not list {args.model}" if found["models"] and not any(_same_model(args.model or "", m) for m in found["models"]) else "")
+            if not problem:
+                cfg["models"][role] = _entry(cfg, role, args)
+        problems = [problem] if problem else daexconfig.validate(cfg)
+        if not problems:
+            daexconfig.save(cfg)
+        print(json.dumps({"ok": not problems, "problem": "; ".join(problems)}))
+        return 1 if problems else 0
     if args.provider not in providers:
         return die(f"no provider called {args.provider} (daex config provider list)")
-    role = args.role
+    cfg["models"][role] = _entry(cfg, role, args)
+    return _save_checked(cfg)
+
+
+def _entry(cfg: dict, role: str, args) -> dict:
     was = (cfg.get("models") or {}).get(role) or {}
     entry = {"provider": args.provider}
-    if was.get("provider") == args.provider:  # the same server: keep what it was told
+    same_server = was.get("provider") == args.provider and daexconfig.is_local(cfg["providers"][args.provider].get("url"))
+    if was.get("provider") == args.provider and (same_server or args.model in (None, was.get("model"))):  # keep what it was told
         entry.update({k: v for k, v in was.items() if k in ("model", "context", "maxOutput")})
     if args.model:
         entry["model"] = args.model
     if args.context:
         entry["context"] = args.context
-    cfg["models"][role] = entry
-    return _save_checked(cfg)
+    return entry
 
 
 def provider_cmd(cfg: dict, args) -> int:
@@ -398,10 +474,13 @@ def parser() -> argparse.ArgumentParser:
     un.add_argument("--json", action="store_true", help="answer in JSON (for the TUI)")
     csub.add_parser("edit", help="open it in $EDITOR, and check it")
     csub.add_parser("migrate", help="write an older config as version 2 (a backup is kept)")
+    ml = csub.add_parser("models", help="the models your providers offer")
+    ml.add_argument("--json", action="store_true", help="answer in JSON (for the TUI)")
     use = csub.add_parser("use", help="run a role on a provider's model")
     use.add_argument("provider")
     use.add_argument("model", nargs="?")
     use.add_argument("--role", choices=daexconfig.ROLES, default="main")
+    use.add_argument("--json", action="store_true", help="answer in JSON, and write nothing unless the provider has the model (for the TUI)")
     use.add_argument("--context", type=int, help="the model's context in tokens, if the server does not say")
     prov = csub.add_parser("provider", help="the model servers")
     psub = prov.add_subparsers(dest="paction")

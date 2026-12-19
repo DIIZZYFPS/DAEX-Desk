@@ -15,6 +15,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import agents
 import budget
@@ -444,7 +445,7 @@ def resolve_project(wanted, local: bool) -> str | None:
     found = projects.find(wanted)
     if found:
         return found.root
-    if local and ("/" in wanted or wanted.startswith("~")):
+    if local and ("/" in wanted or wanted.startswith("~") or Path(wanted).is_absolute()):
         return projects.add(wanted).root  # raises ValueError if it is not a folder
     names = ", ".join(p.name for p in projects.load()) or "none yet"
     raise ValueError(f"no project called {wanted} (projects: {names})")

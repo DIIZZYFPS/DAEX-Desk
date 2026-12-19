@@ -47,6 +47,12 @@ _STOPPED = re.compile(r"read-only file system|network is unreachable|name or ser
                       r"ENETUNREACH|EAI_AGAIN|ENOTFOUND|EROFS|operation not permitted|no route to host|connection refused", re.I)
 
 
+def private_places() -> list[Path]:
+    """Where keys and sign-ins are kept on this machine, and DAEX's own folders, there or not."""
+    config, state = os.environ.get("XDG_CONFIG_HOME"), os.environ.get("XDG_STATE_HOME")
+    return list(dict.fromkeys([Path.home() / h for h in HIDDEN] + [Path(p) / "daex" for p in (config, state) if p]))
+
+
 @dataclass
 class Box:
     """One copy's sandbox. `writes` are folders it may change besides the copy, for an agent that
@@ -84,9 +90,7 @@ class Box:
                 + ". If the task needs more than that, run it again with outside=true: the user is asked.)")
 
     def _hidden(self) -> list[Path]:
-        config, state = os.environ.get("XDG_CONFIG_HOME"), os.environ.get("XDG_STATE_HOME")
-        found = [Path.home() / h for h in HIDDEN] + [Path(p) / "daex" for p in (config, state) if p]
-        return [p for p in dict.fromkeys(found) if p.exists() and not any(_within(w, p) or _within(p, w) for w in self.writes)]
+        return [p for p in private_places() if p.exists() and not any(_within(w, p) or _within(p, w) for w in self.writes)]
 
     # ---- Linux ----
     def _bwrap(self, command: list[str], cwd: Path, network: bool) -> list[str]:
@@ -101,6 +105,11 @@ class Box:
             out += ["--ro-bind-try", needed, needed]
         if not network:
             out += ["--unshare-net"]
+        seen = [p for p in (*self.reads, self.git, self.project) if p]
+        # one that holds such places, as a home folder that was opened does, goes under what covers them
+        wide = [p for p in seen if any(_within(h.resolve(), p) and h.resolve() != p for h in self._hidden())]
+        for place in wide:
+            out += ["--ro-bind", str(place), str(place)]
         if self.overlays:
             for cache in (Path.home() / c for c in CACHES):
                 if cache.is_dir() and not cache.is_symlink() and not any(_within(p, cache) for p in (self.copy, *self.writes)):
@@ -109,8 +118,9 @@ class Box:
             real = hidden.resolve()  # nothing can be put over a link
             out += ["--tmpfs", str(real)] if real.is_dir() else ["--ro-bind", "/dev/null", str(real)]
         # again, as any of these may lie under what was covered above
-        for seen in filter(None, (*self.reads, self.git, self.project)):
-            out += ["--ro-bind", str(seen), str(seen)]
+        for place in seen:
+            if place not in wide:
+                out += ["--ro-bind", str(place), str(place)]
         for place in (self.copy, *self.writes):
             out += ["--bind", str(place), str(place)]
         # git runs what the files in there say, also when DAEX or the user next calls it

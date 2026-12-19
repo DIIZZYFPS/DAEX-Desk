@@ -204,6 +204,15 @@ mode, and `hands` is the limit: no mode gives the agent a tool the setup did not
 
 Declare `"approvals": true` in your `hello` caps when the app can answer them.
 
+**From the desktop only.** `device.set` changes a paired device, `{"name": "phone", "may": ["read",
+"chat", "approve"]}`, or removes it, `{"name": "phone", "remove": true}`. Either takes effect on
+connections that are open: a removed device is closed with "this device was removed", and cannot
+ask to pair again for an hour. `read` is always kept, as connecting at all is reading.
+`GET /v1/usage?session=ID` (this machine only) adds up the tokens in the log: `today` and `week` for
+Icarus and `daex` in every session kept, and the chat's own, its agents' and its budget.
+`GET /v1/devices` gives each one's `connected`, how many connections it has now. `session.rename`,
+`{"session": "s_…", "title": "…"}`, names a session. From a device, both are refused.
+
 ## The desktop's model, for the phone's own harness
 
 Besides following the desktop's agent, a paired device can run its own conversation (its

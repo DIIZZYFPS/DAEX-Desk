@@ -27,6 +27,8 @@ SESSION_NEW = "session.new"  # DAEX addition: forget the conversation
 PROJECT_OPEN = "project.open"  # DAEX addition: open one of the user's projects, or none
 MODE_SET = "mode.set"  # DAEX addition: read, ask or auto (gate.MODES), from now on
 DEVICE_DECISION = "device.decision"  # DAEX addition: let a device connect (this machine only)
+SESSION_RENAME = "session.rename"  # DAEX addition: call a session something else (this machine only)
+DEVICE_SET = "device.set"  # DAEX addition: what a paired device may do, or remove it (this machine only)
 SESSION_DELETE = "session.delete"  # DAEX addition: erase a session (this machine only)
 WORKER_START = "worker.start"  # DAEX addition: hand a task to another agent (agents.py)
 WORKER_LAND = "worker.land"  # DAEX addition: bring a worker's branch into the project's
@@ -43,7 +45,7 @@ INTERNAL = {PORTAL_REPLY, TEAM_DELIVER, GRANTS_SET}
 # Handled the moment they arrive, even mid-turn; everything else waits for the running turn.
 CONTROL = {TURN_CONTROL, APPROVAL_DECISION, MODE_SET, PORTAL_REPLY, GRANTS_SET}
 CLIENT_TYPES = {HELLO, MESSAGE_USER, TURN_CONTROL, APPROVAL_DECISION, SESSION_NEW, PROJECT_OPEN,
-                DEVICE_DECISION, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND, TEAM_OPEN, TEAM_SAY, BUDGET_SET}
+                DEVICE_DECISION, DEVICE_SET, SESSION_RENAME, MODE_SET, SESSION_DELETE, WORKER_START, WORKER_LAND, TEAM_OPEN, TEAM_SAY, BUDGET_SET}
 
 # Core to client (and message.user, echoed to every connection with the session's turn).
 STATUS = "status"

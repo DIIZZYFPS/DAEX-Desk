@@ -1,12 +1,14 @@
 // The DAEX interface, with no idea what it is drawn on or who answers. It takes a size, a clock,
 // keys, points and agent events, and fills a grid of cells (glyph, foreground, background).
-import { Art, SCHEMES, type Layout } from "./art"
+import { Art, SCHEMES, SCHEME_NAMES, type Layout } from "./art"
 import { Chat, DIM, FAINT, HINT, PANEL, RAISED, SOFT, WHITE, type Entry, type Hit } from "./chat"
 import type { MapImage } from "./figure"
 import { Grid, type Cells } from "./grid"
 import { LineEditor, type Key } from "./input"
 import { keyboard, optioned, shortcut, shown } from "../keys"
 import { Setup, type Config, type Machine, type SetupHost } from "./setup"
+import { createMenus, matching, type MenuHost } from "./menus"
+import { Picker, type Menu } from "./picker"
 import { called, TeamChat, type Party, type TeamLine } from "./team"
 import { clamp, hex, ign, numw, shade, ss, wrap } from "./util"
 import type { AgentInfo, AskingWorker, Mode, ModelInfo, Scope, Usage, Who } from "../protocol"
@@ -40,6 +42,7 @@ export type AgentEvent =
   | { type: "reply"; text: string; done: boolean; reason: string; turns: number; more?: boolean } // more: another question is still being answered
   | { type: "error"; message: string; more?: boolean }
   | { type: "stopped"; more?: boolean }
+  | { type: "refused"; message: string } // something asked of the Portal outside a question, that it would not do
   | { type: "report"; from: { title: string; name: string; kind: string; text: string }[] } // agents he gave work to reported, and he is reading it
   | { type: "reset" }
   | { type: "approval"; id: string; tool: string; summary: string; detail: string; risk: string; expires: string; worker?: AskingWorker; kinds?: string } // it waits for you; worker: an agent started from here does
@@ -96,6 +99,10 @@ export interface Env {
   setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey" | "signIn" | "config" | "reload" | "agents"> & { detect(): void }
   /** a Mac's keys, and whether Option's symbols are known; default: neither (keys.ts) */
   keys?: { mac: boolean; symbols: boolean }
+  /** what the menus of the slash commands reach outside for */
+  menus?: MenuHost
+  /** a folder to open once connected, when that needs asking first */
+  opens?: string
   link: string // "", or "over ssh" and the like, said in the status line
 }
 
@@ -112,24 +119,33 @@ export interface Remembered {
 }
 
 /** the slash commands, as the prompt suggests and completes them */
-export const COMMANDS: { name: string; does: string; alias?: string }[] = [
-  { name: "/new", does: "start another session; this one is kept" },
-  { name: "/resume", does: "the sessions: go back, delete  (Alt+S)", alias: "/sessions" },
-  { name: "/back", does: "from an agent's session to the chat it came from  (Alt+B)" },
-  { name: "/team", does: "what the agents on this project say to each other  (Alt+G)" },
-  { name: "/agent", does: "hand a task to another agent: /agent name task" },
-  { name: "/lead", does: "give a feature to a lead, who splits it up: /lead name task" },
-  { name: "/budget", does: "what agents may use before you are asked: /budget 2h, 500k tokens, off" },
-  { name: "/land", does: "bring an agent's work into your branch" },
-  { name: "/mode", does: "read only, ask first, or auto  (Shift+Tab)" },
-  { name: "/project", does: "open one of your projects, or none: /project name" },
-  { name: "/view", does: "switch between the chat and him  (Alt+F)" },
-  { name: "/settings", does: "how he looks, the model, the folder, the limits" },
-  { name: "/setup", does: "first-time setup again" },
-  { name: "/help", does: "the keys" },
-  { name: "/exit", does: "quit", alias: "/quit" },
+export interface Command { name: string; does: string; group: string; alias?: string[] }
+export const COMMANDS: Command[] = [
+  { group: "Sessions", name: "/new", does: "start another session; this one is kept" },
+  { group: "Sessions", name: "/resume", does: "the sessions: go back, delete  (Alt+S)", alias: ["/sessions", "/history"] },
+  { group: "Sessions", name: "/rename", does: "call this session something else", alias: ["/title"] },
+  { group: "Sessions", name: "/back", does: "from an agent's session to the chat it came from  (Alt+B)" },
+  { group: "Sessions", name: "/copy", does: "put the last answer on the clipboard" },
+  { group: "Sessions", name: "/stop", does: "end the answer that is under way  (Esc)", alias: ["/cancel"] },
+  { group: "Team", name: "/team", does: "what the agents on this project say to each other  (Alt+G)" },
+  { group: "Team", name: "/agent", does: "hand a task to another agent", alias: ["/worker"] },
+  { group: "Team", name: "/lead", does: "give a feature to a lead, who splits it up" },
+  { group: "Team", name: "/budget", does: "what agents may use before you are asked: 2h, 500k, off" },
+  { group: "Team", name: "/land", does: "bring this agent's work into your branch", alias: ["/merge"] },
+  { group: "What he works with", name: "/project", does: "open a project, or any folder", alias: ["/open", "/folder", "/cd"] },
+  { group: "What he works with", name: "/model", does: "what he, the worker and the leads think with" },
+  { group: "What he works with", name: "/mode", does: "read only, ask first, or auto  (Shift+Tab)", alias: ["/permissions"] },
+  { group: "What he works with", name: "/devices", does: "what your phone and others may do; remove them", alias: ["/phone"] },
+  { group: "DAEX", name: "/theme", does: "the colours", alias: ["/colors", "/colours", "/colour", "/accent"] },
+  { group: "DAEX", name: "/view", does: "switch between the chat and him  (Alt+F)" },
+  { group: "DAEX", name: "/status", does: "the model, the context, the Portal: how things are" },
+  { group: "DAEX", name: "/usage", does: "tokens used: this chat, its agents, today, the week", alias: ["/tokens", "/cost"] },
+  { group: "DAEX", name: "/settings", does: "how he looks, the model, the folder, the limits", alias: ["/config"] },
+  { group: "DAEX", name: "/setup", does: "first-time setup again" },
+  { group: "DAEX", name: "/help", does: "every command and key", alias: ["/keys", "/commands"] },
+  { group: "DAEX", name: "/exit", does: "quit", alias: ["/quit"] },
 ]
-const command = (word: string) => COMMANDS.find((c) => c.name === word || c.alias === word)
+const command = (word: string) => COMMANDS.find((c) => c.name === word || c.alias?.includes(word))
 
 /** the permission modes, in the order Shift+Tab goes through them */
 const MODES: { id: Mode; name: string; does: string }[] = [
@@ -155,6 +171,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   let setup: Setup | null = null
   let started = false, mono = false, first = false
   let busy = false, voiceUntil = -1, flash: [string, number] = ["", -99], askedAt = 0
+  let askedOf: string | undefined // the model that was asked: another may be chosen before it answers
   // during a conversation the chat has the screen and he keeps the side panel; `him` puts him back beside it
   let him = false
   let mode: Mode = "ask"
@@ -172,6 +189,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
   // requests waiting for an answer, oldest first: Alt+Y / Alt+N / Alt+A answer the first.
   // An approval (a change or a command), or a device asking to connect (id "device:<node>").
+  let wants = env.opens ?? ""
+  let picker: Picker | null = null // the list a command opened: it has the keys
   type Asking = { id: string; kind: "approval" | "device"; tool: string; summary: string; detail: string; risk: string; expires: number; node?: string; worker?: AskingWorker; kinds?: string }
   let asking: Asking[] = []
   let alike: string[] = [] // the requests that one answer covers, as the card last listed them
@@ -332,6 +351,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   /** leave this session for another, or a new one; what is shown goes with it */
   function openSession(id: string | null) {
     if (!env.openSession) return
+    closePicker()
     closeTeam()
     chat.clear()
     asking = asking.filter((q) => q.kind === "device")
@@ -343,6 +363,85 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     mode = "ask"
     agent.session = id ?? undefined
     env.openSession(id, agent.project === undefined ? startsIn() : agent.root)
+  }
+
+  // ---------- the lists that commands open ----------
+  function closePicker() {
+    const was = picker
+    picker = null
+    was?.p.cancel?.()
+  }
+  const menus = createMenus({
+    host: env.menus ?? {}, decideDevice: env.decideDevice, tilde: env.setup.tilde, say,
+    open: (p: Menu, find) => {
+      closePicker()
+      chat.trace = false
+      picker = new Picker(p, find)
+      flash = ["", -99] // its hint is what matters now
+    },
+    update: (p, choices, note) => void (picker?.p === p && picker.set(choices, note)),
+    isOpen: (p) => picker?.p === p,
+    close: () => void (picker = null),
+    type: (s) => editor.set(s),
+    cfg: () => cfg,
+    reload: () => {
+      const c = env.setup.reload?.()
+      if (c) cfg = structuredClone(c)
+    },
+    agent: () => agent,
+    setModel: (m) => void (agent.who || (agent.model = m)),
+    sessions: () => sessions ?? [],
+    mode: () => mode, modes: MODES, setMode,
+    openProject,
+  })
+  /** a project by its name, or any folder by its path: the Portal then lists it */
+  function openProject(wanted: string | null, trusted = false) {
+    if (!env.openProject) return say("Projects come with the Portal.")
+    if (!wanted || /^none$/i.test(wanted)) return env.openProject(null)
+    const listed = agent.projects.find((p) => p.name.toLowerCase() === wanted.toLowerCase())
+    if (listed) return env.openProject(listed.name)
+    const found = env.menus?.findFolder?.(wanted, agent.root ?? startsIn())
+    if (!found) return /[\\/]/.test(wanted) ? env.openProject(wanted) : say(`No project called ${wanted}. /project shows them.`)
+    if ("path" in found) return found.home && !trusted && !agent.projects.some((p) => p.root === found.path) ? menus.trust(found.path) : env.openProject(found.path)
+    say(/[\\/~]/.test(wanted) ? found.problem : `No project called ${wanted}, and no folder of that name here. /project ~/… opens any folder.`)
+  }
+  /** how a command stands now, for the list of them */
+  function standsAt(name: string): string {
+    if (name === "/mode") return MODES.find((m) => m.id === mode)!.name
+    if (name === "/theme") return look().accent ?? look().scheme
+    if (name === "/project") return folder() || "none"
+    if (name === "/model") return (agent.model?.model || cfg?.model || "").split("/").at(-1)!
+    if (name === "/budget") return sessions?.find(here)?.budget || ""
+    return ""
+  }
+  /** those of use here: the rest still work when typed, and say why not */
+  const offered = () => COMMANDS.filter((c) => (c.name === "/land" ? !!agent.who && agent.who.name !== "lead" : c.name === "/back" ? !!agent.parent : c.name === "/stop" ? busy : c.name === "/copy" ? chat.log.some((m) => m.k === "say" && m.who !== "you") : true))
+  function openStatus() {
+    const own = sessions?.find(here), at = members().filter(working).length
+    const rows = (portal: string): [string, string][] => ([
+      ["session", own?.title ?? "new, nothing asked yet"], ["project", agent.root ? `${folder()} · ${env.setup.tilde(agent.root)}` : "none open"],
+      ["model", `${model() || "its own choice"}${!agent.who && agent.model?.local === false ? ", hosted" : ""}`],
+      ["context", `${agent.tokens.toLocaleString("en-US")} of ${agent.budget.toLocaleString("en-US")} tokens`], ["mode", modeLabel()],
+      ["agents", members().length ? `${members().length} on this project, ${at} at work` : "none on this project"],
+      ["they used", own?.budget || own?.used || "nothing"], ["requests", asking.length ? `${asking.length} waiting for you` : "none waiting"], ["Portal", portal], ["link", env.link || "local"],
+    ])
+    menus.page("STATUS", rows(agent.state === "down" ? agent.error : "connected"))
+    const mine = picker
+    void env.menus?.portal?.().then((p) => {
+      if (picker && picker === mine) picker.set(rows(p ? `port ${p.port}, since ${ago(Date.parse(p.started))}` : "it does not answer").map(([name, does], i) => ({ id: String(i), name, does, plain: true })))
+    })
+  }
+  const KEYS: [string, string][] = [
+    ["Shift+Tab", "the next permission mode"], ["Alt+S", "the sessions"], ["Alt+B", "back from an agent to its chat"], ["Alt+G", "the team chat"], ["Alt+F", "the chat, or him"],
+    ["Alt+T", "every step he took, whole"], ["Alt+L", "his size"], ["Alt+C", "him without colour"], ["Alt+V", "answers as they were written"], ["PgUp PgDn", "scroll"],
+    ["Alt+Y Alt+N", "answer a request"], ["Alt+A", "allow exactly that from now on"], ["Alt+K Alt+W", "allow that kind for this agent, or the team"], ["Alt+R", "allow all that the card lists"],
+    ["Alt+O", "open the session of who asks"], ["Esc", "stop, then clear, then leave"], ["Ctrl+V", "paste"], ["Ctrl+Q", "quit"],
+  ]
+  function openHelp() {
+    menus.page("HELP", [])
+    picker!.p.hint = "Enter puts a command in the prompt · Esc leave"
+    picker!.set([...COMMANDS.map((c) => ({ id: c.name, name: c.name, does: c.does, head: c.group })), ...KEYS.map(([k, does]) => ({ id: k, name: shown(k), does, head: "Keys", plain: true }))])
+    picker!.p.pick = (c) => editor.set(`${c.id} `.replace(/ $/, ""))
   }
 
   // ---------- the team chat ----------
@@ -583,11 +682,10 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (g) wrap(g, 60).forEach((q, i, A) => G.str(x + 2, h - 4 - A.length - 1 + i, q, agent.state === "down" ? hex("#c9a06a") : WHITE))
     editor.draw(G, x, h - 4, 62, !focus, art.t, { mark: accent, text: WHITE, hint: HINT, dim: DIM }, g ? "" : cfg ? `ask about ${folder() || "anything"}` : "", "", commandMark(accent))
     G.str(x + 2, h - 2, status().slice(0, 58), FAINT)
-    drawCommands(x, h - 6, accent)
-    drawApproval(x, h - 6, 62, accent)
+    drawOver(x, h - 6, 62, accent)
   }
 
-  const accentNow = () => (mono ? MONO : SCHEMES[look().scheme]?.ui ?? SCHEMES.ash!.ui)
+  const accentNow = () => (mono ? MONO : look().accent ? hex(look().accent!) : SCHEMES[look().scheme]?.ui ?? SCHEMES.ash!.ui)
 
   function drawText(R: Layout) {
     drawWords(R)
@@ -605,8 +703,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         status: status(), name: `to ${to}`, side: chat.side, hands: `team · ${folder()}`, lead: commandMark(accent),
       }, chat.side ? 1 : 3, visit)
       drawMembers(accent)
-      drawCommands(R.chat.x, h - 8, accent)
-      return drawApproval(R.chat.x, h - 8, Math.min(R.chat.w, 76), accent)
+      return drawOver(R.chat.x, h - 8, Math.min(R.chat.w, 76), accent)
     }
     chat.draw(G, R, {
       accent, t: art.t, busy, hits, editor, inputOn: !focus,
@@ -616,8 +713,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     })
     drawBack(full ? R.chat.x + 3 : 4, full ? 0 : 2, accent)
     if (full && chat.side && !chat.trace) drawSide(accent)
-    if (!chat.trace) drawCommands(R.chat.x, full ? h - 8 : h - 4, accent)
-    if (!chat.trace) drawApproval(R.chat.x, full ? h - 8 : h - 4, Math.min(R.chat.w, 76), accent)
+    if (!chat.trace) drawOver(R.chat.x, full ? h - 8 : h - 4, Math.min(R.chat.w, 76), accent)
   }
 
   /**
@@ -882,6 +978,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   }
   function openSettings() {
     if (!cfg) return openSetup()
+    closePicker()
     env.setup.detect()
     art.skip()
     setup = new Setup(structuredClone(cfg), setupHost(true), art, true, art.t)
@@ -911,26 +1008,45 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/back") return editor.take(), back()
       if (cmd === "/team") return editor.take(), team.on ? closeTeam() : openTeam()
+      const rest = s.slice(s.split(/\s+/)[0]!.length).trim()
       if (cmd === "/mode") {
         editor.take()
-        const arg = s.split(/\s+/)[1]?.toLowerCase()
-        if (!arg) return say(shown(`Now: ${MODES.find((m) => m.id === mode)!.name}. /mode read, ask or auto switches; so does Shift+Tab.`))
-        const to = MODES.find((m) => m.id === arg)
-        return to ? setMode(to.id) : say(`${arg} is not a mode: read, ask or auto.`)
+        if (!rest) return menus.mode()
+        const to = MODES.find((m) => m.id === rest.toLowerCase() || m.name === rest.toLowerCase())
+        return to ? setMode(to.id) : say(`${rest} is not a mode: read, ask or auto.`)
+      }
+      if (cmd === "/model") return editor.take(), menus.model(rest)
+      if (cmd === "/theme") return editor.take(), menus.theme(rest)
+      if (cmd === "/devices") return editor.take(), menus.devices()
+      if (cmd === "/status") return editor.take(), openStatus()
+      if (cmd === "/usage") return editor.take(), menus.usage()
+      if (cmd === "/stop") return editor.take(), busy ? env.stop() : say("Nothing is being answered.")
+      if (cmd === "/copy") {
+        editor.take()
+        const last = chat.log.findLast((m) => m.k === "say" && m.who !== "you")
+        return last ? copyMark(last.text) : say("There is no answer to copy yet.")
+      }
+      if (cmd === "/rename") {
+        const id = agent.session
+        if (!env.menus?.rename || !id) return editor.take(), say("Names come with the Portal.")
+        if (!rest) return editor.set(`/rename ${sessions?.find(here)?.title ?? ""}`), say("Write its name, and Enter.")
+        editor.take()
+        return void env.menus.rename(id, rest).then((problem) => say(problem || `This session is “${rest}” now.`))
       }
       if (cmd === "/agent") {
-        const [, who, task] = s.match(/^\S+(?:\s+(\S+))?(?:\s+([\s\S]+))?$/) ?? []
-        const have = agent.agents.filter((a) => a.installed).map((a) => a.name).join(", ") || "none yet"
+        const [, who, task] = rest.match(/^(\S+)(?:\s+([\s\S]+))?$/) ?? []
         if (!env.startWorker) return editor.take(), say("Other agents come with the Portal.")
-        if (!who || !task) return say(`/agent name task. Installed: ${have}.`) // the line stays, to be finished
+        if (!who) return editor.take(), menus.agent()
+        if (!task) return say(`Say what ${who} should do, after its name.`) // the line stays, to be finished
         editor.take()
         env.startWorker(who, task.trim())
         return say(`Starting ${who}…`)
       }
       if (cmd === "/lead") {
-        const [, who, task] = s.match(/^\S+(?:\s+(\S+))?(?:\s+([\s\S]+))?$/) ?? []
+        const [, who, task] = rest.match(/^(\S+)(?:\s+([\s\S]+))?$/) ?? []
         if (!env.startLead) return editor.take(), say("Leads come with the Portal.")
-        if (!who || !task) return say("/lead name task: the name says what it looks after, such as backend.") // the line stays, to be finished
+        if (!who) return editor.take(), menus.lead()
+        if (!task) return say(`Say what ${who} should have built, after its name.`) // the line stays, to be finished
         editor.take()
         env.startLead(who, task.trim())
         return say(`Giving it to ${who}…`)
@@ -938,7 +1054,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       if (cmd === "/budget") {
         editor.take()
         if (!env.setBudget) return say("Budgets come with the Portal.")
-        return env.setBudget(s.split(/\s+/).slice(1).join(" ").trim() || undefined)
+        return env.setBudget(rest || undefined)
       }
       if (cmd === "/land") {
         editor.take()
@@ -947,16 +1063,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       }
       if (cmd === "/project") {
         editor.take()
-        const arg = s.split(/\s+/).slice(1).join(" ").trim()
-        if (!arg) {
-          const names = agent.projects.map((p) => p.name).join(", ") || "none yet: pick a folder in /settings"
-          return say(`Open: ${folder() || "nothing"}. Projects: ${names}. /project name opens one, /project none puts it away.`)
-        }
-        if (!env.openProject) return say("Projects come with the Portal.")
-        const known = arg === "none" || agent.projects.some((p) => p.name.toLowerCase() === arg.toLowerCase()) || arg.includes("/")
-        if (!known) return say(`No project called ${arg}. /project shows them.`)
-        env.openProject(arg === "none" ? null : arg)
-        return
+        return rest ? openProject(rest) : menus.project()
       }
       if (cmd === "/settings") return editor.take(), openSettings()
       if (cmd === "/setup") return editor.take(), openSetup()
@@ -966,11 +1073,9 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         if (!started) return say("Ask something first: the view is for a conversation.")
         return toggleView()
       }
-      if (cmd === "/help") {
-        editor.take()
-        return say(shown("Shift+Tab mode   Alt+S sessions   Alt+B back from an agent   Alt+F chat or him   Alt+T every step   Alt+L his size   PgUp PgDn scroll   Esc stops, then clears   / commands"))
-      }
-      return say(`${cmd} is not a command. Type / to see them.`)
+      if (cmd === "/help") return editor.take(), openHelp()
+      const near = matching(cmd, COMMANDS)[0]
+      return say(near ? `${cmd} is not a command. ${near.name}?` : `${cmd} is not a command. Type / to see them.`)
     }
     if (team.on) return sendTeam(s)
     if (busy) return say("Still answering. Esc stops it, and your line waits here.")
@@ -981,6 +1086,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (!him) chat.openFull(-1)
     chat.add({ k: "say", who: "you", text: s })
     askedAt = env.now()
+    askedOf = model()
     busy = true
     env.ask(s)
   }
@@ -993,6 +1099,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     // any key skips the introduction, and is not typed
     if (art.introducing) {
       art.skip()
+      return true
+    }
+    if (picker) { // nothing under it is answered while it is open
+      const was = picker, did = picker.press(e)
+      if (picker === was && did) did === "cancel" ? closePicker() : (picker = null)
       return true
     }
     if (e.altKey && k.toLowerCase() === "s") return focus ? closePanel() : openPanel(), true
@@ -1039,8 +1150,8 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     const sug = suggestions()
     if (sug.length) {
       if (k === "ArrowUp" || k === "ArrowDown") return (pick = (pick + (k === "ArrowUp" ? -1 : 1) + sug.length) % sug.length), (picked = editor.text), true
-      if (k === "Tab") return editor.set(sug[pick]!.name), true
-      if (k === "Enter") return editor.set(sug[pick]!.name), send(), true
+      if (k === "Tab") return editor.set(sug[pick]!.tab ?? sug[pick]!.name), true
+      if (k === "Enter") return runSuggested(sug[pick]!), true
     }
     if (k === "Enter") return send(), true
     if (k === "Tab") return true
@@ -1060,59 +1171,71 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     else (him = true), (chat.wants = false)
   }
 
-  /** commands matching a line that is only a command being typed */
-  function suggestions(): { name: string; does: string }[] {
-    const s = editor.text
-    const to = s.match(/^\/mode\s+(\S*)$/i)
-    if (to) {
-      if (picked !== s) pick = 0
-      const all = MODES.filter((m) => m.id.startsWith(to[1]!.toLowerCase())).map((m) => ({ name: `/mode ${m.id}`, does: m.does }))
-      pick = Math.min(pick, Math.max(0, all.length - 1))
-      return all
-    }
-    const who = s.match(/^\/agent\s+(\S*)$/i)
-    if (who) {
-      if (picked !== s) pick = 0
-      const all = agent.agents.filter((a) => a.installed && a.name.startsWith(who[1]!.toLowerCase())).map((a) => ({ name: `/agent ${a.name} `, does: a.title }))
-      pick = Math.min(pick, Math.max(0, all.length - 1))
-      return all
-    }
-    const arg = s.match(/^\/project\s+(\S*)$/i)
-    if (arg) {
-      if (picked !== s) pick = 0
-      const q = arg[1]!.toLowerCase()
-      const all = [...agent.projects.map((p) => ({ name: `/project ${p.name}`, does: env.setup.tilde(p.root) })), { name: "/project none", does: "put the open project away" }]
-        .filter((c) => c.name.slice(9).toLowerCase().startsWith(q))
-      pick = Math.min(pick, Math.max(0, all.length - 1))
-      return all
+  type Suggestion = { name: string; does: string; tab?: string; head?: string; now?: string }
+  let folders: { of: string; at: number; found: string[] } = { of: "", at: -9, found: [] } // what a typed path could go on to, as last looked up
+  /** what a line that is a command being typed could be, or go on to */
+  function suggestions(): Suggestion[] {
+    const s = editor.text, all = suggested(s)
+    if (picked !== s) pick = 0
+    pick = Math.min(pick, Math.max(0, all.length - 1))
+    return all
+  }
+  function suggested(s: string): Suggestion[] {
+    const line = s.match(/^(\/\S+)\s+(.*)$/), cmd = line && command(line[1]!)?.name, arg = line?.[2] ?? "", q = arg.toLowerCase()
+    if (cmd === "/mode") return MODES.filter((m) => m.id.startsWith(q)).map((m) => ({ name: `/mode ${m.id}`, does: m.does }))
+    if (cmd === "/agent" && !/\s/.test(arg)) return agent.agents.filter((a) => a.installed && a.name.startsWith(q)).map((a) => ({ name: `/agent ${a.name} `, does: a.title }))
+    if (cmd === "/theme") return SCHEME_NAMES.filter((n) => n.startsWith(q)).map((n) => ({ name: `/theme ${n}`, does: "" }))
+    if (cmd === "/project") {
+      if (/^['"]?(~|\.|\/)/.test(arg) || /[\\/]/.test(arg)) {
+        const of = `${agent.root ?? startsIn()}\n${arg}`
+        if (folders.of !== of || art.t - folders.at > 2) folders = { of, at: art.t, found: env.menus?.completeFolder?.(arg, agent.root ?? startsIn()) ?? [] }
+        return folders.found.map((p) => ({ name: `/project ${env.setup.tilde(p)}`, does: agent.projects.find((o) => o.root === p)?.name ?? (env.setup.tilde(p) === "~" ? "your whole home folder" : ""), tab: `/project ${env.setup.tilde(p).replace(/\/$/, "")}/` }))
+      }
+      return [...agent.projects.map((p) => ({ name: `/project ${p.name}`, does: env.setup.tilde(p.root) })), { name: "/project none", does: "put the open project away" }].filter((c) => c.name.slice(9).toLowerCase().startsWith(q))
     }
     const at = team.on && s.match(/^@(\S*)$/)
-    if (at) {
-      if (picked !== s) pick = 0
-      const all = [{ name: "@icarus ", does: "hands out the work" }, ...members().map((m) => ({ name: `@${m.name} `, does: m.title }))].filter((m) => m.name.slice(1).toLowerCase().startsWith(at[1]!.toLowerCase())).slice(0, 8)
-      pick = Math.min(pick, Math.max(0, all.length - 1))
-      return all
-    }
+    if (at) return [{ name: "@icarus ", does: "hands out the work" }, ...members().map((m) => ({ name: `@${m.name} `, does: m.title }))].filter((m) => m.name.slice(1).toLowerCase().startsWith(at[1]!.toLowerCase())).slice(0, 8)
     if (!/^\/\S*$/.test(s)) return []
-    if (picked !== s) pick = 0
-    const q = s.toLowerCase(), all = [...COMMANDS.filter((c) => c.name.startsWith(q)), ...COMMANDS.filter((c) => !c.name.startsWith(q) && c.alias?.startsWith(q))]
-    pick = Math.min(pick, Math.max(0, all.length - 1))
-    return all.length ? all : COMMANDS.filter((c) => c.name.includes(q.slice(1)))
+    const typed = command(s), all = offered() // one typed out is found even where it is of no use: it says why
+    const found = s === "/" ? all : matching(s, typed && !all.includes(typed) ? [typed, ...all] : all)
+    return found.map((c) => ({ name: c.name, does: c.does, now: standsAt(c.name), ...(s === "/" && { head: c.group }) }))
   }
 
+  /** what lies over the conversation, just above the prompt: a list that was opened, else the commands and the card */
+  function drawOver(x: number, bottom: number, W: number, accent: number) {
+    if (picker) {
+      const mine = picker
+      return picker.draw(G, x, bottom, Math.max(W, Math.min(G.w - x - 2, 76)), accent, hits, art.t % 1.1 < 0.65, () => picker === mine && (picker = null), art.t - flash[1] < 3.5 ? flash[0] : "")
+    }
+    drawCommands(x, bottom, accent)
+    drawApproval(x, bottom, W, accent)
+  }
+  function runSuggested(c: Suggestion) {
+    editor.set(c.name)
+    if (!c.name.endsWith(" ")) send() // else it wants more words
+  }
   /** the suggestions, as a list over the conversation that ends just above the prompt */
   function drawCommands(x: number, bottom: number, accent: number) {
     const sug = suggestions()
     if (!sug.length) return
-    const W = Math.min(G.w - x - 2, 64), top = bottom - sug.length + 1
+    const rows: (Suggestion & { i: number; title?: boolean })[] = [], heads = bottom - 2 >= sug.length + 5
+    sug.forEach((c, i) => {
+      if (heads && c.head && c.head !== sug[i - 1]?.head) rows.push({ ...c, i: -1, title: true })
+      rows.push({ ...c, i })
+    })
+    const W = Math.min(G.w - x - 2, 76), vis = Math.min(rows.length, Math.max(3, bottom - 2)), at = rows.findIndex((r) => r.i === pick)
+    const from = clamp(at - (vis >> 1), 0, rows.length - vis), top = bottom - vis + 1
     const col = Math.max(14, ...sug.map((c) => c.name.length + 4))
     G.clearRect(x, top, x + W, bottom + 1)
-    sug.forEach((c, i) => {
-      const y = top + i, on = i === pick, bg = on ? shade(accent, 0.32) : RAISED
+    rows.slice(from, from + vis).forEach((c, i) => {
+      const y = top + i, on = c.i === pick, bg = on ? shade(accent, 0.32) : RAISED
       G.fill(x, x + W, y, bg)
-      G.str(x + 2, y, c.name, on ? WHITE : accent, bg)
-      G.str(x + col, y, shown(c.does).slice(0, Math.max(0, W - col - 2)), on ? WHITE : DIM, bg)
-      hits.push([x, y, W, () => (editor.set(c.name), send())])
+      if (c.title) return void G.str(x + 2, y, c.head!, SOFT, bg)
+      const now = (c.now ?? "").slice(0, 22), room = W - col - 2 - (now ? now.length + 2 : 0)
+      G.str(x + 2, y, c.name.slice(0, W - 4), on ? WHITE : accent, bg)
+      if (room > 6) G.str(x + col, y, shown(c.does).slice(0, room), on ? WHITE : DIM, bg)
+      if (now) G.str(x + W - 2 - now.length, y, now, on ? WHITE : SOFT, bg)
+      hits.push([x, y, W, () => runSuggested(c)])
     })
   }
   /** a known command at the start of the line takes the accent */
@@ -1143,6 +1266,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         // another session, or an agent that remembers nothing: do not show a conversation it
         // cannot continue. A question typed before it was ready is already this session's
         if ((ev.clear ?? !ev.restored) && chat.log.length && !busy) chat.clear()
+        if (wants) openProject(wants), (wants = "")
         break
       case "caughtUp":
         replaying = false
@@ -1165,7 +1289,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       case "asked":
         started = true
         chat.add({ k: "say", who: "you", text: ev.text })
-        if (ev.waits && !replaying) (busy = true), (askedAt = env.now())
+        if (ev.waits && !replaying) (busy = true), (askedAt = env.now()), (askedOf = model())
         break
       case "channel":
         team.clear() // all of it follows
@@ -1190,16 +1314,20 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         started = true
         if (!replaying) busy = true
         askedAt = env.now()
+        askedOf = model()
         for (const a of ev.from) chat.add({ k: "sys", who: "ICARUS", text: a.kind === "done" ? `${a.title} is done (${a.name}).` : a.kind === "ask" ? `${a.title} asks him: ${a.text} (${a.name})` : a.kind === "note" ? `${a.title} tells him: ${a.text} (${a.name})` : `${a.title} could not finish (${a.name})${a.text ? `: ${a.text.split("\n")[0]}` : "."}` })
         break
       case "reply":
         busy = !!ev.more
-        chat.add({ k: "say", who: "ICARUS", text: ev.text || "(nothing)", done: ev.done, reason: ev.reason, secs: askedAt ? (env.now() - askedAt) / 1000 : undefined })
+        chat.add({ k: "say", who: "ICARUS", text: ev.text || "(nothing)", done: ev.done, reason: ev.reason, secs: askedAt ? (env.now() - askedAt) / 1000 : undefined, model: replaying ? undefined : askedOf ?? model() })
         if (!replaying) voiceUntil = art.t + clamp(ev.text.split(/\s+/).length * 0.12, 1.2, 6)
         break
       case "error":
         busy = !!ev.more
         chat.add({ k: "sys", who: "ICARUS", text: ev.message.includes("unreachable") ? TOKENS.words.model_unreachable.replace("{message}", ev.message) : ev.message })
+        break
+      case "refused":
+        if (ev.message) say(`${ev.message[0]!.toUpperCase()}${ev.message.slice(1)}${/[.?!]$/.test(ev.message) ? "" : "."}`)
         break
       case "stopped":
         busy = !!ev.more
@@ -1212,6 +1340,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
         // the change itself is the step's output: Alt+T shows it whole; the card above the prompt asks
         chat.add({ k: "tool", who: "ICARUS", text: `${ev.worker ? `${ev.worker.title} ` : ""}asks to ${ev.summary}`, raw: `${ev.tool} (${ev.risk})`, out: ev.detail, chars: ev.detail.length })
         if (!replaying) env.bell?.()
+        if (picker) say("A request waits for you, under this list.")
         break
       case "project": {
         const was = replaying ? past : agent.project
@@ -1331,6 +1460,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       mark = null
       if (setup) return setup.paste(s.replace(/\s+/g, " ").trim())
       if (art.introducing) art.skip()
+      if (picker) return picker.paste(s.replace(/\s+/g, " ").trim())
       if (focus) return void (find += s.replace(/\s+/g, " ").trim())
       editor.insert(s.replace(/\r\n?/g, "\n").replace(/\n+$/, "").replace(/\n/g, " "))
     },
@@ -1347,7 +1477,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       return !!text
     },
     point: (c: number, y: number) => (art.mouse = [c, y, art.t]),
-    wheel: (d: number) => (focus && !setup ? pressPanel({ key: d > 0 ? "ArrowDown" : "ArrowUp" }) : setup ? setup.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }, art.t) : (team.on ? team : chat).page(-d * 3)),
+    wheel: (d: number) => (picker && !setup ? void picker.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }) : focus && !setup ? pressPanel({ key: d > 0 ? "ArrowDown" : "ArrowUp" }) : setup ? setup.press({ key: d > 0 ? "ArrowDown" : "ArrowUp" }, art.t) : (team.on ? team : chat).page(-d * 3)),
     resize,
     onAgent,
     onSessions,
