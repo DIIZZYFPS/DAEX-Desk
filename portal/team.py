@@ -328,8 +328,8 @@ class Team:
                           "the user can raise it: daex config set workers.max N (0: no limit).")
 
     async def start(self, session: Session, agent, task, root: str, mode: str, by: str,
-                    depth: int | None = None) -> tuple[Session, str]:
-        """A worker on `task`, and what to say of it. `depth`: Icarus asked, that many rounds from the user."""
+                    depth: int | None = None, called="") -> tuple[Session, str]:
+        """A worker on `task`, and what to say of it. `called`: the task in a few words, for lists; else its beginning. `depth`: Icarus asked, that many rounds from the user."""
         portal, cfg = self.portal, daexconfig.load()
         specs, task = agents.load(cfg), str(task or "").strip()
         spec = agents.find(agent, specs)
@@ -350,7 +350,7 @@ class Team:
             copy = await asyncio.to_thread(worktree.create, Path(root), f"{spec.name}-{events.new_id('w')[2:]}",
                                            int(cfg["workers"].get("copyMB") or 0))
             chat = self._session(session.row.parent) if session.row.agent and not session.lead else session
-            row = new_row(portal.log, "worker", root, adopt=False, title=title_of(task), mode=mode, agent=spec.name,
+            row = new_row(portal.log, "worker", root, adopt=False, title=title_of(called or "") or title_of(task), mode=mode, agent=spec.name,
                           parent=chat.row.id if chat else session.row.parent, role="worker",
                           own_mode="1" if chat and chat.row.mode != mode else "",
                           worktree=str(copy.path), branch=copy.branch)
@@ -382,7 +382,7 @@ class Team:
         if depth is not None:
             worker.due += 1
 
-    async def assign(self, session: Session, name, task, root: str, mode: str, depth: int | None = None) -> tuple[Session, bool]:
+    async def assign(self, session: Session, name, task, root: str, mode: str, depth: int | None = None, called="") -> tuple[Session, bool]:
         """A whole feature for a lead: the one of that name in this chat, or a new one, which starts
         with what the last of that name wrote down. Returns it, and whether it was there."""
         portal, cfg, task = self.portal, daexconfig.load(), str(task or "").strip()
@@ -408,7 +408,7 @@ class Team:
         lead = next((w for w in self.workers(chat) if w.lead and w.row.name == name and w.row.root == root), None)
         known = lead is not None
         if lead is None:
-            row = new_row(portal.log, "worker", root, adopt=False, title=title_of(task), mode=mode, agent="lead", role="lead",
+            row = new_row(portal.log, "worker", root, adopt=False, title=title_of(called or "") or title_of(task), mode=mode, agent="lead", role="lead",
                           name=name, parent=chat.row.id, own_mode="1" if chat.row.mode != mode else "")
             lead = portal.sessions[row.id] = Session(row, portal.settings(), {}, portal.log, self)
         try:
@@ -693,11 +693,11 @@ class Team:
                               "it stands and what you would do next, and let them say whether to go on.")
         if action == "start":
             worker, note = await self.start(session, data.get("agent"), data.get("task"), session.row.root,
-                                            session.row.mode, "icarus", depth)
+                                            session.row.mode, "icarus", depth, data.get("title"))
             return (f"Started {name_of(worker.row)}. You will be told when it is done, so do not wait for it or check "
                     "on it: say that it is on it, and end your turn." + (f" ({note})" if note else ""))
         if action == "assign":
-            lead, known = await self.assign(session, data.get("lead"), data.get("task"), session.row.root, session.row.mode, depth)
+            lead, known = await self.assign(session, data.get("lead"), data.get("task"), session.row.root, session.row.mode, depth, data.get("title"))
             return (f"{name_of(lead.row)} {'has it, after what it is doing' if known else 'is on it'}. It hands out the parts itself. You will be told when all of it is "
                     "done, so do not wait for it or check on it: say that it is on it, and end your turn.")
         worker = self.find(session, data.get("worker"), all_=action in ("land",))

@@ -115,7 +115,8 @@ words are not counted, only what he hands out.
 `/team` or Alt+G shows what was said on the open project: tasks given, questions, answers, results,
 what waits for you, and Icarus's word on it, each message at most 800 characters. A name opens that session,
 which holds everything else. Beside it, or in the top line of a narrow window, is who is on the project.
-An agent goes by its session's title (its task, unless you renamed it); the list beside the chat has its name under that, for `@name`.
+An agent goes by its session's title: a few words from Icarus or a lead when they hand out the task, else how the task
+begins, until you rename it. The list beside the chat has its name under that, for `@name`.
 Two with the same title go by their names.
 
 What you type goes to Icarus, in this conversation. `@name` and your words go to that agent (Tab

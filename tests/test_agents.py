@@ -421,11 +421,13 @@ class WorkerTest(PortalBase):
         return [(e["data"]["kind"], e["data"]["from"]["name"].split("-")[0], e["data"]["to"]["name"].split("-")[0]) for e in out]
 
     def test_icarus_hands_out_work_hears_back_and_lands_it_when_allowed(self):
-        self.ask("make it", reply("", [("delegate", {"agent": "fake", "task": "write new.txt"})]), reply("Fake is on it."),
+        self.ask("make it", reply("", [("delegate", {"agent": "fake", "title": " Make the\nnew file ", "task": "write new.txt"})]), reply("Fake is on it."),
                  reply("Fake made new.txt."))
         started = self.tool("delegate")
         self.assertIn("Started fake-", started)
         name = started.split()[1].rstrip(".")
+        row = next(r for r in self.http("/v1/sessions", self.token)[1]["sessions"] if r["name"] == name)
+        self.assertEqual(row["title"], "Make the new file")  # by his words for it, not by how the task begins
         told = self.me.until(of("team.report"))["data"]
         self.assertEqual((told["messages"][0]["name"], told["messages"][0]["kind"]), (name, "done"))
         self.assertEqual(self.me.until(of("message.final", turn=told["turn"]))["data"]["text"], "Fake made new.txt.")
@@ -785,7 +787,7 @@ class WorkerTest(PortalBase):
     def assign(self, his, its, mode="auto"):
         self.me.send("mode.set", mode=mode)
         self.me.until(of("session.mode"))
-        self.scripts([reply("", [("assign_lead", {"lead": "Back End", "task": "build it"})]), reply("The lead has it."), *his], its)
+        self.scripts([reply("", [("assign_lead", {"lead": "Back End", "title": "The whole feature", "task": "build it"})]), reply("The lead has it."), *his], its)
         self.me.send("message.user", text="go")
         self.me.until(of("message.final", text="The lead has it."))
 
@@ -805,6 +807,7 @@ class WorkerTest(PortalBase):
         self.assertEqual(sum(e["type"] == "team.report" for e in self.me.events), 1)  # not of the parts, nor of "two parts are out"
         lead = self.row("back-end")
         self.assertEqual((lead["role"], lead["parent"]), ("lead", self.me.hello["data"]["session"]))
+        self.assertEqual(lead["title"], "The whole feature")
         workers = [r for r in self.http("/v1/sessions", self.token)[1]["sessions"] if r["parent"] == lead["session"]]
         self.assertEqual({w["title"] for w in workers}, {"write a.txt", "write b.txt"})
         first = next(r for r in self.model.requests if "the lead for a part" in r["messages"][0]["content"])

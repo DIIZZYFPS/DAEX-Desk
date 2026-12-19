@@ -295,6 +295,7 @@ class Team:
             return []
         worker = {"worker": {"type": "string", "description": "its name, as delegate or workers gave it"}}
         one = {"type": "object", "properties": worker, "required": ["worker"]}
+        title = {"title": {"type": "string", "description": "3 to 6 words that tell this task from the others: the user's lists show it by them"}}
         out = [
             Tool("workers", "Where the agents you handed work to stand. With `worker`: that one's whole last reply.",
                  {"type": "object", "properties": worker}, lambda worker=None: self.ask("list", worker=worker)),
@@ -311,9 +312,9 @@ class Team:
                 "Hand a task to another coding agent, which works on its own copy of the open project while you go on. "
                 "It sees nothing of this conversation: say in `task` all it needs to know, and what done looks like. "
                 "Available: " + ", ".join(f"{a.name} ({a.title})" for a in listed) + ".",
-                {"type": "object", "properties": {"agent": {"type": "string", "enum": [a.name for a in listed]},
-                                                  "task": {"type": "string"}}, "required": ["agent", "task"]},
-                lambda agent, task: self.ask("start", agent=agent, task=task), risk="execute"))
+                {"type": "object", "properties": {"agent": {"type": "string", "enum": [a.name for a in listed]}, **title,
+                                                  "task": {"type": "string"}}, "required": ["agent", "title", "task"]},
+                lambda agent, task, title="": self.ask("start", agent=agent, task=task, title=title), risk="execute"))
         if with_project and self.leads:
             known = leads.names(self.session.root)
             out.insert(1, Tool(
@@ -322,9 +323,9 @@ class Team:
                 "you the outcome. It sees nothing of this conversation: say in `task` all it needs to know. A lead is named for what it "
                 "looks after, such as backend or docs, and remembers the project from one time to the next."
                 + (f" Those who know this project: {', '.join(known)}." if known else ""),
-                {"type": "object", "properties": {"lead": {"type": "string", "description": "its name; a new one makes a new lead"},
-                                                  "task": {"type": "string"}}, "required": ["lead", "task"]},
-                lambda lead, task: self.ask("assign", lead=lead, task=task), risk="execute"))
+                {"type": "object", "properties": {"lead": {"type": "string", "description": "its name; a new one makes a new lead"}, **title,
+                                                  "task": {"type": "string"}}, "required": ["lead", "title", "task"]},
+                lambda lead, task, title="": self.ask("assign", lead=lead, task=task, title=title), risk="execute"))
             if known:
                 out.append(self.memory_tool())
         return out
