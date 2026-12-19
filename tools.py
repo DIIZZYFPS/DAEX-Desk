@@ -52,15 +52,18 @@ class Closed:
     where keys and sign-ins are kept, and caches, which are only passed over when searching."""
     private: tuple[Path, ...] = ()
     caches: tuple[Path, ...] = ()
+    root: Path = Path()
+    guard: Callable[[str], bool] | None = None  # says which other files, by their path from the root, are closed
 
     @classmethod
-    def under(cls, root: Path) -> "Closed":
+    def under(cls, root: Path, guard: Callable[[str], bool] | None = None) -> "Closed":
         def inside(places) -> tuple[Path, ...]:
             return tuple(r for p in places if (r := p.resolve()) != root and r.is_relative_to(root))
-        return cls(inside(private_places()), inside([*(Path.home() / c for c in CACHES), Path.home() / "Library/Caches"]))
+        return cls(inside(private_places()), inside([*(Path.home() / c for c in CACHES), Path.home() / "Library/Caches"]), root, guard)
 
     def holds(self, target: Path) -> bool:
-        return any(target.is_relative_to(p) for p in self.private)
+        return any(target.is_relative_to(p) for p in self.private) or bool(
+            self.guard and target.is_relative_to(self.root) and self.guard(target.relative_to(self.root).as_posix()))
 
     def passes(self, folder: Path) -> bool:
         return folder in self.caches or self.holds(folder)
@@ -102,10 +105,11 @@ def _is_binary(path: Path) -> bool:
         return b"\0" in file.read(1024)
 
 
-def read_file_tool(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS) -> Tool:
+def read_file_tool(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS,
+                   guard: Callable[[str], bool] | None = None) -> Tool:
     """`page` may be a function, for a page that follows the budget (harness.page_chars)."""
     root = root.resolve()
-    closed = Closed.under(root)
+    closed = Closed.under(root, guard)
     page_size = page if callable(page) else (lambda: page)
 
     def read_file(path: str, offset: int = 0) -> str:
@@ -141,9 +145,9 @@ def read_file_tool(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS) 
     )
 
 
-def list_dir_tool(root: Path) -> Tool:
+def list_dir_tool(root: Path, guard: Callable[[str], bool] | None = None) -> Tool:
     root = root.resolve()
-    closed = Closed.under(root)
+    closed = Closed.under(root, guard)
 
     def list_dir(path: str = ".", depth: int = 1, offset: int = 0) -> str:
         start = _open(root, closed, path)
@@ -200,9 +204,9 @@ def list_dir_tool(root: Path) -> Tool:
     )
 
 
-def find_files_tool(root: Path) -> Tool:
+def find_files_tool(root: Path, guard: Callable[[str], bool] | None = None) -> Tool:
     root = root.resolve()
-    closed = Closed.under(root)
+    closed = Closed.under(root, guard)
 
     def find_files(pattern: str, path: str = ".", offset: int = 0) -> str:
         start = _open(root, closed, path)
@@ -236,9 +240,9 @@ def find_files_tool(root: Path) -> Tool:
     )
 
 
-def search_tool(root: Path) -> Tool:
+def search_tool(root: Path, guard: Callable[[str], bool] | None = None) -> Tool:
     root = root.resolve()
-    closed = Closed.under(root)
+    closed = Closed.under(root, guard)
 
     def search(
         pattern: str,
@@ -293,9 +297,10 @@ def search_tool(root: Path) -> Tool:
     )
 
 
-def read_only_tools(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS) -> list[Tool]:
-    """Everything the agent may use without asking: nothing here changes the disk."""
-    return [read_file_tool(root, page), list_dir_tool(root), find_files_tool(root), search_tool(root)]
+def read_only_tools(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS,
+                    guard: Callable[[str], bool] | None = None) -> list[Tool]:
+    """Everything the agent may use without asking: nothing here changes the disk. `guard` closes more files to it."""
+    return [read_file_tool(root, page, guard), list_dir_tool(root, guard), find_files_tool(root, guard), search_tool(root, guard)]
 
 
 def run_command_tool(root: Path, approve: Callable[[str], bool] | None = ask_user,
@@ -377,10 +382,11 @@ def edit_file_tool(root: Path) -> Tool:
 HANDS = ("read", "write", "run")  # what the agent may be given: see agent_tools
 
 
-def agent_tools(root: Path, hands: set[str], page: int | Callable[[], int] = READ_PAGE_CHARS, box=None) -> list[Tool]:
+def agent_tools(root: Path, hands: set[str], page: int | Callable[[], int] = READ_PAGE_CHARS, box=None,
+                guard: Callable[[str], bool] | None = None) -> list[Tool]:
     """The agent's tools for the hands the user gave it: reading always, then writing files
     and running commands, both gated."""
-    tools = read_only_tools(root, page)
+    tools = read_only_tools(root, page, guard)
     if "write" in hands:
         tools += [write_file_tool(root), edit_file_tool(root)]
     if "run" in hands:

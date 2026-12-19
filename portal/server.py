@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import signal
+import sys
 import time
 from datetime import date, timedelta
 from http import HTTPStatus
@@ -37,7 +38,8 @@ import memory_store
 import projects
 import worktree
 
-from .auth import Caller, Gate, Refused, tailnet_addresses
+from . import places
+from .auth import DISCORD, Caller, Gate, Refused, tailnet_addresses
 from .config import DEFAULT_PORT, REPO, Device, Settings, load_devices, local_token, save_devices, state_dir
 from .log import Log
 from .model import ModelProxy, describe
@@ -47,6 +49,7 @@ from .team import Team, name_of, title as team_title
 
 log = logging.getLogger("portal")
 HELLO_TIMEOUT = 10.0
+PLACE_CHANGED = "what this place may do changed"
 TITLE = 80  # characters of a name given to a session
 WATCH_EVERY = 5.0  # how often pairing requests are checked against the device records
 REST_AFTER = 60.0  # how long nobody follows a session before its agent ends
@@ -58,6 +61,11 @@ NEEDS = {events.MESSAGE_USER: "chat", events.SESSION_NEW: "chat", events.TURN_CO
          # another agent acts under its own settings, which may ask nobody
          events.WORKER_START: "approve", events.WORKER_LAND: "approve", events.BUDGET_SET: "approve",
          events.TEAM_SAY: "chat"}  # and approve to speak to a worker (team.client_say)
+
+
+# A gated session (places.py) only answers: whoever follows it, from wherever.
+NOT_GATED = {events.PROJECT_OPEN, events.MODE_SET, events.WORKER_START, events.WORKER_LAND, events.BUDGET_SET,
+             events.TEAM_OPEN, events.TEAM_SAY}
 
 
 def notice(kind: str, data: dict, stream: str = "session:none") -> dict:
@@ -107,11 +115,11 @@ class Portal:
         if url.path == "/v1/model":
             return await self.model_info(connection, request, caller)
         if url.path == "/v1/usage":
-            if caller.who != "local":
+            if caller.who not in ("local", DISCORD):
                 return _json(connection, HTTPStatus.FORBIDDEN, {"error": "only this machine"})
             return _json(connection, HTTPStatus.OK, self.usage((parse_qs(url.query).get("session") or [""])[0]))
         if url.path == "/v1/devices":
-            if caller.who != "local":
+            if caller.who not in ("local", DISCORD):
                 return _json(connection, HTTPStatus.FORBIDDEN, {"error": "only this machine"})
             return _json(connection, HTTPStatus.OK, {
                 "pending": [k.data() for k in self.pairing.pending()],
@@ -164,6 +172,14 @@ class Portal:
             if _differs(session.settings, settings):
                 log.info("%s: the settings changed; its agent restarts", session.row.id)
                 await session.restart(settings)
+            elif session.row.place and session.gate != places.gate(daexconfig.load(), session.row.place):
+                log.info("%s: what its place may do changed; its agent restarts", session.row.id)
+                await session.restart(settings)
+        cfg = daexconfig.load()
+        for connection in self.connections():
+            if connection.place and connection.access != places.access(cfg, connection.place):
+                connection.closing = PLACE_CHANGED
+                connection.put(None)
 
     async def watch_config(self) -> None:
         while True:
@@ -185,7 +201,7 @@ class Portal:
 
     def decide_device(self, connection: Connection, data: dict) -> dict | None:
         """This machine lets a device in, or turns it away. A refusal to send back, or None."""
-        if connection.who != "local":
+        if not manages(connection):
             return refusal("protocol", "only this machine may let devices connect")
         node, decision = str(data.get("node") or ""), data.get("decision")
         if decision not in ("allow", "deny") or not node:
@@ -194,7 +210,7 @@ class Portal:
             if self.pairing.deny(node) is None:
                 return refusal("conflict", f"{node} is not asking to connect")
             log.info("%s turned away", node)
-            self.tell_local(events.DEVICE_DECISION, {"node": node, "decision": "denied", "by": "local"})
+            self.tell_local(events.DEVICE_DECISION, {"node": node, "decision": "denied", "by": connection.who})
             return None
         knock = self.pairing.take(node)
         if knock is None:
@@ -207,7 +223,7 @@ class Portal:
         save_devices(devices)
         log.info("%s may now connect: %s", knock.node, ", ".join(may))
         self.tell_local(events.DEVICE_DECISION,
-                        {"node": knock.node, "decision": "allowed", "by": "local", "may": may})
+                        {"node": knock.node, "decision": "allowed", "by": connection.who, "may": may})
         return None
 
     def connections(self) -> list[Connection]:
@@ -216,7 +232,7 @@ class Portal:
     def set_device(self, connection: Connection, data: dict) -> dict | None:
         """Change what a paired device may do, or remove it: at once, also where it is connected now.
         A refusal to send back, or None."""
-        if connection.who != "local":
+        if not manages(connection):
             return refusal("protocol", "only this machine may change what devices may do")
         name, may = str(data.get("name") or ""), data.get("may")
         devices = load_devices()
@@ -244,7 +260,7 @@ class Portal:
 
     def rename(self, connection: Connection, data: dict) -> dict | None:
         wanted, title = str(data.get("session") or ""), " ".join(str(data.get("title") or "").split())[:TITLE]
-        if connection.who != "local":
+        if not manages(connection):
             return refusal("protocol", "only this machine may rename a session")
         if not title:
             return refusal("protocol", "session.rename needs a title")
@@ -319,8 +335,8 @@ class Portal:
                 log.info("%s: its work had not landed, so %s stays", session_id, kept)
         Path(row.memory).unlink(missing_ok=True)  # after its agent, which may write it last
         others = {r.conversation for r in self.log.sessions()}
-        await asyncio.to_thread(memory_store.erase, state_dir() / "memory.db", row.id,
-                                row.conversation, others)
+        for store in places.stores(row.place) if row.place else [state_dir() / "memory.db"]:
+            await asyncio.to_thread(memory_store.erase, store, row.id, row.conversation, others)
         log.info("%s deleted", session_id)
 
     def listing(self) -> list[dict]:
@@ -331,7 +347,7 @@ class Portal:
             live = self.sessions.get(row.id)
             out.append({"session": row.id, "conversation": row.conversation, "surface": row.surface,
                         "root": row.root, "active": row.active, "title": row.title, "mode": row.mode,
-                        "project": _project_name(row.root, listed),
+                        "project": _project_name(row.root, listed), "place": row.place,
                         "agent": row.agent, "parent": row.parent, "role": row.role, "branch": row.branch,
                         "name": name_of(row) if row.agent else "icarus",
                         "running": bool(live and live.running),
@@ -387,6 +403,12 @@ class Portal:
         hello = first["data"]
         surface = str(hello.get("surface", "text"))
         connection = Connection(events.new_id("k"), caller.who, caller.may, surface)
+        if caller.who == DISCORD:
+            connection.place = str(hello["place"])
+            connection.access = places.access(daexconfig.load(), connection.place)
+            if connection.access.gated:
+                connection.may = {"chat", "read"}
+        gated = bool(session.row.place)  # nothing of the user's is said of it
         since = hello.get("since")
         info = session.info
         last = self.log.last(session.stream)
@@ -395,7 +417,7 @@ class Portal:
             "session": session.row.id, "conversation": session.row.conversation,
             "surface": session.row.surface, "root": session.row.root or None,
             "project": _project_name(session.row.root, listed),
-            "projects": [{"name": p.name, "root": p.root} for p in listed],
+            "projects": [] if gated else [{"name": p.name, "root": p.root} for p in listed],
             "restored": int(info.get("restored", 0)), "endpoint": str(info.get("endpoint") or ""),
             **({"model": info["model"]} if isinstance(info.get("model"), dict) else {}),
             "budget": int(info.get("budget") or session.settings.budget),
@@ -404,7 +426,7 @@ class Portal:
             "turns": sorted(session.pending),
             **({"agent": info["agent"]} if isinstance(info.get("agent"), dict) else {}),
             **({"parent": session.row.parent, "branch": session.row.branch} if session.row.agent else {}),
-            "agents": [{"name": a.name, "title": a.title, "installed": a.installed} for a in agents.load()],
+            "agents": [] if gated else [{"name": a.name, "title": a.title, "installed": a.installed} for a in agents.load()],
             "connection": connection.id, "last": last}, session.stream))
         session.attach(connection, since if isinstance(since, int) else None)
         if caller.who == "local":  # devices still waiting for an answer
@@ -450,6 +472,12 @@ class Portal:
         if event["type"] == events.HELLO:
             return connection.put(refusal("protocol", "this connection has already said hello",
                                           session.stream))
+        if connection.place and connection.access != places.access(daexconfig.load(), connection.place):
+            connection.closing = PLACE_CHANGED  # it connects again, under the new rules
+            return connection.put(None)
+        if event["type"] in NOT_GATED and session.row.place:
+            return connection.put(refusal("protocol", "this conversation belongs to a chat server: it can only be asked things",
+                                          session.stream))
         need = NEEDS.get(event["type"])
         if need and need not in connection.may:
             return connection.put(refusal("protocol", f"{connection.who} may not {need}",
@@ -463,7 +491,7 @@ class Portal:
             return connection.put(refused) if refused else None
         if event["type"] == events.SESSION_DELETE:
             wanted = str(event["data"].get("session") or "")
-            if connection.who != "local":
+            if not manages(connection):
                 return connection.put(refusal("protocol", "only this machine may delete a session", session.stream))
             if self.log.session(wanted) is None:
                 return connection.put(refusal("conflict", f"no session {wanted}", session.stream))
@@ -506,6 +534,18 @@ class Portal:
         settings = self.settings()
 
         row, open_root = None, None
+        if (caller.who == DISCORD) != bool(hello.get("place")):
+            raise ValueError("a place is named by the program that speaks for a chat platform, and by no other")
+        if hello.get("place"):
+            place = str(hello["place"])
+            rules = places.access(daexconfig.load(), place)
+            if rules.level == "off":
+                raise ValueError("nobody is answered in this place: daex portal discord says which are")
+            if rules.gated:
+                # Its own session and no other, whatever else the hello asks for.
+                row = self.log.at(place) or new_row(self.log, surface, places.root(rules), adopt=False, place=place, mode="read",
+                                                    title=" ".join(str(hello.get("title") or place).split())[:TITLE])
+                hello = {}
         if hello.get("root"):
             # This machine names a folder: it becomes a project, opened in the conversation.
             if not local:
@@ -516,7 +556,9 @@ class Portal:
             open_root = (projects.find(str(folder)) or projects.add(folder)).root
         if hello.get("new") and "chat" not in caller.may:
             raise ValueError(f"{caller.who} may not start a session")
-        if hello.get("session"):
+        if row is not None:
+            pass
+        elif hello.get("session"):
             row = self.log.session(str(hello["session"]))
             if row is None:
                 raise LookupError(f"no session {hello['session']}")
@@ -548,6 +590,11 @@ class Portal:
     async def close(self) -> None:
         await asyncio.gather(*(s.stop() for s in self.sessions.values()), return_exceptions=True)
         self.log.close()
+
+
+def manages(connection: Connection) -> bool:
+    """This machine, or its owner from a place with full access."""
+    return connection.who == "local" or (connection.who == DISCORD and "manage" in connection.may)
 
 
 def _project_name(root: str, listed: list) -> str | None:
@@ -602,8 +649,40 @@ def _json(connection: ServerConnection, status: HTTPStatus, body: dict):
     return response
 
 
+async def keep_bot() -> None:
+    """Run the Discord bot where no systemd unit does: it starts and ends with the Portal all the same."""
+    from . import discord_bot, discord_setup
+    proc, wait = None, 5
+    try:
+        while True:
+            if discord_setup.unit_path().exists() or not daexconfig.load()["discord"]["token"]:
+                await asyncio.sleep(CONFIG_EVERY)
+                continue
+            began, seen = time.monotonic(), _config_mtime()
+            with open(state_dir() / "discord.log", "a") as out:  # the bot keeps its own copy
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "portal", "discord", "run", "--parent", str(os.getpid()), cwd=REPO,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            ended = asyncio.create_task(proc.wait())
+            while not ended.done():
+                await asyncio.wait({ended}, timeout=CONFIG_EVERY)
+                if discord_setup.unit_path().exists() and proc.returncode is None:  # set up meanwhile: two would both answer
+                    proc.terminate()
+            log.info("the Discord bot ended with %s", ended.result())
+            wait = 5 if time.monotonic() - began > 300 else min(wait * 2, 300)
+            if ended.result() == discord_bot.GIVE_UP:  # until something is changed
+                while _config_mtime() == seen:
+                    await asyncio.sleep(CONFIG_EVERY)
+            else:
+                await asyncio.sleep(wait)
+    finally:
+        if proc and proc.returncode is None:
+            proc.terminate()
+
+
 async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | None = None,
-              ready=None, handle_signals: bool = True, gate=None, model_port: int | None = None) -> None:
+              ready=None, handle_signals: bool = True, gate=None, model_port: int | None = None,
+              with_bot: bool = False) -> None:
     """Serve until SIGTERM or SIGINT. Listens on localhost and the Tailscale addresses only.
 
     `ready(port, stop)` is called once listening; calling `stop()` from any thread ends it.
@@ -638,7 +717,10 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
         log.info("lending the model on port %s", portal.model_port)
         if ready:
             ready(bound[0], stop)
+        bot = asyncio.create_task(keep_bot()) if with_bot else None
         await done
+        if bot:
+            bot.cancel()
         lent.close()
     watcher.cancel()
     config_watcher.cancel()

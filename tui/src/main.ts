@@ -348,7 +348,7 @@ const app = createApp(
 if (cfg) {
   app.recall(remembered)
   const c = cfg
-  if (arg("--continue")) listSessions(true).then((s) => startAgent(c, s.find((x) => !x.agent)?.id ?? null), () => startAgent(c))
+  if (arg("--continue")) listSessions(true).then((s) => startAgent(c, s.find((x) => !x.agent && !x.discord)?.id ?? null), () => startAgent(c))
   else startAgent(c)
 }
 

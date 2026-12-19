@@ -23,6 +23,7 @@ import daexconfig
 import events
 import projects
 
+from . import places
 from .config import REPO, Settings, approvals_file, state_dir
 from .log import Log, SessionRow, title_of
 
@@ -40,10 +41,17 @@ class Connection:
     may: set[str]
     surface: str
     channel: str = ""  # the project whose channel it follows too (team.open)
+    place: str = ""  # where on a chat platform it speaks for (places.py)
+    access: "places.Access | None" = None  # what that place got when it connected
     closing: str = ""  # why the Portal closes it, once what is queued has been sent
     outbox: "asyncio.Queue[dict | None]" = field(default_factory=asyncio.Queue)
 
-    def put(self, event: dict) -> None:
+    def put(self, event: "dict | None") -> None:
+        # ADR-0003 section 10. A gated place only ever follows its own session; this holds even if
+        # something else is sent its way.
+        if event and self.access and self.access.gated and event["scope"]["visibility"] != "public" \
+                and event["type"] not in (events.HELLO, events.ERROR):
+            return
         self.outbox.put_nowait(event)
 
 
@@ -56,6 +64,7 @@ class Session:
         self.stream = f"session:{row.id}"
         self.connections: dict[str, Connection] = {}
         self.pending: set[int] = set()  # turns taken and not yet ended
+        self.gate = places.gate(daexconfig.load(), row.place) if row.place else None  # the rules it runs under
         self.info: dict = {}  # the worker's own hello
         self.doing = ""  # the latest step of the running turn, for the list of sessions
         self.deleted = False  # nothing is logged or started for it any more
@@ -122,6 +131,15 @@ class Session:
 
     def _command(self) -> list[str]:
         row, s = self.row, self.settings
+        if row.place:  # nothing of the user's: no team, no projects but the one it was given, a store of its own
+            self.gate = places.gate(daexconfig.load(), row.place)
+            root = places.root(self.gate)
+            if root != row.root:
+                row.root = root
+                self.log.set_root(row.id, root)
+            return [str(REPO / "agent_stdio.py"), "--public", *(["--root", root] if root else []), *(["--web"] if self.gate.web else []),
+                    "--budget", str(s.budget), "--max-turns", str(s.max_turns), "--memory", row.memory,
+                    "--store", str(places.store(row.place, self.gate)), "--hands", "read"]
         if self.lead:
             return [str(REPO / "agent_stdio.py"), "--lead", row.name, "--root", row.root, "--memory", row.memory, "--team", *self._talk(),
                     "--budget", str(s.lead_budget), "--max-turns", str(s.worker_turns), "--store", str(state_dir() / "memory.db")]
@@ -314,8 +332,9 @@ class Session:
             return self.broadcast({**self._envelope(event), "id": 0})
         if kind == events.SESSION_RESET:
             self.row.conversation = data.get("conversation", self.row.conversation)
-            self.row.title = ""
-            self.log.set_title(self.row.id, "")
+            if not self.row.place:  # that one is called after its channel
+                self.row.title = ""
+                self.log.set_title(self.row.id, "")
         if kind == events.SESSION_MODE:  # a worker started again goes on in it
             self.row.mode = data["mode"]
             self.log.set_mode(self.row.id, self.row.mode)
@@ -367,7 +386,7 @@ class Session:
 
     def _envelope(self, event: dict) -> dict:
         return {**event, "stream": self.stream,
-                "scope": {"conversation": self.row.conversation, "visibility": "private"}}
+                "scope": {"conversation": self.row.conversation, "visibility": "public" if self.row.place else "private"}}
 
     def broadcast(self, event: dict) -> None:
         for connection in list(self.connections.values()):

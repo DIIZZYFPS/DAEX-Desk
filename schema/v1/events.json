@@ -969,7 +969,8 @@
           "enum": [
             "text",
             "voice",
-            "mobile"
+            "mobile",
+            "discord"
           ]
         },
         "caps": {
@@ -1033,6 +1034,14 @@
               }
             }
           }
+        },
+        "place": {
+          "type": "string",
+          "description": "where on a chat platform it speaks for (portal/places.py); only from the program that speaks for the platform. The config says what the place gets, and one that may only read gets its own session whatever else is asked"
+        },
+        "title": {
+          "type": "string",
+          "description": "with place: what to call that session"
         },
         "new": {
           "type": "boolean",

@@ -24,6 +24,7 @@ Everything reads its settings here: the Portal and the agents it runs, the `daex
       "workers": {"max": 3},                       how many work at once; 0: no limit
       "web":    {"search": "tavily", "key": "secret:tavily"},   looking things up (web.py)
       "portal": {"port": 8795, "lendModel": "local", "localOnly": false},
+      "discord": {"token": "secret:discord", "owner": "…", "dm": "full", "servers": {...}},   docs/discord.md
       "tui":    {"look": {...}}
     }
 
@@ -56,6 +57,7 @@ WEB = ("tavily", "searxng", "off")
 LEND = ("local", "any", "off")
 COMPACTION = ("extractive", "summary")
 SANDBOX = ("auto", "off", "require")  # sandbox.py
+ACCESS = ("off", "read", "full")  # what a place on a chat platform gets (portal/places.py)
 ANTHROPIC_URL = "https://api.anthropic.com"
 CHATGPT_URL = "https://api.openai.com/v1"
 
@@ -72,6 +74,7 @@ DEFAULTS: dict = {
                 "talk": True, "messages": 20, "wait": 50, "sandbox": "auto", "budget": "", "leads": True},
     "web": {"search": "tavily", "key": "secret:tavily", "url": ""},
     "portal": {"port": 8795, "lendModel": "local", "localOnly": False},
+    "discord": {"token": "", "owner": "", "dm": "off", "servers": {}},
     "tui": {"look": {}},
 }
 
@@ -268,7 +271,47 @@ def validate(cfg: dict) -> list[str]:
         problems.append(f"portal.lendModel must be one of {', '.join(LEND)}")
     if not isinstance(portal.get("port"), int) or not 0 < portal["port"] < 65535:
         problems.append("portal.port must be a port number")
-    return problems
+    return problems + _discord_problems(cfg.get("discord"))
+
+
+def _discord_problems(discord) -> list[str]:
+    """Ids are text: as numbers they are too large for some JSON readers, which would change them."""
+    if not isinstance(discord, dict):
+        return ["discord must be an object"]
+    out = []
+
+    def is_id(value) -> bool:
+        return isinstance(value, str) and value.isascii() and value.isdigit()
+
+    if not isinstance(discord.get("token"), str):
+        out.append("discord.token must be secret:NAME or env:VAR")
+    if discord.get("owner") != "" and not is_id(discord.get("owner")):
+        out.append('discord.owner must be your user id, in quotes: "123456789012345678"')
+    if discord.get("dm") not in ACCESS:
+        out.append(f"discord.dm must be one of {', '.join(ACCESS)}")
+    servers = discord.get("servers")
+    if not isinstance(servers, dict):
+        return [*out, "discord.servers must be an object of servers by id"]
+    for sid, server in servers.items():
+        if not is_id(sid) or not isinstance(server, dict) or not isinstance(server.get("channels", {}), dict):
+            out.append(f"discord server {sid} must be an id, with an object that has channels")
+            continue
+        for cid, rules in [("", server), *server.get("channels", {}).items()]:
+            where = f"discord server {sid}" + (f", channel {cid}" if cid else "")
+            if not isinstance(rules, dict) or (cid and cid != "*" and not is_id(cid)):
+                out.append(f"{where}: a channel is an id (or *), with an object of rules")
+                continue
+            for key, known in (("access", ACCESS), ("respond", ("mention", "all")), ("memory", ("server", "channel"))):
+                if key in rules and rules[key] not in known:
+                    out.append(f"{where}: {key} must be one of {', '.join(known)}")
+            if "web" in rules and not isinstance(rules["web"], bool):
+                out.append(f"{where}: web must be true or false")
+            if "project" in rules and not isinstance(rules["project"], str):
+                out.append(f"{where}: project must be a project's name")
+            for key in ("users", "roles"):
+                if key in rules and not (isinstance(rules[key], list) and all(map(is_id, rules[key]))):
+                    out.append(f"{where}: {key} must be a list of ids, each in quotes")
+    return out
 
 
 # ---- writing ----
@@ -411,4 +454,7 @@ def shown(cfg: dict) -> dict:
     for p in [*(out.get("providers") or {}).values(), out.get("web")]:
         if isinstance(p, dict) and p.get("key") and not is_reference(p["key"]):
             p["key"] = "••••" + str(p["key"])[-4:]
+    discord = out.get("discord")
+    if isinstance(discord, dict) and not is_reference(discord.get("token")):
+        discord["token"] = "••••" + str(discord["token"])[-4:]
     return out

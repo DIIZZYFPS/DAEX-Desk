@@ -11,6 +11,7 @@
     python -m portal projects remove NAME
     python -m portal token                        # where the local token is kept
     python -m portal approvals [--limit N]        # who approved what, and the policy file
+    python -m portal discord                      # the Discord bot: set it up, say where it answers
     python -m portal unit                         # a systemd user unit for this checkout
 """
 
@@ -50,6 +51,9 @@ WantedBy=default.target
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["discord"]:
+        from . import discord_setup
+        return discord_setup.main(sys.argv[2:])
     parser = argparse.ArgumentParser(prog="python -m portal", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -83,6 +87,7 @@ def main() -> int:
     sub.add_parser("token")
     approvals = sub.add_parser("approvals")
     approvals.add_argument("--limit", type=int, default=30)
+    sub.add_parser("discord", help="the Discord bot: set it up, say where it answers")
     sub.add_parser("unit")
     args = parser.parse_args()
 
@@ -93,7 +98,8 @@ def main() -> int:
         logging.getLogger("websockets.server").setLevel(logging.WARNING)
         portal_cfg = daexconfig.load()["portal"]
         local_only = bool(portal_cfg.get("localOnly")) if args.local_only is None else args.local_only
-        asyncio.run(server.run(args.port or configured_port(), local_only, model_port=args.model_port))
+        port = args.port or configured_port()
+        asyncio.run(server.run(port, local_only, model_port=args.model_port, with_bot=port == configured_port()))
         return 0
     if args.cmd == "status":
         return status_(args.port or configured_port())

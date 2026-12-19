@@ -17,6 +17,7 @@ daex doctor [--fix] [--live] [--tests]   # what is wrong, how to fix it; --tests
 daex config ...                # the config, its providers and keys (below)
 daex status | restart          # the Portal
 daex portal ...                # the Portal's own commands (python -m portal ...)
+daex portal discord            # the Discord bot: set it up, say where it answers (docs/discord.md)
 ```
 
 **`daex update`** brings the checkout up to its upstream branch when that is safe, and runs it:

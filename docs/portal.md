@@ -245,6 +245,16 @@ connection stops the generation. The desktop's model has one slot: a phone's req
 for the agent's turn and takes over its cache, which the agent then recomputes. A refused
 device gets the same 401/403 JSON as the stream, and an unknown one becomes a pairing request.
 
+## Places on a chat platform
+
+The Discord bot ([discord.md](discord.md)) is a client like any other, on this machine. It sends
+`X-Daex-Client: discord` with the local token, and names in its `hello` the `place` it speaks for
+(`discord:dm:USER`, `discord:server:SERVER:CHANNEL[:THREAD]`). The config says what a place gets, and
+the Portal holds to it whatever else the client asks for: a place that may only read is given a session of
+its own (`place` in `/v1/sessions`), whose events are the only ones marked `"visibility": "public"`. That
+session refuses everything but questions, stops and `session.new`, from every client. When a place's
+rules change, its connections are closed ("what this place may do changed") and it connects again.
+
 ## Dropped connections
 
 The agent keeps working while the phone is away, and every event is logged on the desktop.

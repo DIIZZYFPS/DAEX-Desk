@@ -128,7 +128,7 @@ def diff(path: str, old: str, new: str) -> str:
     return text if len(text) <= DETAIL_CHARS else text[:DETAIL_CHARS] + "\n… (diff cut here)"
 
 
-def _sensitive_path(path: str) -> bool:
+def sensitive_path(path: str) -> bool:
     return any(fnmatch.fnmatch(path.lower(), p) for p in SENSITIVE_PATHS)
 
 
@@ -180,7 +180,7 @@ def describe(tool: str, args: dict, root: Path) -> Request:
         detail = (diff(rel, old, old.replace(before, after, 1))
                   if old is not None and before and old.count(before) == 1
                   else f"replace\n{before}\nwith\n{after}")
-    return Request(tool, rel, summary, detail, "sensitive" if _sensitive_path(rel) else "write")
+    return Request(tool, rel, summary, detail, "sensitive" if sensitive_path(rel) else "write")
 
 
 def _unwrapped(command: str) -> str:
@@ -217,7 +217,7 @@ def describe_agent(call: dict, root: Path) -> Request | None:
         else:
             rels.append(path)
             inside = False
-    plain = inside and not any(_sensitive_path(r) for r in rels)
+    plain = inside and not any(sensitive_path(r) for r in rels)
     if kind in ("read", "search") and plain:
         return None
     if kind in ("edit", "delete", "move") and paths:
@@ -329,10 +329,10 @@ def _reasons(request: Request, root: str):
         if pattern.search(command):
             yield kind, why
     base = Path(root).resolve()
-    secret = any(_sensitive_path(w) for w in re.split(r"[\s=:;|&<>()'\",]+", command))
+    secret = any(sensitive_path(w) for w in re.split(r"[\s=:;|&<>()'\",]+", command))
     outside = variable = False
     for word in re.split(r"[\s=:;|&<>()'\",]+", re.sub(r"https?://[^\s'\"]+", "", command)):
-        if _sensitive_path(word) or word.rstrip("/").endswith(".git"):
+        if sensitive_path(word) or word.rstrip("/").endswith(".git"):
             secret = True
         elif word in ("", "/dev/null"):
             continue

@@ -17,6 +17,8 @@ from .config import Device, load_devices
 
 TAILNET = [ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48")]
 WHOIS_TTL = 60.0
+CLIENT_HEADER = "X-Daex-Client"
+DISCORD = "discord"
 
 
 @dataclass
@@ -60,7 +62,11 @@ class Gate:
         kind = kind_of(address)
         if kind == "local":
             if hmac.compare_digest(presented_token(headers, query), self.token):
-                return Caller("local", {"chat", "read", "approve"})
+                # The bot runs on this machine, but speaks for people elsewhere: it says so, and what
+                # it may do then depends on the place they speak in (places.py).
+                if headers.get(CLIENT_HEADER, "").lower() == DISCORD:
+                    return Caller(DISCORD, {"chat", "read", "approve", "manage"})
+                return Caller("local", {"chat", "read", "approve", "manage"})
             raise Refused(401, "a local client must present the Portal's token")
         if kind == "tailnet":
             identity = await self._whois(address)

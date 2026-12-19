@@ -95,9 +95,9 @@ export async function listSessions(start = false): Promise<SessionInfo[]> {
   // one where nothing was asked is not worth listing, unless agents were started from it
   const parents = new Set(sessions.map((s) => s.parent).filter(Boolean))
   return sessions
-    .filter((s) => ((s.surface === TUI_HELLO.surface || s.agent) && s.title) || parents.has(s.session))
+    .filter((s) => ((s.surface === TUI_HELLO.surface || s.surface === "discord" || s.agent) && s.title) || parents.has(s.session))
     .map((s) => ({ id: s.session, title: s.title || "untitled chat", project: s.project ?? null, active: Number(s.active) * 1000, busy: Number(s.busy) > 0, doing: String(s.doing ?? ""), waiting: String(s.waiting ?? ""),
-      ...(s.used && { used: String(s.used), budget: String(s.budget ?? "") }), ...(s.role && { role: String(s.role) }),
+      ...(s.surface === "discord" && { discord: true }), ...(s.used && { used: String(s.used), budget: String(s.budget ?? "") }), ...(s.role && { role: String(s.role) }),
       ...(s.agent && { agent: String(s.agent), parent: String(s.parent ?? ""), name: String(s.name ?? ""), root: String(s.root ?? "") }) }))
 }
 

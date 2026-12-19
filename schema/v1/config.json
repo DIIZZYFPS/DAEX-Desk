@@ -84,9 +84,41 @@
         "localOnly": { "type": "boolean", "description": "do not listen on Tailscale" }
       }
     },
+    "discord": {
+      "type": "object",
+      "description": "the Discord bot (docs/discord.md; daex portal discord sets it up). Ids are text: as numbers they are too large for some JSON readers",
+      "properties": {
+        "token": { "type": "string", "description": "the bot's token: secret:NAME or env:VAR; empty: there is no bot" },
+        "owner": { "type": "string", "pattern": "^[0-9]*$", "description": "your Discord user id: the only one answered in direct messages and in places with full access" },
+        "dm": { "enum": ["off", "read", "full"], "description": "what your direct messages get: full is your own agent, read a closed-off one that only looks things up" },
+        "servers": {
+          "type": "object",
+          "description": "by server id. Rules given for a server hold for its channels unless they say otherwise; a channel that is not listed gets no answers",
+          "additionalProperties": {
+            "allOf": [{ "$ref": "#/$defs/place" }],
+            "properties": {
+              "channels": { "type": "object", "description": "by channel id; * is every channel not listed", "additionalProperties": { "$ref": "#/$defs/place" } }
+            }
+          }
+        }
+      }
+    },
     "tui": { "type": "object" }
   },
   "$defs": {
+    "place": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "what people call it" },
+        "access": { "enum": ["off", "read", "full"], "description": "read (the default): looks things up, with a memory of its own and nothing of yours; full: your own agent, answering only you, where others can read it" },
+        "respond": { "enum": ["mention", "all"], "description": "answer when mentioned or replied to, or every message (needs the Message Content intent)" },
+        "memory": { "enum": ["server", "channel"], "description": "read only: whether notes are shared by the server's channels" },
+        "project": { "type": "string", "description": "read only: the one project people there can ask about; empty: none" },
+        "web": { "type": "boolean", "description": "read only: whether it can search the web" },
+        "users": { "type": "array", "items": { "type": "string", "pattern": "^[0-9]+$" }, "description": "who is answered; with no users and roles, anyone there" },
+        "roles": { "type": "array", "items": { "type": "string", "pattern": "^[0-9]+$" } }
+      }
+    },
     "provider": {
       "type": "object",
       "required": ["kind"],

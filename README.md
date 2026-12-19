@@ -57,6 +57,8 @@ The config (`~/.config/daex/config.json`: providers, which model does what, keys
   desktop's model for their own harness (`portal/model.py`, on the next port). `daex update`
   installs it as a systemd user unit. It applies config changes as they are saved, restarting
   a session's agent between turns. How a client connects: [docs/portal.md](docs/portal.md)
+  On Discord: `daex portal discord` ([docs/discord.md](docs/discord.md)), your own agent in your direct
+  messages, and a read-only one that knows nothing of yours in the server channels you allow.
 - `agent_stdio.py`: one session's agent, run by the Portal; speaks the event protocol on stdin
   and stdout
 - `agents.py`, `acp_worker.py`, `team_mcp.py`, `worktree.py`: other coding agents (Antigravity, OpenCode, Claude

@@ -7,6 +7,7 @@
     daex agent ...               the agents Icarus hands work to: list, add, check, remove
     daex doctor [--fix] [--live] what is wrong, and how to fix it
     daex portal ...              the Portal's own commands (python -m portal ...)
+    daex portal discord          the Discord bot: set it up, say where it answers and what it may do
     daex install                 put `daex` on your PATH (~/.local/bin)
 
 It runs from the checkout it lives in, so a change you make there is what `daex update` applies.
@@ -864,6 +865,9 @@ def update_cmd(args) -> int:
         unit["path"].write_text(unit_text())  # the checkout or python moved
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=30)
         ok("the unit points at this checkout again")
+    from portal import discord_setup
+    if discord_setup.refresh_unit():
+        ok("the Discord bot's unit does too")
     h = health(port)
     if h and h.get("code") == checkout_code() and not args.force and (not unit["installed"] or h.get("pid") == unit["pid"]):
         ok(f"the Portal already runs this code (pid {h.get('pid')}): not restarted")
@@ -944,7 +948,7 @@ def rollback(commit: str, port: int, restarted: bool) -> None:
 
 
 SMOKE_MODULES = ["daexconfig", "providers", "harness", "tools", "gate", "sandbox", "budget", "leads", "projects", "events", "memory_store",
-                 "chatgpt_auth", "agent_stdio", "portal.server", "portal.sessions", "portal.model", "portal.__main__"]
+                 "chatgpt_auth", "agent_stdio", "portal.server", "portal.sessions", "portal.model", "portal.__main__", "portal.places", "portal.discord_bot", "portal.discord_commands", "portal.discord_setup"]
 
 
 def smoke_check() -> str | None:
@@ -1293,6 +1297,7 @@ class Doctor:
                 pass
             if h.get("busy") or h.get("approvals"):
                 self.ok(f"busy: {h.get('busy', 0)} turn(s) answering, {h.get('approvals', 0)} approval(s) waiting")
+        self.discord()
         if not unit["systemd"]:
             self.ok("no systemd here: the Portal runs as a process of its own")
         elif not unit["installed"]:
@@ -1308,6 +1313,18 @@ class Doctor:
         from portal.config import token_file
         if token_file().exists():
             self._private(token_file(), 0o600)
+
+    def discord(self):
+        from portal import discord_setup
+        if not daexconfig.load()["discord"]["token"]:
+            return
+        state = discord_setup.unit_state()
+        if state == "active":
+            self.ok(f"the Discord bot runs with it ({discord_setup.UNIT_NAME})")
+        elif state == "none":
+            self.ok("the Discord bot has no unit: the Portal runs it")
+        else:
+            self.warn(f"the Discord bot's service is {state}", f"journalctl --user -u {discord_setup.UNIT_NAME}; daex portal discord status")
 
     # -- devices --
     def devices(self):

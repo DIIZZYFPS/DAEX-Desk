@@ -19,6 +19,7 @@ export type { Config, Machine, Key, Entry }
 /** a session, whether or not a window is on it: `doing` is its latest step, `waiting` the approval it needs */
 export interface SessionInfo { id: string; title: string; project: string | null; active: number; busy: boolean; doing: string; waiting: string
   agent?: string; parent?: string; name?: string; root?: string; role?: string
+  discord?: boolean // it is held there: --continue does not go back to it
   used?: string; budget?: string } // a chat's: what its agents used, and of which limits. Before those: another agent than Icarus, the session it was started from, what the others call it, and its project
 
 /** the agent as the engine sees it. agent.ts translates the bridge's protocol events (protocol.ts) into these */

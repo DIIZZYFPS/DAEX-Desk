@@ -36,6 +36,7 @@ class SessionRow:
     name: str = ""  # a lead's; the others are called as their copies are
     spent: str = ""  # what it used (budget.py), as JSON; of a chat: what its agents that are gone did
     budget: str = ""  # a chat's: {"limit": ..., "step": ...} as JSON; "": the config's
+    place: str = ""  # a gated session's: where on a chat platform it is (places.py); "": one of the user's own
 
 
 class Log:
@@ -64,7 +65,7 @@ class Log:
                                 (self._first_question(session_id), session_id))
         if "mode" not in have:
             self.db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'ask'")
-        for column in ("agent", "parent", "role", "worktree", "branch", "own_mode", "grants", "name", "spent", "budget"):
+        for column in ("agent", "parent", "role", "worktree", "branch", "own_mode", "grants", "name", "spent", "budget", "place"):
             if column not in have:
                 self.db.execute(f"ALTER TABLE sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         path.chmod(0o600)
@@ -74,11 +75,11 @@ class Log:
 
     # ---- sessions ----
     def add_session(self, row: SessionRow) -> None:
-        self.db.execute("INSERT INTO sessions VALUES (" + ", ".join("?" * 19) + ")",
+        self.db.execute("INSERT INTO sessions VALUES (" + ", ".join("?" * 20) + ")",
                         (row.id, row.conversation, row.surface, row.root, row.memory,
                          row.created, row.active, row.title, row.mode,
                          row.agent, row.parent, row.role, row.worktree, row.branch, row.own_mode, row.grants,
-                         row.name, row.spent, row.budget))
+                         row.name, row.spent, row.budget, row.place))
 
     def remove_session(self, session_id: str) -> None:
         self.db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
@@ -121,10 +122,15 @@ class Log:
 
     def find(self, surface: str, root: str | None = None) -> SessionRow | None:
         """The latest session of this surface kind, for this folder if one is given."""
-        sql, args = "SELECT * FROM sessions WHERE surface = ?", [surface]
+        sql, args = "SELECT * FROM sessions WHERE surface = ? AND place = ''", [surface]
         if root is not None:
             sql, args = sql + " AND root = ?", args + [root]
         found = self.db.execute(sql + " ORDER BY active DESC LIMIT 1", args).fetchone()
+        return SessionRow(*found) if found else None
+
+    def at(self, place: str) -> SessionRow | None:
+        """The gated session of this place."""
+        found = self.db.execute("SELECT * FROM sessions WHERE place = ? ORDER BY active DESC LIMIT 1", (place,)).fetchone()
         return SessionRow(*found) if found else None
 
     def sessions(self) -> list[SessionRow]:
