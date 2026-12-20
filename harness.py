@@ -44,6 +44,7 @@ MIN_TOOL_OUTPUT_CHARS = 1_000
 MIN_PAGE_CHARS = 4_000
 HEAD_SHARE = 2 / 3
 STUB_CHARS = 200
+TRACE_ARG_CHARS = 200  # an argument longer than this (a file's new text) is not kept in a trace
 STUB_AFTER_TURNS = 2  # results this many assistant turns old are shortened to a stub
 # A paged tool (read_file) marks each page with this. Once the model asks for a later page
 # of a file, that file's pages are not stubbed early: a model reading a document needs the
@@ -210,7 +211,8 @@ class Memory:
     model is reading page by page are kept until a trim, since it still needs them. That only edits
     the last few turns, so the server recomputes little of the prompt. The rest of the
     history changes only when a request would pass `high` of the budget; it then
-    shrinks to `low`.
+    shrinks to `low`. Tool work goes first, but for one shortened call per question; then the
+    oldest questions; what the question being answered has found goes last.
 
     At a trim, notes and the summary of earlier turns are pinned in one message at the
     start. `compaction` says how the summary is made of the turns a trim drops: "summary"
@@ -387,32 +389,47 @@ class Memory:
         # The pinned block changes only here: the prompt start changes now anyway.
         self.pin()
         target = self.max_tokens * self.low
+        # What the question being answered has found is not in any answer yet. Without it the model
+        # made the missing part up, so it goes last, and only as far as leaves room to go on.
+        enough = self.max_tokens * (self.low + self.high) / 2
 
-        # Results after the last assistant message have not been read by the model yet.
-        last = max(
-            (i for i, m in enumerate(self.messages) if m["role"] == "assistant"),
-            default=0,
-        )
-        for message in self.messages[:last]:
-            if self.estimate(extra_chars) <= target:
-                break
-            if message["role"] == "tool":
-                _stub(message)
+        def drop_earlier() -> list[list[Message]]:
+            return (self._drop(task, target, extra_chars, "earlier work")
+                    + self._drop(task, enough, extra_chars, "earlier"))
 
-        dropped = self._drop(task, target, extra_chars)
+        now = next((i for i, m in enumerate(self.messages) if m is task), len(self.messages))
+        self._stub_until(target, self.messages[:now], extra_chars)
+        dropped = drop_earlier()
         if self.compaction and not summarized:
             facts = _extract(dropped)
             if facts:
                 self.set_summary("\n".join(filter(None, [self.summary, facts])), keep="end")
                 self.pin()
-                dropped += self._drop(task, target, extra_chars)  # the block grew
+                dropped += drop_earlier()  # the block grew
+
+        # Results after the last assistant message have not been read by the model yet.
+        last = max((i for i, m in enumerate(self.messages) if m["role"] == "assistant"), default=0)
+        self._stub_until(enough, self.messages[:last], extra_chars)
+        dropped += self._drop(task, enough, extra_chars, "work") + self._drop(task, enough, extra_chars, "any")
 
         self._cut_unread(extra_chars)
         self.last_compaction = _describe(dropped, self.compaction and (
             "a summary" if summarized else "notes"), self.archive is not None)
 
-    def _drop(self, task: Message, target: float, extra_chars: int) -> list[list[Message]]:
-        """Drop the oldest groups until the estimate is under `target`; return them."""
+    def _stub_until(self, target: float, messages: list[Message], extra_chars: int) -> None:
+        for message in messages:
+            if self.estimate(extra_chars) <= target:
+                break
+            if message["role"] == "tool":
+                _stub(message)
+
+    def _drop(self, task: Message, target: float, extra_chars: int, what: str) -> list[list[Message]]:
+        """Drop the oldest groups of `what` until the estimate is under `target`; return them.
+
+        "work" is tool work and recalled text: questions and final answers are the compact record
+        of what was found, and outlast it. Each question keeps a trace of its first call (_trace)
+        for as long as it is there itself. "earlier" ("earlier work") stops at the question being
+        answered; "any" does not."""
         # A group is one message, or an assistant message with its tool results.
         groups: list[list[Message]] = []
         for message in self.messages:
@@ -421,17 +438,33 @@ class Memory:
             else:
                 groups.append([message])
         dropped: list[list[Message]] = []
-        # Tool work and recalled text go first: earlier questions and final answers are the
-        # compact record of what was found, so they are dropped only when nothing else is left.
-        for droppable in (lambda g: _is_tool_work(g) or _is_recall(g[0]), lambda g: True):
-            index = 0
-            while index < len(groups) - 1 and self.estimate(extra_chars) > target:
-                first = groups[index][0]
-                if first is task or first is self._memory_message or not droppable(groups[index]):
-                    index += 1
-                    continue
-                dropped.append(groups.pop(index))
-                self.messages = [m for group in groups for m in group]
+        index = 0
+        worked = False  # the question these groups belong to shows a tool call already
+        while index < len(groups) - 1 and self.estimate(extra_chars) > target:
+            group = groups[index]
+            first = group[0]
+            if first is task and what.startswith("earlier"):
+                break
+            if _is_question(first):
+                worked = False
+            keep = first is task or first is self._memory_message
+            if what.endswith("work") and not keep:
+                if _is_tool_work(group):
+                    trace = None if worked else _trace(group)
+                    worked = True
+                    if trace:
+                        if _chars(trace) < _chars(group):
+                            dropped.append(group)
+                            groups[index] = trace
+                            self.messages = [m for g in groups for m in g]
+                        keep = True
+                else:
+                    keep = not _is_recall(first)
+            if keep:
+                index += 1
+                continue
+            dropped.append(groups.pop(index))
+            self.messages = [m for g in groups for m in g]
         return dropped
 
     def _cut_unread(self, extra_chars: int) -> None:
@@ -461,6 +494,33 @@ class Memory:
 
 def _is_tool_work(group: list[Message]) -> bool:
     return group[0]["role"] == "assistant" and bool(group[0].get("tool_calls"))
+
+
+TRACE = "[result removed to save space; run the tool again if you need it]"
+
+
+def _trace(group: list[Message]) -> list[Message]:
+    """What a trim leaves of a question's tool work: its first call, without the result.
+
+    With none of it left the window is a row of "read this file" and "I have read it", and a
+    model goes on in that way: it said it had read files it never opened, and made up what was in
+    them (experiments/context_bench.py; that request sent again, 20 of 20 times, and 0 of 20 with
+    the calls kept). The first call, as the last may be the last page of a file."""
+    call = group[0]["tool_calls"][0]
+    function = call["function"]
+    try:
+        args = json.loads(function.get("arguments") or "{}")
+    except json.JSONDecodeError:
+        args = {}
+    args = {k: v if len(shown := v if isinstance(v, str) else json.dumps(v)) <= TRACE_ARG_CHARS
+            else f"[{len(shown)} characters, removed to save space]"
+            for k, v in args.items()} if isinstance(args, dict) else {}
+    return [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": call["id"], "type": "function",
+             "function": {"name": function["name"], "arguments": json.dumps(args)}}]},
+        {"role": "tool", "tool_call_id": call["id"], "content": TRACE},
+    ]
 
 
 def _is_recall(message: Message) -> bool:

@@ -266,6 +266,106 @@ class AgentMemoryTest(unittest.TestCase):
         self.assertIn("vault/ops", tool_result["content"])
 
 
+class TraceTest(unittest.TestCase):
+    """A trim drops tool work, but never every sign that a question was answered with tools."""
+
+    @staticmethod
+    def question(i: int, *calls: tuple[str, dict, str]) -> list[dict]:
+        out = [{"role": "user", "content": f"Read report {i}. Who found the cause?"}]
+        for n, (name, args, result) in enumerate(calls):
+            out += [{"role": "assistant", "content": "", "reasoning_content": "hm", "_raw": {"anthropic": {}}, "tool_calls": [
+                        {"id": f"c{i}_{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]},
+                    {"role": "tool", "tool_call_id": f"c{i}_{n}", "content": result}]
+        return [*out, {"role": "assistant", "content": f"Person {i} found it."}]
+
+    def trimmed(self, budget: int, *questions: list[dict]) -> Memory:
+        memory = Memory(max_tokens=budget, stub_after=None, compaction="extractive")
+        memory.messages = [m for q in questions for m in q]
+        task = {"role": "user", "content": "Read report 99. Who found the cause?"}
+        memory.messages.append(task)
+        memory.fit(task, 0)
+        self.assertIs(memory.messages[-1], task)
+        self.assertLessEqual(memory.estimate(0), budget * memory.high)
+        self.paired(memory.messages)
+        return memory
+
+    def paired(self, messages: list[dict]) -> None:
+        """Every call has its result right after it, and no result is without its call."""
+        waiting: list[str] = []
+        for m in messages:
+            if m["role"] == "tool":
+                self.assertEqual(m["tool_call_id"], waiting.pop(0))
+            else:
+                self.assertEqual(waiting, [])
+                waiting = [c["id"] for c in m.get("tool_calls") or []]
+        self.assertEqual(waiting, [])
+
+    @staticmethod
+    def pages(i: int) -> list[tuple[str, dict, str]]:
+        return [("read_file", {"path": f"r{i}.md", **({"offset": o} if o else {})}, "x" * 190) for o in (0, 8000, 16000, 24000)]
+
+    def test_each_question_keeps_its_first_call(self):
+        memory = self.trimmed(2_000, *(self.question(i, *self.pages(i)) for i in range(8)))
+        calls = [c["function"] for m in memory.messages for c in m.get("tool_calls") or []]
+        firsts = [c for c in calls if "offset" not in json.loads(c["arguments"])]
+        self.assertEqual([json.loads(c["arguments"])["path"] for c in firsts], [f"r{i}.md" for i in range(8)])
+        self.assertLess(len(calls), 32)
+        self.assertIn(harness.TRACE, [m["content"] for m in memory.messages])
+        self.assertIn("cleared", memory.last_compaction)
+
+    def test_trimming_again_keeps_the_traces(self):
+        memory = self.trimmed(2_000, *(self.question(i, *self.pages(i)) for i in range(8)))
+        for i in range(8, 11):
+            memory.messages += self.question(i, *self.pages(i))
+            task = {"role": "user", "content": "And now?"}
+            memory.messages.append(task)
+            memory.fit(task, 0)
+            self.paired(memory.messages)
+        asked = [m["content"] for m in memory.messages if m["role"] == "user" and m["content"].startswith("Read report")]
+        called = [m for m in memory.messages if m.get("tool_calls")]
+        self.assertGreaterEqual(len(called), len(asked) - 1)  # one more question may be half dropped
+
+    def test_a_long_argument_is_not_kept(self):
+        memory = self.trimmed(1_000, self.question(0, ("write_file", {"path": "a.md", "content": "secret plan " * 500}, "written")))
+        args = json.loads(next(m for m in memory.messages if m.get("tool_calls"))["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(args, {"path": "a.md", "content": "[6000 characters, removed to save space]"})
+
+    def test_traces_go_with_the_oldest_questions_when_room_is_short(self):
+        memory = self.trimmed(700, *(self.question(i, *self.pages(i)) for i in range(20)))
+        left = [m["content"] for m in memory.messages if m["role"] == "user" and m["content"].startswith("Read report")]
+        self.assertLess(len(left), 20)
+        self.assertIn("compacted", memory.last_compaction)
+
+    def test_what_the_open_question_found_outlasts_earlier_questions(self):
+        found = "report.md:55: It was Leila Haddad, and the ticket is OPS-3758."
+        memory = Memory(max_tokens=3_000, compaction="extractive")
+        memory.messages = [m for i in range(30) for m in self.question(i, *self.pages(i))]
+        task, *work, _ = self.question(99, ("search", {"pattern": "ticket"}, found), *self.pages(99))
+        memory.messages += [task, *work]
+        memory.fit(task, 0)
+        self.paired(memory.messages)
+        self.assertLessEqual(memory.estimate(0), 3_000 * memory.high)
+        self.assertIn(found, [m["content"] for m in memory.messages])
+        self.assertIn("compacted", memory.last_compaction)  # earlier questions went instead
+
+    def test_an_open_question_too_big_for_the_budget_is_still_cut(self):
+        memory = Memory(max_tokens=1_000, compaction="extractive")
+        task, *work, _ = self.question(0, *self.pages(0) * 8)
+        memory.messages = [task, *work]
+        memory.fit(task, 0)
+        self.paired(memory.messages)
+        self.assertLessEqual(memory.estimate(0), 1_000 * memory.high)
+
+    def test_a_trace_is_sent_to_every_kind_of_provider(self):
+        import providers
+        memory = self.trimmed(2_000, *(self.question(i, *self.pages(i)) for i in range(8)))
+        _, sent, _ = providers.convert(memory.messages)
+        uses = [b["id"] for m in sent for b in m["content"] if b.get("type") == "tool_use"]
+        results = [b["tool_use_id"] for m in sent for b in m["content"] if b.get("type") == "tool_result"]
+        self.assertEqual(uses, results)
+        self.assertNotIn("no result was kept", json.dumps(sent))
+
+
 class BridgeMemoryTest(unittest.TestCase):
     """agent_stdio.py with --store: the conversation outlives its sessions."""
 
