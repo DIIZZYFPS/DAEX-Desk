@@ -176,8 +176,19 @@ daex config set agent.maxTurns 20
 daex config show                                               # keys shown as references only
 ```
 
-Presets for `provider add`: `anthropic`, `chatgpt`, `openai`, `openrouter`, `groq`, `ollama`,
+Presets for `provider add`: `anthropic`, `chatgpt`, `gemini`, `openai`, `openrouter`, `groq`, `ollama`,
 `llamacpp`, `lmstudio`. Any other name needs `--kind` and `--url`.
+
+### Google Gemini (API key)
+
+```sh
+daex login gemini                      # saves your Gemini API key in secrets.json and adds the `gemini` provider
+daex config use gemini gemini-2.5-pro  # run the main model on it
+daex login gemini --status
+daex logout gemini                     # removes the saved key from secrets.json
+```
+
+Or in the TUI: setup or `/settings` → "thinks with" → Gemini (`GEMINI_API_KEY` in the environment is also detected).
 
 ### A ChatGPT plan (Sign in with ChatGPT)
 

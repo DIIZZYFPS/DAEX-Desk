@@ -75,6 +75,8 @@ export interface SetupHost {
   hasKey?(ref: string): boolean
   /** sign in to a provider that uses accounts (chatgpt): signed in already, or in the browser */
   signIn?(provider: string): Promise<{ ok: boolean; email?: string; models?: string[]; problem?: string }>
+  /** cancel an in-flight browser sign-in so its local callback port is freed immediately */
+  cancelSignIn?(): void
   /** the whole config, setting by setting (settings › config) */
   config?: ConfigHost
   /** the config file changed under the pages: their view of it, read again */
@@ -102,6 +104,8 @@ export const HOSTED: Hosted[] = [
   { name: "chatgpt", label: "ChatGPT plan", kind: "chatgpt", url: "https://api.openai.com/v1", env: "", where: "OpenAI", models: [], signIn: true },
   { name: "openai", label: "OpenAI", kind: "openai", url: "https://api.openai.com/v1", env: "OPENAI_API_KEY", where: "OpenAI", models: [] },
   { name: "openrouter", label: "OpenRouter", kind: "openai", url: "https://openrouter.ai/api/v1", env: "OPENROUTER_API_KEY", where: "OpenRouter and the model's maker", models: [] },
+  { name: "gemini", label: "Gemini", kind: "openai", url: "https://generativelanguage.googleapis.com/v1beta/openai", env: "GEMINI_API_KEY", where: "Google",
+    models: ["gemini-2.5-pro", "gemini-2.5-flash"] },
 ]
 const hosted = (name: string) => HOSTED.find((p) => p.name === name)
 const MOTION = ["still", "drift", "plunge"]
@@ -693,6 +697,7 @@ export class Setup {
     }
     if (k === "Escape") {
       if (s.id === "mind" && this.sub) {
+        if (this.sub.phase === "signin") this.host.cancelSignIn?.()
         this.sub = null
         this.text = null
         this.typedKey = this.pendingKey = null

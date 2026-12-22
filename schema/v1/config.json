@@ -130,9 +130,10 @@
         "headers": { "type": "object", "additionalProperties": { "type": "string" } },
         "sendReasoning": { "type": "boolean", "description": "send reasoning_content back (llama.cpp templates); default: only to servers on this machine or network" }
       },
-      "if": { "properties": { "kind": { "const": "openai" } } },
-      "then": { "required": ["kind", "url"] },
-      "else": { "required": ["kind", "key"] }
+      "allOf": [
+        { "if": { "properties": { "kind": { "const": "openai" } } }, "then": { "required": ["kind", "url"] } },
+        { "if": { "properties": { "kind": { "const": "anthropic" } } }, "then": { "required": ["kind", "key"] } }
+      ]
     },
     "model": {
       "type": "object",
