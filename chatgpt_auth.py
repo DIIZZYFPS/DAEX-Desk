@@ -26,6 +26,7 @@ import html
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 import urllib.error
@@ -33,7 +34,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import daexconfig
@@ -152,9 +153,16 @@ def _b64url(data: bytes) -> str:
 
 
 # ---------- signing in ----------
+class _CallbackServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    block_on_close = False
+
+
 class _Callback(BaseHTTPRequestHandler):
     result: dict = {}
     done = threading.Event()
+    timeout = 5  # never let an idle browser preconnect socket stall shutdown
 
     def do_GET(self):  # noqa: N802
         url = urllib.parse.urlsplit(self.path)
@@ -162,27 +170,31 @@ class _Callback(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
-        ok = "code" in q and "error" not in q
+        already = type(self).done.is_set()
+        ok = already or ("code" in q and "error" not in q)
         page = ("<h2>Signed in.</h2><p>You can close this tab and go back to DAEX.</p>" if ok else
                 f"<h2>Not signed in.</h2><p>{html.escape(q.get('error_description') or q.get('error') or 'no code came back')}</p>")
         body = f"<!doctype html><meta charset=utf-8><title>DAEX</title><body style='font:16px sans-serif;margin:3em'>{page}".encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
-        type(self).result.update(q)
-        type(self).done.set()
+        self.wfile.flush()
+        if not already:
+            type(self).result.update(q)
+            type(self).done.set()
 
     def log_message(self, *args):  # the query holds the code: never logged
         pass
 
 
-def _listen(port: int) -> HTTPServer:
+def _listen(port: int) -> _CallbackServer:
     handler = type("Callback", (_Callback,), {"result": {}, "done": threading.Event()})
     for p in (port, 0):  # the preferred port, else any free one
         try:
-            return HTTPServer(("127.0.0.1", p), handler)
+            return _CallbackServer(("127.0.0.1", p), handler)
         except OSError:
             continue
     raise AuthError("could not listen on 127.0.0.1 for the sign-in's callback")
@@ -276,20 +288,43 @@ def _keep(issuer: str, client_id: str, tokens: dict, claims: dict | None = None)
 
 
 # ---------- staying signed in ----------
+_THREAD_LOCK = threading.Lock()
+
+
 @contextlib.contextmanager
 def _locked():
-    """One refresh at a time across processes: a refresh token is spent when used."""
-    import fcntl
-
+    """One refresh at a time across threads and processes: a refresh token is spent when used."""
     path = auth_file().with_name("chatgpt-auth.lock")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    with _THREAD_LOCK:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\0")
+                os.lseek(fd, 0, os.SEEK_SET)
+                while True:
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    with contextlib.suppress(OSError):
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def token(force: bool = False) -> str:

@@ -1361,6 +1361,49 @@ describe("hosted models", () => {
     expect(h.app.config!.newKey).toBeUndefined()
   })
 
+  test("pressing Esc during ChatGPT sign-in cancels the in-flight login process", () => {
+    let cancelled = 0
+    const h = harness(null, [160, 48], "", {}, [], () => new Promise(() => {}), { cancelSignIn: () => { cancelled++ } })
+    toMind(h)
+    h.key("ArrowDown")
+    h.key("ArrowDown") // ChatGPT plan
+    h.key("Enter")
+    expect(h.text(h.step(0.6))).toContain("Sign in with ChatGPT.")
+    h.key("Escape")
+    expect(cancelled).toBe(1)
+  })
+
+  test("Gemini uses GEMINI_API_KEY or a pasted key and offers Gemini models", async () => {
+    const h = harness(null, [160, 48], "", { GEMINI_API_KEY: true })
+    toMind(h)
+    expect(h.text(h.step(0.6))).toContain("Gemini")
+    expect(h.text(h.step(0.6))).toContain("$GEMINI_API_KEY is set")
+    for (let i = 0; i < 5; i++) h.key("ArrowDown") // Gemini
+    h.key("Enter")
+    const s = h.text(h.step(0.6))
+    expect(s).toContain("Which Gemini model?")
+    expect(s).toContain("gemini-2.5-pro")
+    h.key("Enter") // gemini-2.5-pro
+    h.key("Enter") // hands
+    h.key("Enter") // team
+    h.key("Enter") // limits
+    h.key(" ")
+    h.key("Enter") // work
+    h.key("Enter") // look
+    h.key("Enter") // check
+    for (let i = 0; i < 4; i++) {
+      h.step(0.7)
+      await Bun.sleep(1)
+    }
+    expect(h.app.config).toMatchObject({
+      provider: "gemini",
+      kind: "openai",
+      model: "gemini-2.5-pro",
+      endpoint: "https://generativelanguage.googleapis.com/v1beta/openai",
+      key: "env:GEMINI_API_KEY",
+    })
+  })
+
   test("in settings, going back to a local server drops the hosted key", () => {
     const h = harness({ ...CFG, provider: "anthropic", kind: "anthropic", endpoint: "https://api.anthropic.com", model: "claude-sonnet-5-5", key: "secret:anthropic" })
     h.app.recall(null)

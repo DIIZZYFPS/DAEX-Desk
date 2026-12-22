@@ -263,7 +263,16 @@ class OpenAIProvider(Provider):
     def models(self) -> list[str]:
         body = self._request("GET", f"{self.url}/models", None, self._auth(), timeout=10, retries=0)
         listed = body.get("data") or body.get("models") or []
-        return [str(m.get("id") or m.get("model") or m.get("name")) for m in listed if isinstance(m, dict)]
+        strip_prefix = "generativelanguage.googleapis.com" in self.url
+        out = []
+        for m in listed:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or m.get("model") or m.get("name"))
+            if strip_prefix:
+                mid = mid.removeprefix("models/")
+            out.append(mid)
+        return out
 
 
 # ---------- Anthropic ----------

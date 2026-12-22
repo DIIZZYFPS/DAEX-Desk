@@ -65,6 +65,7 @@ def die(text: str, code: int = 1) -> int:
 PRESETS = {  # what `provider add` fills in when only a kind or a well-known name is given
     "anthropic": {"kind": "anthropic"},
     "chatgpt": {"kind": "chatgpt"},  # a ChatGPT plan: no key, `daex login chatgpt` signs in
+    "gemini": {"kind": "openai", "url": "https://generativelanguage.googleapis.com/v1beta/openai"},
     "openai": {"kind": "openai", "url": "https://api.openai.com/v1"},
     "openrouter": {"kind": "openai", "url": "https://openrouter.ai/api/v1"},
     "groq": {"kind": "openai", "url": "https://api.groq.com/openai/v1"},
@@ -321,7 +322,8 @@ def provider_cmd(cfg: dict, args) -> int:
                 state = " key " + (key if daexconfig.is_reference(key) else "(written in the config)")
                 state += "" if daexconfig.resolve(key) else _c("31", " missing")
             uses = [r for r in daexconfig.ROLES if ((cfg.get("models") or {}).get(r) or {}).get("provider") == name]
-            print(f"  {name:<12} {p.get('kind'):<9} {p.get('url') or daexconfig.ANTHROPIC_URL}{state}"
+            default_url = daexconfig.CHATGPT_URL if p.get("kind") == "chatgpt" else daexconfig.ANTHROPIC_URL
+            print(f"  {name:<12} {p.get('kind'):<9} {p.get('url') or default_url}{state}"
                   + (f"  ({', '.join(uses)})" if uses else ""))
         return 0
     if sub == "add":
@@ -337,7 +339,7 @@ def provider_cmd(cfg: dict, args) -> int:
                        f"(known names: {', '.join(PRESETS)})")
         if args.key_env:
             entry["key"] = f"env:{args.key_env}"
-        elif args.key or (entry["kind"] == "anthropic" and not entry.get("key")) or args.ask_key:
+        elif args.key or ((entry["kind"] == "anthropic" or name == "gemini") and not entry.get("key")) or args.ask_key:
             value = args.key if args.key and args.key != "-" else _read_key(name)
             if value:
                 daexconfig.set_secret(name, value)
@@ -526,14 +528,16 @@ def parser() -> argparse.ArgumentParser:
     doc.add_argument("--live", action="store_true",
                      help="ask hosted models one tiny question too (costs tokens); local ones are always asked")
 
-    li = sub.add_parser("login", help="sign in to a provider that uses accounts, not keys (chatgpt)")
-    li.add_argument("provider", choices=["chatgpt"])
-    li.add_argument("--no-browser", action="store_true", help="print the address instead of opening it")
+    li = sub.add_parser("login", help="sign in to a provider (chatgpt plan, or gemini API key)")
+    li.add_argument("provider", choices=["chatgpt", "gemini"])
+    li.add_argument("--no-browser", action="store_true", help="print the address instead of opening it (chatgpt)")
     li.add_argument("--status", action="store_true", help="say whether signed in, and change nothing")
     li.add_argument("--json", action="store_true", help="for programs (the TUI): one JSON object per line")
-    li.add_argument("--port", type=int, default=0, help="the callback's port on 127.0.0.1 (default 1455)")
-    lo = sub.add_parser("logout", help="sign out, and revoke the sign-in at the provider")
-    lo.add_argument("provider", choices=["chatgpt"])
+    li.add_argument("--port", type=int, default=0, help="the callback's port on 127.0.0.1 (default 1455, chatgpt)")
+    li.add_argument("--key", help="API key (use - to read from stdin, gemini)")
+    li.add_argument("--key-env", help="read the API key from this environment variable (gemini)")
+    lo = sub.add_parser("logout", help="sign out, or remove a saved provider key (chatgpt, gemini)")
+    lo.add_argument("provider", choices=["chatgpt", "gemini"])
 
     ag = sub.add_parser("agent", help="the agents Icarus hands work to")
     asub = ag.add_subparsers(dest="agent_cmd", required=True)
@@ -1429,14 +1433,87 @@ def doctor_cmd(args) -> int:
 
 
 # ---------- daex login ----------
+def _login_gemini(args, emit) -> int:
+    """Configure Google's Gemini API (OpenAI-compatible endpoint) with an API key."""
+    import providers as prov
+
+    cfg, problems = daexconfig.read()
+    cur = (cfg.get("providers") or {}).get("gemini") or {}
+    url = str(cur.get("url") or PRESETS["gemini"]["url"]).rstrip("/")
+    ref = cur.get("key") or ("secret:gemini" if daexconfig.resolve("secret:gemini") else ("env:GEMINI_API_KEY" if os.environ.get("GEMINI_API_KEY") else None))
+    resolved = daexconfig.resolve(ref) if ref else None
+    if args.status:
+        signed_in = bool(resolved)
+        models: list[str] = []
+        problem = ""
+        if signed_in and args.json:
+            try:
+                models = prov.OpenAIProvider(url=url, key=resolved, name="gemini").models()
+            except prov.ProviderError as exc:
+                problem = str(exc)
+        if emit:
+            emit(signedIn=signed_in, keyRef=ref, models=models, **({"problem": problem} if problem else {}))
+        else:
+            (ok if signed_in else warn)(f"Gemini: configured ({ref})" if signed_in else "Gemini: no API key configured",
+                                        "" if signed_in else "daex login gemini")
+        return 0 if signed_in else 1
+
+    if args.key_env:
+        key_ref = f"env:{args.key_env}"
+        key_val = os.environ.get(args.key_env)
+        if not key_val:
+            msg = f"${args.key_env} is not set"
+            if emit:
+                emit(ok=False, problem=msg)
+                return 1
+            return die(msg)
+    else:
+        key_val = args.key if args.key and args.key != "-" else _read_key("gemini")
+        if not key_val:
+            msg = "no Gemini API key given"
+            if emit:
+                emit(ok=False, problem=msg)
+                return 1
+            return die(msg)
+        daexconfig.set_secret("gemini", key_val)
+        key_ref = "secret:gemini"
+
+    if not problems:
+        entry = {**PRESETS["gemini"], **cur, "key": key_ref}
+        cfg.setdefault("providers", {})["gemini"] = entry
+        daexconfig.save(cfg)
+    models = []
+    try:
+        models = prov.OpenAIProvider(url=url, key=key_val, name="gemini").models()
+    except prov.ProviderError as exc:
+        if exc.kind == "auth":
+            if emit:
+                emit(ok=False, problem=str(exc))
+                return 1
+            return die(str(exc))
+        if not emit:
+            warn(f"saved Gemini's key, but its models could not be listed: {exc}")
+    if emit:
+        emit(ok=True, keyRef=key_ref, models=models)
+        return 0
+    ok(f"Gemini API key saved ({key_ref})")
+    if models:
+        shown_models = [m for m in models if "gemini" in m.lower()] or models
+        print(f"  models: {', '.join(shown_models[:8])}{' …' if len(shown_models) > 8 else ''}")
+        print(_c("2", f"  use one: daex config use gemini {shown_models[0]}   (or pick it in the TUI's settings)"))
+    return 0
+
+
 def login_cmd(args) -> int:
-    """Sign in with ChatGPT: the browser signs in, the plan's usage runs the models. The
-    provider is added to the config if it is not there (not made the main model: `daex config
-    use chatgpt MODEL` does that, or the TUI's settings)."""
+    """Sign in with ChatGPT (browser OAuth) or configure Gemini (API key). The provider is added
+    to the config if it is not there (not made the main model: `daex config use ...` does that)."""
+    emit = (lambda **kw: print(json.dumps(kw), flush=True)) if args.json else None
+    if args.provider == "gemini":
+        return _login_gemini(args, emit)
+
     import chatgpt_auth
     import providers as prov
 
-    emit = (lambda **kw: print(json.dumps(kw), flush=True)) if args.json else None
     if args.status:
         s = chatgpt_auth.status()
         models: list[str] = []
@@ -1470,6 +1547,11 @@ def login_cmd(args) -> int:
             emit(ok=False, problem=str(exc))
             return 1
         return die(str(exc))
+    except Exception as exc:
+        if emit:
+            emit(ok=False, problem=str(exc))
+            return 1
+        raise
     cfg, problems = daexconfig.read()
     if not problems and "chatgpt" not in (cfg.get("providers") or {}):
         cfg.setdefault("providers", {})["chatgpt"] = {"kind": "chatgpt"}
@@ -1649,6 +1731,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "login":
         return login_cmd(args)
     if args.cmd == "logout":
+        if args.provider == "gemini":
+            daexconfig.set_secret("gemini", None)
+            ok("removed Gemini's API key from secrets.json")
+            return 0
         import chatgpt_auth
         revoked = chatgpt_auth.logout()
         ok("signed out of ChatGPT" + (", and the sign-in revoked at OpenAI" if revoked else " here (OpenAI could not be told)"))
