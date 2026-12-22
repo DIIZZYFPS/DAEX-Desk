@@ -618,11 +618,12 @@ def _config_mtime() -> float | None:
 def code_version() -> dict:
     """The commit this checkout is at and whether it had changes, read once at start."""
     import subprocess
+    no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
     def git(*args) -> str:
         try:
             return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
-                                  timeout=5).stdout.strip()
+                                  timeout=5, **no_window).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             return ""
     commit = git("rev-parse", "HEAD")
@@ -659,10 +660,13 @@ async def keep_bot() -> None:
                 await asyncio.sleep(CONFIG_EVERY)
                 continue
             began, seen = time.monotonic(), _config_mtime()
-            with open(state_dir() / "discord.log", "a") as out:  # the bot keeps its own copy
+            import subprocess
+            with open(state_dir() / "discord.log", "a", encoding="utf-8") as out:  # the bot keeps its own copy
+                no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable, "-m", "portal", "discord", "run", "--parent", str(os.getpid()), cwd=REPO,
-                    stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+                    stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out, **no_window,
+                    env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"})
             ended = asyncio.create_task(proc.wait())
             while not ended.done():
                 await asyncio.wait({ended}, timeout=CONFIG_EVERY)

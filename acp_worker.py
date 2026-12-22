@@ -103,10 +103,12 @@ class Acp:
         self.gone = asyncio.Event()
 
     async def start(self, command: list[str], cwd: Path, env: dict) -> None:
+        import subprocess
         program = shutil.which(command[0], path=env.get("PATH")) or command[0]  # a .cmd on Windows needs its full name
+        opts = ({"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {"start_new_session": True})
         self.proc = await asyncio.create_subprocess_exec(
             program, *command[1:], cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=LINE, start_new_session=True)
+            stderr=asyncio.subprocess.PIPE, limit=LINE, **opts)
         self._keep(self._read())
         self._keep(self._drain())
 
@@ -190,6 +192,24 @@ class Acp:
         """End it and what it started: it leads a process group of its own, where there are such."""
         if self.proc is None:
             return
+        if sys.platform == "win32":
+            import subprocess
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "taskkill", "/T", "/F", "/PID", str(self.proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                await asyncio.wait_for(proc.wait(), 5.0)
+            except (OSError, asyncio.TimeoutError):
+                try:
+                    self.proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(self.proc.wait(), 2.0)
+            except asyncio.TimeoutError:
+                pass
+            return
         for hard, wait in ((False, 2.0), (True, 1.0)):
             try:
                 if hasattr(os, "killpg"):
@@ -205,7 +225,12 @@ def phrase(call: dict, root: Path) -> str:
     """The work line for a step, worded from its kind as Icarus's are."""
     kind, title = call.get("kind"), " ".join(str(call.get("title") or call.get("name") or "working").split())[:100]
     paths = [p.get("path") for p in call.get("locations") or [] if isinstance(p, dict) and p.get("path")]
-    where = str(paths[0]).removeprefix(f"{root}/") if paths else ""
+    where = ""
+    if paths:
+        try:
+            where = Path(paths[0]).resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            where = str(paths[0]).removeprefix(f"{root}{os.sep}").removeprefix(f"{root}/")
     doing = {"read": "reading", "edit": "editing", "delete": "deleting", "move": "moving"}.get(kind)
     if doing and where:
         return f"{doing} {where}" + (f" and {len(paths) - 1} more" if len(paths) > 1 else "")
@@ -449,14 +474,14 @@ class Worker:
 
     def _saved(self, what: str = "acp") -> str:
         try:
-            return str(json.loads(self.args.state.read_text()).get(what) or "")
+            return str(json.loads(self.args.state.read_text(encoding="utf-8")).get(what) or "")
         except (OSError, ValueError, AttributeError):
             return ""
 
     def _save(self) -> None:
         self.args.state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = self.args.state.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"agent": self.spec.name, "acp": self.id, "cost": self.cost}))
+        tmp.write_text(json.dumps({"agent": self.spec.name, "acp": self.id, "cost": self.cost}), encoding="utf-8")
         tmp.chmod(0o600)
         tmp.replace(self.args.state)
 

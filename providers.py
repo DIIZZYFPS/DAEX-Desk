@@ -23,10 +23,35 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+
+
+def _fetch_json(request: urllib.request.Request, timeout: float):
+    if sys.platform != "win32":
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    import threading
+    box: list = []
+    done = threading.Event()
+    def run():
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                box.append(("ok", json.load(response)))
+        except BaseException as exc:
+            box.append(("err", exc))
+        finally:
+            done.set()
+    threading.Thread(target=run, daemon=True).start()
+    while not done.wait(0.1):
+        pass  # wakes every 100ms on Windows so _thread.interrupt_main() raises KeyboardInterrupt promptly
+    kind, val = box[0]
+    if kind == "err":
+        raise val
+    return val
 
 import daexconfig
 from harness import REPLY_TOKENS, Reply, ToolCall
@@ -110,8 +135,7 @@ class Provider:
                 headers={"Content-Type": "application/json", "User-Agent": USER_AGENT,
                          **self.headers, **headers})
             try:
-                with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
-                    return json.load(response)
+                return _fetch_json(request, timeout or self.timeout)
             except urllib.error.HTTPError as exc:
                 error = self._http_error(exc)
                 wait = _retry_after(exc.headers, attempt)

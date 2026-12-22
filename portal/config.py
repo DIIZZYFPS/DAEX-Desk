@@ -72,7 +72,7 @@ class Settings:
 def _private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     tmp.chmod(0o600)
     tmp.replace(path)
 
@@ -90,7 +90,7 @@ def local_token() -> str:
     """The token local clients present. Made on first use, readable only by this user."""
     path = token_file()
     try:
-        token = path.read_text().strip()
+        token = path.read_text(encoding="utf-8").strip()
         if token:
             return token
     except OSError:
@@ -116,7 +116,7 @@ def devices_file() -> Path:
 
 def load_devices() -> list[Device]:
     try:
-        saved = json.loads(devices_file().read_text())
+        saved = json.loads(devices_file().read_text(encoding="utf-8"))
         return [Device(**d) for d in saved.get("devices", [])]
     except (OSError, ValueError, TypeError):
         return []

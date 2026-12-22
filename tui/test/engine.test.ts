@@ -25,8 +25,8 @@ function harness(cfg: Config | null, size: [number, number] = [160, 48], link = 
     save: () => calls.push("save"),
     setup: {
       machine: () => ({ minds: [{ name: "m1", where: "llama.cpp on :8080", endpoint: "http://127.0.0.1:8080/v1" }], dirs: [{ path: "/tmp/project", shown: "/tmp/project", kind: "git" }], found: [["model", "m1", 1], ["agent", "ok", 1], ["terminal", "kitty", 1], ["link", "local", 1]], configPath: "~/.config/daex/config.json", keys }),
-      detect: () => {}, folder: (p) => p, tilde: (p) => p, hasKey: (ref) => secrets.includes(ref), signIn, ...extra,
-      check: async (i) => ({ ok: true, text: `check ${i}` }),
+      detect: () => {}, folder: (p) => p, tilde: (p) => p, hasKey: (ref) => secrets.includes(ref), signIn,
+      check: async (i) => ({ ok: true, text: `check ${i}` }), ...extra,
     },
     ...more,
   }
@@ -936,10 +936,6 @@ describe("setup", () => {
     h.key("Enter") // hands
     h.key("Enter") // team
     h.key("Enter") // limits
-    h.key("Enter") // work: nothing picked yet
-    expect(h.text(h.step(0.2))).toContain("Space picks a folder")
-    h.key(" ")
-    h.key("Enter")
     h.key("Enter") // look
     expect(h.text(h.step(1))).toContain("write it and start")
     h.key("Enter")
@@ -950,9 +946,38 @@ describe("setup", () => {
     h.step(0.1)
     expect(h.app.inSetup).toBe(false)
     expect(h.app.config?.you).toBe("Diizzy")
-    expect(h.app.config?.root).toBe("/tmp/project")
+    expect(h.app.config?.root).toBe("")
     h.step(4)
     expect(h.text(h.step(3))).toContain("I have you, Diizzy.")
+  })
+
+  test("finish later after a failed model check still runs the config write step", async () => {
+    const ran: number[] = []
+    const h = harness(null, [160, 48], "", {}, [], undefined, {
+      check: async (i) => {
+        ran.push(i)
+        return i === 0 ? { ok: false, text: "The model did not answer.", detail: "server is off" } : { ok: true, text: `check ${i}` }
+      },
+    })
+    h.step(1)
+    h.key("Enter") // found
+    h.key("Enter") // you
+    h.key("Enter") // mind
+    h.key("Enter") // hands
+    h.key("Enter") // team
+    h.key("Enter") // limits
+    h.key("Enter") // look
+    h.key("Enter") // start checks
+    h.step(0.7)
+    await Bun.sleep(5)
+    expect(h.text(h.step(0.2))).toContain("finish later")
+    h.key("l") // finish later
+    for (let i = 0; i < 4; i++) {
+      h.step(0.7)
+      await Bun.sleep(1)
+    }
+    expect(ran).toEqual([0, 1, 2]) // check 1 (write config) was NOT skipped
+    expect(h.app.inSetup).toBe(false)
   })
 })
 
@@ -1264,8 +1289,6 @@ describe("hosted models", () => {
     h.key("Enter") // hands
     h.key("Enter") // team
     h.key("Enter") // limits
-    h.key(" ") // work
-    h.key("Enter")
     h.key("Enter") // look
     s = h.text(h.step(1))
     expect(s).toContain("sends")
@@ -1345,8 +1368,6 @@ describe("hosted models", () => {
     h.key("Enter") // hands
     h.key("Enter") // team
     h.key("Enter") // limits
-    h.key(" ")
-    h.key("Enter") // work
     h.key("Enter") // look
     s = h.text(h.step(1))
     expect(s).toContain("to OpenAI: questions, and what it reads")
@@ -1387,8 +1408,6 @@ describe("hosted models", () => {
     h.key("Enter") // hands
     h.key("Enter") // team
     h.key("Enter") // limits
-    h.key(" ")
-    h.key("Enter") // work
     h.key("Enter") // look
     h.key("Enter") // check
     for (let i = 0; i < 4; i++) {

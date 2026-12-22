@@ -11,6 +11,7 @@ landing copies back the files that changed. The folder itself is never made a re
 import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,9 +32,10 @@ class Worktree:
 
 
 def _git(cwd: Path, *args: str) -> tuple[int, str]:
+    no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
     try:
         done = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
-                              errors="replace", stdin=subprocess.DEVNULL)
+                              encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, **no_window)
     except FileNotFoundError:
         raise WorktreeError("git is not installed: DAEX uses it to keep track of what an agent changes") from None
     # warnings are only of interest when it failed: they would be taken for the answer
@@ -127,7 +129,8 @@ def _state_at(path: Path, ref: str, name: str) -> bytes | None:
     entry = _git(path, "ls-tree", ref, "--", f":(literal){name}")[1]
     if not entry:
         return None
-    blob = subprocess.run(["git", "-C", str(path), "cat-file", "blob", entry.split()[2]], capture_output=True).stdout
+    no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    blob = subprocess.run(["git", "-C", str(path), "cat-file", "blob", entry.split()[2]], capture_output=True, **no_window).stdout
     return (b"link:" if entry.startswith("120000") else b"file:") + blob
 
 
@@ -175,10 +178,10 @@ def hide(project: Path) -> None:
 
 
 def _exclude(file: Path) -> None:
-    have = file.read_text() if file.exists() else ""
+    have = file.read_text(encoding="utf-8") if file.exists() else ""
     if ".daex/" not in have.splitlines():
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(have + ("" if not have or have.endswith("\n") else "\n") + ".daex/\n")
+        file.write_text(have + ("" if not have or have.endswith("\n") else "\n") + ".daex/\n", encoding="utf-8")
 
 
 def confine(path: Path) -> None:

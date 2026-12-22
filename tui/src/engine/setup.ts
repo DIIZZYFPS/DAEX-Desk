@@ -77,6 +77,8 @@ export interface SetupHost {
   signIn?(provider: string): Promise<{ ok: boolean; email?: string; models?: string[]; problem?: string }>
   /** cancel an in-flight browser sign-in so its local callback port is freed immediately */
   cancelSignIn?(): void
+  /** list models an API-key provider accepts, for the model step right after a key is given */
+  listModels?(endpoint: string, kind: "openai" | "anthropic", keyOrRef: string): Promise<string[]>
   /** the whole config, setting by setting (settings › config) */
   config?: ConfigHost
   /** the config file changed under the pages: their view of it, read again */
@@ -128,12 +130,11 @@ const STEP = [
   { id: "hands", ask: "What may it do?", note: "Space gives or takes a hand. Changing files and running commands ask you first, here or on the phone; Shift+Tab switches that.", part: "arms", focus: ["HAND_L", "HAND_R"] },
   { id: "team", ask: "Who should do the work?", note: "Icarus hands changes and commands to them and tells you what came of it. The others run under their own sign-in and plan.", part: null, focus: ["HAND_L", "HAND_R"] },
   { id: "limits", ask: "How much may it take on at once?", note: "Past this it forgets old tool output first. He brightens as it fills.", part: "torso", focus: ["main"] },
-  { id: "work", ask: "What may it see?", note: "It reads only the folder you pick. Nothing is opened until you pick it.", part: "wings", focus: ["WING_SHEAR_L", "WING_SHEAR_R"] },
-  { id: "look", ask: "How should it look?", note: "", part: "feathers", focus: ["main"] },
+  { id: "look", ask: "How should it look?", note: "", part: "wings", focus: ["WING_SHEAR_L", "WING_SHEAR_R"] },
   { id: "check", ask: "Ready to start.", note: "Nothing has been written yet.", part: null, focus: ["main"] },
 ] as const
 type StepId = (typeof STEP)[number]["id"]
-const SHORT: Partial<Record<StepId, string>> = { you: "you", mind: "thinks with", hands: "may", team: "work goes to", limits: "limits", work: "can see", look: "look" }
+const SHORT: Partial<Record<StepId, string>> = { you: "you", mind: "thinks with", hands: "may", team: "work goes to", limits: "limits", look: "look" }
 const PARTS = ["contour", "legs", "head", "arms", "torso", "wings", "feathers"]
 
 const LAST = STEP.length - 2 // the last page with something to choose: the menu shows 1 to it, then config
@@ -153,7 +154,7 @@ export class Setup {
   /** settings › config, when open */
   page: ConfigPage | null = null
   /** a hosted model being chosen: its key first, if it has none yet, then which model */
-  sub: { p: Hosted; phase: "signin" | "key" | "model"; models?: string[]; problem?: string; email?: string } | null = null
+  sub: { p: Hosted; phase: "signin" | "key" | "model"; models?: string[]; loading?: boolean; problem?: string; email?: string } | null = null
 
   constructor(
     public cfg: Config,
@@ -282,10 +283,32 @@ export class Setup {
       this.sub = { p, phase: "model" }
       this.pendingKey = known
       this.text = p.models.length ? null : (c.provider === p.name ? c.model : "")
+      this.fetchModels(this.sub, known)
     } else {
       this.sub = { p, phase: "key" }
       this.text = ""
     }
+  }
+  /** ask an API-key provider for the models this key can use, so the user can pick instead of guessing */
+  private fetchModels(sub: NonNullable<Setup["sub"]>, keyOrRef: string) {
+    if (!this.host.listModels || sub.p.kind === "chatgpt") return
+    sub.loading = true
+    this.host.listModels(sub.p.url, sub.p.kind, keyOrRef).then(
+      (listed) => {
+        if (this.sub !== sub) return
+        sub.loading = false
+        if (!listed.length) return
+        const defaults = sub.p.models.filter((m) => listed.includes(m))
+        const rest = listed.filter((m) => !defaults.includes(m))
+        sub.models = [...defaults, ...rest].slice(0, 12)
+        if (this.text === "") this.text = null
+        const at = sub.models.indexOf(this.cfg.model)
+        if (at >= 0) this.sel = at
+      },
+      () => {
+        if (this.sub === sub) sub.loading = false
+      },
+    )
   }
   /** signed in already, or the browser signs in; then the plan's own models are offered */
   private signIn() {
@@ -346,7 +369,6 @@ export class Setup {
     this.sel =
       id === "limits" ? Math.max(0, LIMITS.findIndex((l) => l[2] === this.cfg.budget))
       : id === "mind" ? Math.max(0, this.minds().findIndex((m) => this.isOn(m[2])))
-      : id === "work" ? Math.max(0, this.dirs().findIndex((d) => !!d[2] && d[2] === this.cfg.root))
       : 0
     if (id === "team" && this.workers) this.sel = Math.max(0, this.workers.findIndex((w) => this.chosen(w)))
     if (id === "you") this.text = this.cfg.you
@@ -361,7 +383,6 @@ export class Setup {
     if (id === "hands") return c.hands.length > 1 ? ["reads", c.hands.includes("write") && "changes files", c.hands.includes("run") && "runs commands"].filter(Boolean).join(", ") : "read only"
     if (id === "team") return this.workers?.find(this.chosen)?.title ?? c.prefer ?? "your own model"
     if (id === "limits") return (LIMITS.find((l) => l[2] === c.budget) ?? LIMITS[0]!)[0].toLowerCase()
-    if (id === "work") return c.root ? this.host.tilde(c.root) : "nothing yet"
     if (id === "look") return `${c.look.scheme}, ${c.look.space}`
     return ""
   }
@@ -381,7 +402,6 @@ export class Setup {
           : w.ready ? "" : w.add ? `Space installs it, ${w.size}` : "not installed"),
         this.able(w) && this.chosen(w) ? "on" : "off"])
     if (id === "limits") return LIMITS.map((l) => [l[0], l[1], l[2] === c.budget ? "on" : "off"])
-    if (id === "work") return this.dirs().map((d) => [d[0], d[1], d[2] && d[2] === c.root ? "on" : "off"])
     if (id === "look") return LOOK.map((l) => [l[0], l[2](c), "turn"])
     return []
   }
@@ -398,7 +418,7 @@ export class Setup {
       const P = this.art.partial.parts
       for (const k of PARTS) {
         const at = STEP.findIndex((q) => q.part === k)
-        const on = k === "contour" ? t - this.at > 0.4 || this.i > 0 : this.i > at || (k === "feathers" && this.i >= at)
+        const on = k === "contour" ? t - this.at > 0.4 || this.i > 0 : k === "feathers" ? this.i >= LAST : this.i > at
         P[k] = clamp(P[k]! + (on ? dt / (k === "contour" ? 2.2 : 1.6) : -dt / 0.5))
       }
       this.art.partial.focus = this.step ? [...(this.step.focus ?? ["main"])] : null
@@ -440,7 +460,7 @@ export class Setup {
   }
 
   get live() {
-    return !!this.run || !this.settings || !!this.page?.busy || !!this.trying || this.sub?.phase === "signin"
+    return !!this.run || !this.settings || !!this.page?.busy || !!this.trying || this.sub?.phase === "signin" || !!this.sub?.loading
   }
 
   /** the menu's last row: every setting, by name */
@@ -523,7 +543,7 @@ export class Setup {
       if (!run) {
         const rows: [string, string][] = [
           ["writes", m?.configPath ?? "one config file"],
-          ["reads", this.cfg.root ? this.host.tilde(this.cfg.root) : "nothing: pick a folder first"],
+          ["reads", this.cfg.root ? this.host.tilde(this.cfg.root) : "none yet (/project opens any folder)"],
           ["undo", "delete that file"],
         ]
         const p = hosted(this.cfg.provider)
@@ -551,8 +571,13 @@ export class Setup {
           r++
         })
         if (run.bad) {
-          if (run.detail) G.str(x + 2, r, run.detail.slice(0, cw - 2), DIM)
-          r += 2
+          if (run.detail) {
+            for (const line of wrap(run.detail, Math.max(20, cw - 2)).slice(0, 3)) {
+              G.str(x + 2, r, line, DIM)
+              r++
+            }
+          }
+          r += 1
           let X = x
           const acts: [string, string][] = [
             ...(run.n === 0 ? ([["m", "choose another"]] as [string, string][]) : []),
@@ -571,15 +596,21 @@ export class Setup {
       if (!opts.length && !sub) G.str(x, r, s.id === "team" && !this.workers && this.host.agents ? "Looking" + ".".repeat(((t * 3) | 0) % 4) : "Nothing found.", DIM)
       if (sub?.phase === "signin") {
         if (sub.problem) {
+          const lines = wrap(sub.problem, Math.max(20, cw - 2)).slice(0, 3)
           G.str(x, r, "×", hex("#ff6a5a"))
-          G.str(x + 2, r, sub.problem.slice(0, cw - 2), WHITE)
-          G.str(x, r + 2, "r", c)
-          G.str(x + 2, r + 2, "try again", DIM)
-          hits.push([x, r + 2, 11, () => this.press({ key: "r" }, t)])
+          lines.forEach((line, idx) => G.str(x + 2, r + idx, line, WHITE))
+          const br = r + lines.length + 1
+          G.str(x, br, "r", c)
+          G.str(x + 2, br, "try again", DIM)
+          hits.push([x, br, 11, () => this.press({ key: "r" }, t)])
         } else {
           G.str(x, r, ("Finish in the browser that opened" + ".".repeat(((t * 3) | 0) % 4)).slice(0, cw), BODY)
           G.str(x, r + 1, "No browser here? In a shell: daex login chatgpt, then pick it again.".slice(0, cw), DIM)
         }
+      }
+      if (sub?.phase === "model" && sub.loading) {
+        G.str(x, r, ("Asking " + sub.p.label + " for its models" + ".".repeat(((t * 3) | 0) % 4)).slice(0, cw), DIM)
+        r++
       }
       const lw = Math.max(22, ...opts.map((q) => q[0].length + 5))
       opts.forEach(([a, b, st], i) => {
@@ -623,7 +654,7 @@ export class Setup {
       const L = wrap(note, cw).slice(0, 2) // two lines at most, ending where one would
       L.forEach((line, i) => G.str(x, h - 4 - L.length + i, line, HINT))
     }
-    const pickable = s.id === "work" || s.id === "team" || s.id === "mind"
+    const pickable = s.id === "team" || s.id === "mind"
     if (!this.run)
       G.str(
         x, h - 3,
@@ -687,9 +718,9 @@ export class Setup {
         if (k === "m" && run.n === 0) this.enter(STEP.findIndex((q) => q.id === "mind"), t)
         else if (k === "r") Object.assign(run, { bad: "", detail: "", t: 0.3 })
         else if (k === "l") {
-          // keep what was chosen; the failing part is said again where it shows
+          // keep what was chosen; still run the remaining checks (including saving the config)
           run.passed[run.n] = this.checks()[run.n]! + ", not yet"
-          run.n = this.checks().length - 1
+          run.n++
           Object.assign(run, { bad: "", detail: "", t: 0.3 })
         } else if (k === "Escape") this.run = null
       }
@@ -729,6 +760,7 @@ export class Setup {
           this.sub.phase = "model"
           this.sel = 0
           this.text = this.sub.p.models.length ? null : ""
+          this.fetchModels(this.sub, v)
         } else if (s.id === "mind" && this.sub) {
           if (!v) {
             this.msg = "Name a model."
@@ -744,15 +776,6 @@ export class Setup {
           this.cfg.endpoint = v.replace(/\/+$/, "").replace(/(?<!\/v1)$/, "/v1")
           this.cfg.model = new URL(v).host
           this.openai()
-          this.text = null
-          next()
-        } else if (s.id === "work") {
-          const path = this.host.folder(v)
-          if (!path) {
-            this.msg = "That is not a folder here."
-            return true
-          }
-          this.cfg.root = path
           this.text = null
           next()
         }
@@ -790,17 +813,6 @@ export class Setup {
         this.cfg.model = o[0]
         this.openai()
         if (k === "Enter") next()
-      } else if (s.id === "work") {
-        const o = this.dirs()[this.sel]
-        if (o && !o[2] && k === " ") {
-          this.text = ""
-          return true
-        }
-        if (o?.[2] && k === " ") this.cfg.root = o[2]
-        if (k === "Enter") {
-          if (!this.cfg.root) this.msg = "Space picks a folder. It reads only the one you pick."
-          else next()
-        }
       } else if (s.id === "team") {
         const w = this.workers?.[this.sel]
         if (k === " ") this.pickWorker(w)
@@ -816,8 +828,7 @@ export class Setup {
         else if (hand) this.cfg.hands = this.cfg.hands.includes(hand) ? this.cfg.hands.filter((h) => h !== hand) : [...this.cfg.hands, hand]
       } else if (k === "Enter") {
         if (s.id === "check") {
-          if (!this.cfg.root) this.msg = "Pick a folder first: Esc goes back."
-          else if (!this.cfg.endpoint) this.msg = "Pick what it thinks with first."
+          if (!this.cfg.endpoint) this.msg = "Pick what it thinks with first."
           else this.run = { n: 0, t: 0, bad: "", detail: "", pending: false, done: false, passed: [] }
         } else next()
       }

@@ -4,7 +4,7 @@
 // and writes back only what that view holds, keeping everything else in the file as it was.
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { dirname, join, resolve, sep } from "node:path"
 import type { Config } from "./engine/setup"
 
 const home = homedir()
@@ -20,7 +20,15 @@ export const MEMORY_FILE = join(STATE_DIR, "agent-memory.json")
 export const ANTHROPIC_URL = "https://api.anthropic.com"
 export const CHATGPT_URL = "https://api.openai.com/v1" // a ChatGPT plan, signed in: no key
 
-export const tilde = (p: string) => (p === home || p.startsWith(home + "/") ? "~" + p.slice(home.length) : p)
+export const tilde = (p: string) => {
+  if (!p) return p
+  if (sep === "\\") {
+    const lp = p.toLowerCase(), lh = home.toLowerCase()
+    if (lp === lh || lp.startsWith(lh + "\\") || lp.startsWith(lh + "/")) return "~" + p.slice(home.length)
+    return p
+  }
+  return p === home || p.startsWith(home + "/") ? "~" + p.slice(home.length) : p
+}
 
 export function readJson<T>(file: string): T | null {
   try {
@@ -69,7 +77,7 @@ export function viewOf(raw: Raw): Config | null {
   const c = migrate(raw)
   const main = c.models?.main
   const p = main ? c.providers?.[main.provider] : null
-  if (!c.root || !c.you || !p || !main) return null
+  if (!c.you || !p || !main) return null
   const kind = p.kind === "anthropic" || p.kind === "chatgpt" ? p.kind : "openai"
   const endpoint = kind === "anthropic" ? String(p.url || ANTHROPIC_URL) : kind === "chatgpt" ? String(p.url || CHATGPT_URL) : String(p.url || "")
   if (!endpoint) return null
@@ -81,7 +89,7 @@ export function viewOf(raw: Raw): Config | null {
     provider: String(main.provider),
     kind,
     key: p.key ? String(p.key) : undefined,
-    root: c.root,
+    root: String(c.root || ""),
     budget: agent.budget ?? 0, // 0: sized from the model
     maxTurns: agent.maxTurns || 15,
     hands: Array.isArray(agent.hands) ? agent.hands.filter((h: string) => HANDS.includes(h)) : ["read"],

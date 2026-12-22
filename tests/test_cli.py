@@ -32,7 +32,7 @@ def free_port() -> int:
 
 class Sandbox:
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=sys.platform == "win32")
         self.base = Path(self.tmp.name)
         self._env = {k: os.environ.get(k) for k in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "DAEX_PORTAL_PORT")}
         os.environ["XDG_CONFIG_HOME"] = str(self.base / "c")

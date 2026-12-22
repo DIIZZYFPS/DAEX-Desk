@@ -495,7 +495,9 @@ class Approvals:
                      risk=request.risk, project=project if session.root else "", **gate.offer(request, root),
                      expires=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)))
         try:
-            slot["done"].wait(max(0.0, expires - time.time()))
+            while time.time() < expires:
+                if slot["done"].wait(min(0.1, max(0.0, expires - time.time()))):
+                    break
         except KeyboardInterrupt:  # the turn was stopped while it waited
             self._end(request_id)
             self._decided(request_id, "cancelled", "core")
@@ -866,7 +868,7 @@ class Session:
         if not self.memory_file or not self.memory_file.exists():
             return 0
         try:
-            saved = json.loads(self.memory_file.read_text())
+            saved = json.loads(self.memory_file.read_text(encoding="utf-8"))
             # A file of its own (the Portal's sessions) belongs to this conversation, whichever
             # project was open; a shared one may hold another folder's conversation.
             if not self.args.session and saved.get("root") != (str(self.root) if self.root else ""):
@@ -902,7 +904,7 @@ class Session:
         try:
             self.memory_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             tmp = self.memory_file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data))
+            tmp.write_text(json.dumps(data), encoding="utf-8")
             tmp.chmod(0o600)
             tmp.replace(self.memory_file)
         except OSError as exc:
@@ -1032,7 +1034,11 @@ class Inbox:
             running = self.session.turn if self.session else None
             if self.busy.is_set() and (turn is None or turn == running):
                 # Raises KeyboardInterrupt in the main thread, even inside a blocked request.
-                signal.pthread_kill(self._main, signal.SIGINT)
+                if hasattr(signal, "pthread_kill"):
+                    signal.pthread_kill(self._main, signal.SIGINT)
+                else:
+                    import _thread
+                    _thread.interrupt_main()
             elif isinstance(turn, int):
                 self.cancelled.add(turn)  # still queued: dropped when its time comes
             return

@@ -14,6 +14,7 @@ import fnmatch
 import os
 import re
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -117,7 +118,7 @@ def read_file_tool(root: Path, page: int | Callable[[], int] = READ_PAGE_CHARS,
         target = _open(root, closed, path)
         if target.exists() and not target.is_file():
             return f"Error: {path} is {'a folder: use list_dir' if target.is_dir() else 'not a plain file'}"
-        text = target.read_text(errors="replace")
+        text = target.read_text(encoding="utf-8", errors="replace")
         offset = max(0, offset)
         end = min(len(text), offset + size)
         if end >= len(text):
@@ -264,10 +265,10 @@ def search_tool(root: Path, guard: Callable[[str], bool] | None = None) -> Tool:
             try:
                 if file.stat().st_size > MAX_SEARCH_FILE_BYTES or _is_binary(file):
                     continue
-                text = file.read_text(errors="replace")
+                text = file.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            name = file.relative_to(root)
+            name = file.relative_to(root).as_posix()
             # The character offset of each line lets read_file open the file right there.
             position = 0
             for number, line in enumerate(text.splitlines(keepends=True), 1):
@@ -312,8 +313,9 @@ def run_command_tool(root: Path, approve: Callable[[str], bool] | None = ask_use
             return "Error: the user did not approve this command"
         try:
             how = box.how(command) if box else {"args": command, "shell": True}
-            done = subprocess.run(**how, cwd=root, capture_output=True, text=True, errors="replace",
-                                  timeout=timeout, stdin=subprocess.DEVNULL)
+            no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+            done = subprocess.run(**how, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=timeout, stdin=subprocess.DEVNULL, **no_window)
         except subprocess.TimeoutExpired as exc:
             out = (exc.stdout or "") + (exc.stderr or "")
             out = out.decode(errors="replace") if isinstance(out, bytes) else out
@@ -340,7 +342,7 @@ def write_file_tool(root: Path) -> Tool:
         target = _resolve(root, path)
         existed = target.exists()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        target.write_text(content, encoding="utf-8")
         return f"{'Replaced' if existed else 'Created'} {path} ({len(content):,} chars)."
 
     return Tool(
@@ -359,12 +361,12 @@ def edit_file_tool(root: Path) -> Tool:
 
     def edit_file(path: str, old: str, new: str) -> str:
         target = _resolve(root, path)
-        text = target.read_text()
+        text = target.read_text(encoding="utf-8")
         count = text.count(old) if old else 0
         if count != 1:
             return (f"Error: the text to replace appears {count} times in {path}; it must appear "
                     "exactly once. Read the file and include more of the surrounding text.")
-        target.write_text(text.replace(old, new, 1))
+        target.write_text(text.replace(old, new, 1), encoding="utf-8")
         return f"Edited {path}."
 
     return Tool(
