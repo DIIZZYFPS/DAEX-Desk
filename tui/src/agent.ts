@@ -28,13 +28,19 @@ export interface AgentHome {
 
 /** Python, and a folder holding the agent's modules: DAEX_HOME, this checkout, or ~/Projects/DAEX-Desk. */
 export async function locateAgent(): Promise<AgentHome> {
-  const python = Bun.which("python3") ?? Bun.which("python")
+  const candidates = ["python3", "python"].map((n) => Bun.which(n)).filter((p, i, a): p is string => Boolean(p) && a.indexOf(p) === i)
   const here = resolve(import.meta.dir, "../..") // the repository, when run from source
   const tried = [process.env.DAEX_HOME, here, join(homedir(), "Projects/DAEX-Desk")].filter(Boolean) as string[]
   const dir = tried.find((d) => MODULES.every((m) => existsSync(join(d, m)))) ?? null
-  if (!python) return { python, dir, problem: "python3 is not installed" }
-  const ok = Bun.spawnSync([python, "-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).exitCode === 0
-  if (!ok) return { python, dir, problem: "python 3.10 or newer is needed" }
+  if (!candidates.length) return { python: null, dir, problem: "python3 is not installed" }
+  const python = candidates.find((p) => {
+    try {
+      return Bun.spawnSync([p, "-c", "import sys; sys.exit(sys.version_info < (3, 10))"]).exitCode === 0
+    } catch {
+      return false
+    }
+  }) ?? null
+  if (!python) return { python: candidates[0], dir, problem: "python 3.10 or newer is needed" }
   if (!dir) return { python, dir, problem: `agent code not found: set DAEX_HOME to the folder with ${MODULES.join(", ")}` }
   return { python, dir, problem: "" }
 }
@@ -63,7 +69,7 @@ export async function ensurePortal(): Promise<{ port: number; token: string } | 
       mkdirSync(stateDir(), { recursive: true, mode: 0o700 })
       const out = openSync(join(stateDir(), "portal.log"), "a", 0o600)
       const child = spawn(home.python!, ["-m", "portal", "serve", "--port", String(port)], {
-        cwd: home.dir!, detached: true, stdio: ["ignore", out, out],
+        cwd: home.dir!, detached: true, windowsHide: true, stdio: ["ignore", out, out],
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
       })
       child.unref()

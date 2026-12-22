@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
+WIN = sys.platform == "win32"
 sys.path.insert(0, str(REPO))
 
 import daexconfig  # noqa: E402
@@ -55,6 +56,7 @@ def head(text: str) -> None:
 
 
 def die(text: str, code: int = 1) -> int:
+    sys.stdout.flush()
     print(f"daex: {text}", file=sys.stderr)
     return code
 
@@ -638,6 +640,17 @@ def _wait_for(test, seconds: float) -> bool:
 
 def listener_pid(port: int) -> int | None:
     """The process listening on this port on 127.0.0.1: for a Portal too old to say its pid."""
+    if WIN:
+        _, out = _run(["netstat", "-ano"])
+        target = str(port)
+        for line in out.splitlines():
+            parts = line.split()
+            if (len(parts) >= 5 and parts[0].upper() == "TCP"
+                    and parts[1].rsplit(":", 1)[-1] == target
+                    and (parts[2] in ("0.0.0.0:0", "[::]:0") or parts[3].upper() == "LISTENING")
+                    and parts[4].isdigit()):
+                return int(parts[4])
+        return None
     try:
         inodes = set()
         for table in ("/proc/net/tcp", "/proc/net/tcp6"):
@@ -665,16 +678,30 @@ def stop_pid(pid: int) -> None:
     import signal
     try:
         os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
+    except OSError:
         return
     if not _wait_for(lambda: not _alive(pid), 10):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if WIN:
+            _run(["taskkill", "/F", "/PID", str(pid)])
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def _alive(pid: int) -> bool:
+    if WIN:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: alive, another user
+        try:
+            code = ctypes.c_ulong()
+            return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -695,10 +722,12 @@ def start_portal(port: int) -> bool:
     else:
         from portal.config import state_dir
         state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+        detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW}
+                  if WIN else {"start_new_session": True})
         with open(state_dir() / "portal.log", "a") as log:  # the Portal keeps its own copy
             _started.append(subprocess.Popen(
                 [sys.executable, "-m", "portal", "serve", "--port", str(port)], cwd=REPO,
-                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, **detach,
                 env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}))
     return _wait_for(lambda: health(port) is not None, 20)
 
@@ -734,8 +763,9 @@ def restart_portal(port: int, wait: int = 120, force: bool = False) -> int:
         if not _wait_for(lambda: health(port) is None, 10):
             return die(f"the old Portal (pid {old_pid}) did not stop")
     if not start_portal(port):
-        return die(f"the Portal did not come back on port {port}; see ~/.local/state/daex/portal.log "
-                   f"or journalctl --user -u {UNIT_NAME}")
+        from portal.config import state_dir
+        hint = "" if WIN else f" or journalctl --user -u {UNIT_NAME}"
+        return die(f"the Portal did not come back on port {port}; see {_tilde(state_dir() / 'portal.log')}{hint}")
     after = health(port) or {}
     if old_pid and after.get("pid") == old_pid:
         return die("the Portal did not restart (the same process answers)")
@@ -749,7 +779,12 @@ def restart_portal(port: int, wait: int = 120, force: bool = False) -> int:
 
 # ---------- daex update ----------
 def bun() -> str | None:
-    return shutil.which("bun") or (str(Path.home() / ".bun/bin/bun") if (Path.home() / ".bun/bin/bun").exists() else None)
+    local = Path.home() / ".bun/bin" / ("bun.exe" if WIN else "bun")
+    return shutil.which("bun") or (str(local) if local.exists() else None)
+
+
+def tui_binary() -> Path:
+    return REPO / "tui/dist" / ("daex-tui.exe" if WIN else "daex-tui")
 
 
 def _step(name: str) -> None:
@@ -850,7 +885,7 @@ def update_cmd(args) -> int:
         if code:
             print(out[-3000:])
             return fail("the TUI did not build")
-        ok(f"the TUI builds ({_tilde(tui / 'dist/daex-tui')})")
+        ok(f"the TUI builds ({_tilde(tui_binary())})")
 
     if args.tests:
         _step("tests")
@@ -1127,7 +1162,7 @@ class Doctor:
             self.ok(f"bun, and the TUI's packages ({_run([b, '--version'])[1].strip()})")
         on_path = shutil.which("daex")
         if not on_path:
-            self.warn("daex is not on your PATH", "python3 daexcli.py install")
+            self.warn("daex is not on your PATH", f"{'python' if WIN else 'python3'} daexcli.py install")
 
     # -- who does the work --
     def agents(self, cfg: dict):
@@ -1195,6 +1230,8 @@ class Doctor:
         return cfg
 
     def _private(self, path: Path, mode: int):
+        if WIN:
+            return  # POSIX mode bits do not apply on Windows
         actual = path.stat().st_mode & 0o777
         if actual & ~mode:
             if self.fix:
@@ -1367,7 +1404,7 @@ class Doctor:
         before = state_dir() / "agent-memory.json.before-portal"
         if before.exists():
             notes.append(("ok", f"{_tilde(before)} keeps the conversation from before the Portal (kept on purpose)"))
-        binary = REPO / "tui/dist/daex-tui"
+        binary = tui_binary()
         if binary.exists():
             newest = max((p.stat().st_mtime for p in (REPO / "tui/src").rglob("*.ts")), default=0)
             if newest > binary.stat().st_mtime:
@@ -1510,21 +1547,54 @@ def agent_cmd(args) -> int:
 
 
 # ---------- daex install, daex (the TUI), daex ask, daex portal ----------
+def _on_path(bindir: Path) -> bool:
+    want = os.path.normcase(os.path.normpath(str(bindir)))
+    return any(os.path.normcase(os.path.normpath(p)) == want for p in os.environ.get("PATH", "").split(os.pathsep) if p)
+
+
+def _exec(cmd: list[str], cwd: Path | None = None) -> int:
+    if WIN:
+        return subprocess.call(cmd, cwd=cwd)
+    if cwd:
+        os.chdir(cwd)
+    os.execv(cmd[0], cmd)
+
+
 def install_cmd() -> int:
     bindir = Path.home() / ".local/bin"
     bindir.mkdir(parents=True, exist_ok=True)
-    target = bindir / "daex"
-    launcher = REPO / "bin/daex"
-    if target.is_symlink() or target.exists():
-        if target.resolve() == launcher.resolve():
-            ok(f"{_tilde(target)} is already this checkout's daex")
+    if WIN:
+        target = bindir / "daex.cmd"
+        cli = REPO / "daexcli.py"
+        wrapper = f'@echo off\n"{sys.executable}" "{cli}" %*\n'
+        if target.exists():
+            existing = target.read_text(errors="replace")
+            if existing == wrapper:
+                ok(f"{_tilde(target)} is already this checkout's daex")
+            elif str(cli).lower() in existing.lower():
+                target.write_text(wrapper)
+                ok(f"{_tilde(target)} updated for this checkout")
+            else:
+                return die(f"{target} is something else: move it away first")
         else:
-            return die(f"{target} is something else: move it away first")
+            target.write_text(wrapper)
+            ok(f"{_tilde(target)} → {_tilde(cli)}")
+        if not _on_path(bindir):
+            warn(f"{_tilde(bindir)} is not on your PATH",
+                 f'add it to your user PATH (PowerShell: [Environment]::SetEnvironmentVariable("Path", "$env:Path;{bindir}", "User"))')
     else:
-        target.symlink_to(launcher)
-        ok(f"{_tilde(target)} → {_tilde(launcher)}")
-    if str(bindir) not in os.environ.get("PATH", "").split(os.pathsep):
-        warn(f"{_tilde(bindir)} is not on your PATH", f"add it in your shell's config (fish: fish_add_path {bindir})")
+        target = bindir / "daex"
+        launcher = REPO / "bin/daex"
+        if target.is_symlink() or target.exists():
+            if target.resolve() == launcher.resolve():
+                ok(f"{_tilde(target)} is already this checkout's daex")
+            else:
+                return die(f"{target} is something else: move it away first")
+        else:
+            target.symlink_to(launcher)
+            ok(f"{_tilde(target)} → {_tilde(launcher)}")
+        if not _on_path(bindir):
+            warn(f"{_tilde(bindir)} is not on your PATH", f"add it in your shell's config (fish: fish_add_path {bindir})")
     print(_c("2", "next: daex update (installs the Portal as a service and checks everything), then daex doctor"))
     return 0
 
@@ -1537,11 +1607,11 @@ def tui_cmd(argv: list[str]) -> int:
             print("installing the TUI's packages first…")
             if subprocess.call([b, "install"], cwd=tui):
                 return die("bun install failed")
-        os.execv(b, [b, str(tui / "src/main.ts"), *argv])
-    binary = tui / "dist/daex-tui"
+        return _exec([b, str(tui / "src/main.ts"), *argv])
+    binary = tui_binary()
     if binary.exists():
-        os.execv(str(binary), [str(binary), *argv])
-    return die("the TUI needs bun (https://bun.sh), or a built tui/dist/daex-tui")
+        return _exec([str(binary), *argv])
+    return die(f"the TUI needs bun (https://bun.sh), or a built {_tilde(binary)}")
 
 
 COMMANDS = {"agent", "login", "logout", "config", "update", "doctor", "install", "restart", "status", "ask", "portal", "tui", "help"}
@@ -1562,10 +1632,9 @@ def main(argv: list[str] | None = None) -> int:
     if first == "tui":
         return tui_cmd(argv[1:])
     if first == "ask":
-        os.execv(sys.executable, [sys.executable, str(REPO / "daex.py"), *argv[1:]])
+        return _exec([sys.executable, str(REPO / "daex.py"), *argv[1:]])
     if first == "portal":
-        os.chdir(REPO)
-        os.execv(sys.executable, [sys.executable, "-m", "portal", *argv[1:]])
+        return _exec([sys.executable, "-m", "portal", *argv[1:]], cwd=REPO)
     args = parser().parse_args(argv)
     if args.cmd == "config":
         return config_cmd(args)

@@ -704,7 +704,13 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
 
     if handle_signals:
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, stop)
+            try:
+                loop.add_signal_handler(sig, stop)
+            except (NotImplementedError, AttributeError):  # Windows: asyncio has no signal handlers
+                try:
+                    signal.signal(sig, lambda *_: stop())
+                except (ValueError, OSError):
+                    pass
     async with serve(portal.handler, hosts, port, process_request=portal.process_request,
                      max_size=2**20, ping_interval=20, ping_timeout=20) as server:
         bound = sorted({s.getsockname()[1] for s in server.sockets})

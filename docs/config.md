@@ -4,8 +4,8 @@
 
 One command for this machine, run from the checkout it lives in:
 
-A first install, from a clone: `./install.sh`. It checks for Python 3.10+, `websockets` and
-bun (and names the command for any that is missing: it installs nothing system-wide), links
+A first install, from a clone: `./install.sh` (or `.\install.ps1` on Windows PowerShell). It checks for Python 3.10+, `websockets` and
+bun (and names the command for any that is missing: it installs nothing system-wide), puts
 `daex` into `~/.local/bin`, then runs `daex update`. Flags pass through: `./install.sh --no-build`.
 
 ```sh
