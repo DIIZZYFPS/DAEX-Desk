@@ -282,7 +282,10 @@ class DoctorTest(Sandbox, unittest.TestCase):
                                                             "pid": None, "path": self.base / "unit"}):
             code, out = self.daex("doctor")
         self.assertEqual(code, 1)
-        self.assertIn("config.json can be read by others (644)", out)
+        if daexcli.WIN:
+            self.assertNotIn("can be read by others", out)
+        else:
+            self.assertIn("config.json can be read by others (644)", out)
         self.assertIn("main: m on local answers (on this machine/network), context 4,096", out)
         self.assertIn("answered and called a tool", out)  # local models are always asked
         self.assertEqual(self.model.requests[-1]["tools"][0]["function"]["name"], "get_time")
@@ -295,13 +298,40 @@ class DoctorTest(Sandbox, unittest.TestCase):
                 mock.patch.object(daexcli, "start_portal", lambda port: False):
             self.model.script = [reply(calls=[("get_time", {})])]
             self.daex("doctor", "--fix")
-        self.assertEqual(stat.S_IMODE(daexconfig.config_file().stat().st_mode), 0o600)
+        if not daexcli.WIN:
+            self.assertEqual(stat.S_IMODE(daexconfig.config_file().stat().st_mode), 0o600)
 
 
 class PortalControlTest(Sandbox, unittest.TestCase):
     def test_the_code_hash_is_the_portal_s(self):
         from portal.server import code_hash
         self.assertEqual(daexcli.checkout_code(), code_hash())
+
+    def test_windows_helpers_and_install_wrapper(self):
+        fake_home = self.base / "home"
+        (fake_home / ".bun/bin").mkdir(parents=True)
+        (fake_home / ".bun/bin/bun.exe").write_text("")
+        (fake_home / ".bun/bin/bun").write_text("")
+        with mock.patch.object(Path, "home", classmethod(lambda cls: fake_home)), \
+                mock.patch.object(daexcli.shutil, "which", lambda _: None):
+            with mock.patch.object(daexcli, "WIN", True):
+                self.assertEqual(daexcli.bun(), str(fake_home / ".bun/bin/bun.exe"))
+                self.assertEqual(daexcli.tui_binary(), daexcli.REPO / "tui/dist/daex-tui.exe")
+                code, out = self.daex("install")
+                self.assertEqual(code, 0, out)
+                cmd = fake_home / ".local/bin/daex.cmd"
+                self.assertTrue(cmd.exists())
+                self.assertIn(str(daexcli.REPO / "daexcli.py"), cmd.read_text())
+                code, out = self.daex("install")
+                self.assertEqual(code, 0, out)
+                self.assertIn("already this checkout's daex", out)
+                cmd.write_text("@echo off\necho unrelated\n")
+                code, out = self.daex("install")
+                self.assertEqual(code, 1)
+                self.assertIn("something else", out)
+            with mock.patch.object(daexcli, "WIN", False):
+                self.assertEqual(daexcli.bun(), str(fake_home / ".bun/bin/bun"))
+                self.assertEqual(daexcli.tui_binary(), daexcli.REPO / "tui/dist/daex-tui")
 
     def test_listener_pid_finds_who_holds_a_port(self):
         with socket.socket() as s:

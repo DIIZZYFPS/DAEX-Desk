@@ -18,12 +18,18 @@ const V1 = {
   look: { scheme: "rose", space: "crop", fall: 2, boxes: "focus" },
 }
 
+const WIN = process.platform === "win32"
+const PYTHON = (["python3", "python"].map((n) => Bun.which(n)).find((p) => {
+  if (!p) return false
+  try { return Bun.spawnSync([p, "-c", "import sys"]).exitCode === 0 } catch { return false }
+})) ?? "python3"
+
 /** what daexconfig.py makes of a file: (migrated and completed config, problems) */
 function python(file: string): { cfg: any; problems: string[] } {
   const code = `import json,sys; sys.path.insert(0, ${JSON.stringify(REPO)}); import daexconfig
 from pathlib import Path
 cfg, problems = daexconfig.read(Path(sys.argv[1])); print(json.dumps({"cfg": cfg, "problems": problems}))`
-  const out = Bun.spawnSync(["python3", "-c", code, file])
+  const out = Bun.spawnSync([PYTHON, "-c", code, file])
   if (out.exitCode !== 0) throw new Error(out.stderr.toString())
   return JSON.parse(out.stdout.toString())
 }
@@ -54,7 +60,7 @@ describe("config", () => {
     const c = loadConfig(file)!
     saveConfig({ ...c, maxTurns: 9, look: { ...c.look, scheme: "ash" } }, file)
     const raw = JSON.parse(readFileSync(file, "utf8"))
-    expect(statSync(file).mode & 0o777).toBe(0o600)
+    if (!WIN) expect(statSync(file).mode & 0o777).toBe(0o600)
     expect(raw.version).toBe(2)
     expect(raw.agent.maxTurns).toBe(9)
     expect(raw.tui.look.scheme).toBe("ash")
@@ -71,7 +77,7 @@ describe("config", () => {
     const c = viewOf(V1)!
     const key = saveSecret("anthropic", "sk-ant-test", secrets)
     expect(key).toBe("secret:anthropic")
-    expect(statSync(secrets).mode & 0o777).toBe(0o600)
+    if (!WIN) expect(statSync(secrets).mode & 0o777).toBe(0o600)
     expect(hasSecret(key, secrets)).toBe(true)
     expect(hasSecret("secret:none", secrets)).toBe(false)
     const hosted: Config = { ...c, provider: "anthropic", kind: "anthropic", endpoint: "https://api.anthropic.com",
@@ -102,7 +108,7 @@ describe("config", () => {
     expect(kept.newKey).toBeUndefined()
     expect(kept.key).toBe("secret:anthropic")
     expect(readFileSync(file, "utf8")).not.toContain("sk-ant-typed")
-    expect(statSync(secrets).mode & 0o777).toBe(0o600)
+    if (!WIN) expect(statSync(secrets).mode & 0o777).toBe(0o600)
     expect(resolveKey("secret:anthropic", secrets)).toBe("sk-ant-typed-0000")
     const raw = JSON.parse(readFileSync(file, "utf8"))
     expect(raw.providers.anthropic).toEqual({ kind: "anthropic", key: "secret:anthropic" }) // the default URL is not written
@@ -110,7 +116,7 @@ describe("config", () => {
     const code = `import json,sys; sys.path.insert(0, ${JSON.stringify(REPO)}); import daexconfig
 cfg, problems = daexconfig.read(); spec = daexconfig.model_for(cfg, "main")
 print(json.dumps({"problems": problems, "kind": spec["kind"], "model": spec["model"], "url": spec.get("url"), "found": spec.get("key") == "sk-ant-typed-0000"}))`
-    const out = Bun.spawnSync(["python3", "-c", code], { env: { ...process.env, XDG_CONFIG_HOME: xdg } })
+    const out = Bun.spawnSync([PYTHON, "-c", code], { env: { ...process.env, XDG_CONFIG_HOME: xdg } })
     if (out.exitCode !== 0) throw new Error(out.stderr.toString())
     expect(JSON.parse(out.stdout.toString())).toEqual({ problems: [], kind: "anthropic", model: "claude-haiku-5-5", url: "https://api.anthropic.com", found: true })
   })
@@ -126,7 +132,7 @@ print(json.dumps({"problems": problems, "kind": spec["kind"], "model": spec["mod
     const code = `import json,sys; sys.path.insert(0, ${JSON.stringify(REPO)}); import daexconfig
 cfg, problems = daexconfig.read(); spec = daexconfig.model_for(cfg, "main")
 print(json.dumps({"problems": problems, "kind": spec["kind"], "url": spec["url"], "key": spec.get("key")}))`
-    const out = Bun.spawnSync(["python3", "-c", code], { env: { ...process.env, XDG_CONFIG_HOME: xdg } })
+    const out = Bun.spawnSync([PYTHON, "-c", code], { env: { ...process.env, XDG_CONFIG_HOME: xdg } })
     if (out.exitCode !== 0) throw new Error(out.stderr.toString())
     expect(JSON.parse(out.stdout.toString())).toEqual({ problems: [], kind: "chatgpt", url: "https://api.openai.com/v1", key: null })
   })

@@ -5,7 +5,8 @@ LM Studio), a hosted one (OpenAI, OpenRouter, Groq), Claude through Anthropic's 
 ChatGPT plan signed in with `daex login chatgpt`.
 
 ```sh
-./install.sh                 # once: checks what it needs, puts `daex` on your PATH, runs daex update
+./install.sh                 # Linux/macOS: checks what it needs, puts `daex` on your PATH, runs daex update
+.\install.ps1                # Windows (PowerShell): same, writes %USERPROFILE%\.local\bin\daex.cmd
 daex                         # the TUI: setup on the first run, then the chat
 daex update                  # pull upstream when safe, check, build, restart the Portal
 daex doctor --tests          # the test suites, with their progress
