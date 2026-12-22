@@ -1,7 +1,7 @@
 # DAEX-Desk
 
 A small agent harness for any model: a local OpenAI-compatible server (llama.cpp, Ollama, vLLM,
-LM Studio), a hosted one (OpenAI, OpenRouter, Groq), Claude through Anthropic's own API, or a
+LM Studio), a hosted one (OpenAI, Gemini, OpenRouter, Groq), Claude through Anthropic's own API, or a
 ChatGPT plan signed in with `daex login chatgpt`.
 
 ```sh

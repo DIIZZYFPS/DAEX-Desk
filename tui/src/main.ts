@@ -296,12 +296,17 @@ const app = createApp(
       },
       signIn: async (provider) => {
         // already signed in: its models; otherwise the browser signs in (daexcli.py login)
-        const now = await daexLines(["login", provider, "--status", "--json"])
-        const s = now.at(-1)
-        if (s?.signedIn) return { ok: !s.problem, email: s.email, models: s.models ?? [], problem: s.problem }
-        const done = (await daexLines(["login", provider, "--json"], 660_000)).find((j) => "ok" in j)
-        return done ? { ok: !!done.ok, email: done.email, models: done.models ?? [], problem: done.problem } : { ok: false, problem: "the sign-in ended without an answer" }
+        try {
+          const now = await daexLines(["login", provider, "--status", "--json"])
+          const s = now.at(-1)
+          if (s?.signedIn) return { ok: !s.problem, email: s.email, models: s.models ?? [], problem: s.problem }
+          const done = await daexLogin(provider, 660_000)
+          return done ? { ok: !!done.ok, email: done.email, models: done.models ?? [], problem: done.problem } : { ok: false, problem: "the sign-in ended without an answer" }
+        } finally {
+          wake()
+        }
       },
+      cancelSignIn: () => cancelLogin(),
       check: async (i, c) => {
         if (i === 0 && c.kind === "chatgpt") {
           const s = (await daexLines(["login", "chatgpt", "--status", "--json"])).at(-1)
@@ -368,6 +373,57 @@ function pollSessions(wait: number) {
   polling.unref()
 }
 pollSessions(1_000)
+
+let signInProc: ReturnType<typeof Bun.spawn> | null = null
+function cancelLogin() {
+  if (!signInProc) return
+  try {
+    signInProc.kill()
+  } catch {}
+  signInProc = null
+}
+
+/** run `daex login PROVIDER --json` and return as soon as its final `{"ok": ...}` line arrives,
+ *  without blocking on stdout EOF or dropping stderr if Python exits unexpectedly */
+async function daexLogin(provider: string, ms = 660_000): Promise<any> {
+  cancelLogin()
+  const home = await locateAgent()
+  if (!home.python || !home.dir) return { ok: false, problem: home.problem || "the agent's code was not found" }
+  const p = Bun.spawn([home.python, join(home.dir, "daexcli.py"), "login", provider, "--json"], {
+    stdout: "pipe", stderr: "pipe", stdin: "ignore",
+  })
+  signInProc = p
+  const timer = setTimeout(() => {
+    try { p.kill() } catch {}
+  }, ms)
+  const errPromise = new Response(p.stderr).text().catch(() => "")
+  let buf = ""
+  const reader = p.stdout.getReader()
+  const dec = new TextDecoder()
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (value) buf += dec.decode(value, { stream: true })
+      const parts = buf.split("\n")
+      buf = done ? "" : parts.pop() ?? ""
+      for (const line of parts) {
+        const s = line.trim()
+        if (!s) continue
+        try {
+          const j = JSON.parse(s)
+          if (j && typeof j === "object" && "ok" in j) return j
+        } catch {}
+      }
+      if (done) break
+    }
+    const err = (await errPromise).trim().split("\n").filter(Boolean).at(-1)
+    return { ok: false, problem: err || "the sign-in ended without an answer" }
+  } finally {
+    clearTimeout(timer)
+    reader.releaseLock()
+    if (signInProc === p) signInProc = null
+  }
+}
 
 /** run daexcli.py with --json, and its JSON lines (signing in waits for the browser) */
 async function daexText(args: string[], ms = 30_000): Promise<string> {
@@ -546,6 +602,7 @@ function quit() {
   if (stopped) return
   stopped = true
   if (timer) clearTimeout(timer)
+  cancelLogin()
   save()
   agent?.close()
   r.destroy()

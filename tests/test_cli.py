@@ -79,6 +79,31 @@ class ConfigCommandTest(Sandbox, unittest.TestCase):
         code, out = self.daex("config", "show")
         self.assertIn("memory  (the server’s) on ollama", out)
 
+    def test_gemini_login_status_and_logout(self):
+        with mock.patch("providers.OpenAIProvider.models", lambda p: ["gemini-2.5-pro", "gemini-2.5-flash"]):
+            code, out = self.daex("login", "gemini", "--status")
+            self.assertEqual(code, 1)
+            code, out = self.daex("login", "gemini", stdin_key="AIza-test-key")
+            self.assertEqual(code, 0, out)
+            self.assertIn("gemini-2.5-pro", out)
+            self.assertEqual(daexconfig.secrets().get("gemini"), "AIza-test-key")
+            cfg = daexconfig.load()
+            self.assertEqual(cfg["providers"]["gemini"], {
+                "kind": "openai",
+                "url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "key": "secret:gemini",
+            })
+            code, out = self.daex("login", "gemini", "--status", "--json")
+            self.assertEqual(code, 0, out)
+            status = json.loads(out)
+            self.assertTrue(status["signedIn"])
+            self.assertIn("gemini-2.5-pro", status["models"])
+            code, out = self.daex("logout", "gemini")
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("gemini", daexconfig.secrets())
+            code, _ = self.daex("login", "gemini", "--status")
+            self.assertEqual(code, 1)
+
     def test_set_refuses_what_would_break_the_config(self):
         self.assertEqual(self.daex("config", "set", "agent.maxTurns", "4")[0], 0)
         code, out = self.daex("config", "set", "agent.maxTurns", "0")

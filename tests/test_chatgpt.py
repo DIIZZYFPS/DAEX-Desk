@@ -200,8 +200,9 @@ class SignInTest(Sandbox, unittest.TestCase):
         self.assertNotIn("client_secret", exchange)
         r = chatgpt_auth.record()
         self.assertEqual((r["client_id"], r["refresh_token"]), ("oaiapp_test123", "refresh-1"))
-        for f in (chatgpt_auth.auth_file(), chatgpt_auth.host_file()):
-            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+        if sys.platform != "win32":
+            for f in (chatgpt_auth.auth_file(), chatgpt_auth.host_file()):
+                self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
         # a later sign-in reuses the registration and the same host id
         chatgpt_auth.login(open_browser=False, port=0, issuer=self.fake.issuer, timeout=10, on_url=self.browser)
         again = self.fake.authorized[1]
@@ -246,6 +247,32 @@ class SignInTest(Sandbox, unittest.TestCase):
         r = chatgpt_auth.record()
         self.assertEqual(r.get("client_id"), "oaiapp_test123")
         self.assertNotIn("refresh_token", r)
+
+    def test_idle_browser_preconnect_does_not_hang_callback_or_shutdown(self):
+        import socket
+        held: list[socket.socket] = []
+
+        def browser_with_preconnect(url: str) -> None:
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            port = urllib.parse.urlsplit(q["redirect_uri"][0]).port
+            # Open idle preconnect sockets before and alongside the real callback, as Chromium does.
+            held.append(socket.create_connection(("127.0.0.1", port)))
+
+            def go():
+                held.append(socket.create_connection(("127.0.0.1", port)))
+                urllib.request.urlopen(url, timeout=5).read()
+
+            threading.Thread(target=go, daemon=True).start()
+
+        try:
+            started = time.time()
+            s = chatgpt_auth.login(open_browser=False, port=0, issuer=self.fake.issuer, timeout=5,
+                                   on_url=browser_with_preconnect)
+            self.assertTrue(s["signedIn"])
+            self.assertLess(time.time() - started, 4.0)
+        finally:
+            for sock in held:
+                sock.close()
 
     def test_logout_revokes_and_keeps_the_registration(self):
         self.sign_in()

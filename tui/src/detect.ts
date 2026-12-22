@@ -34,7 +34,13 @@ export async function listModels(endpoint: string, ms = 900, auth?: { kind: "ope
     throw new Error(`${endpoint}: ${why}`)
   }
   const j: any = await r.json()
-  if (auth?.key) return (j.data ?? j.models ?? []).map((m: any) => String(m.id ?? m.name ?? "")) // hosted ids are exact
+  if (auth?.key) {
+    const stripModelsPrefix = base.includes("generativelanguage.googleapis.com")
+    return (j.data ?? j.models ?? []).map((m: any) => {
+      const id = String(m.id ?? m.name ?? "")
+      return stripModelsPrefix ? id.replace(/^models\//, "") : id
+    }) // hosted ids are exact (Gemini's OpenAI endpoint prefixes them with models/)
+  }
   return (j.data ?? j.models ?? []).map((m: any) =>
     String(m.id ?? m.name ?? m.model ?? "model")
       .split("/")
