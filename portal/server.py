@@ -39,6 +39,7 @@ import projects
 import worktree
 
 from . import places
+from .announce import PortalAnnouncer
 from .auth import DISCORD, Caller, Gate, Refused, tailnet_addresses
 from .config import DEFAULT_PORT, REPO, Device, Settings, load_devices, local_token, save_devices, state_dir
 from .log import Log
@@ -725,12 +726,15 @@ async def run(port: int = DEFAULT_PORT, local_only: bool = False, db: Path | Non
             limit=2**16)
         portal.model_port = lent.sockets[0].getsockname()[1]
         log.info("lending the model on port %s", portal.model_port)
+        announcer = None if local_only else await PortalAnnouncer.start(bound[0])
         if ready:
             ready(bound[0], stop)
         bot = asyncio.create_task(keep_bot()) if with_bot else None
         await done
         if bot:
             bot.cancel()
+        if announcer:
+            await announcer.close()
         lent.close()
     watcher.cancel()
     config_watcher.cancel()

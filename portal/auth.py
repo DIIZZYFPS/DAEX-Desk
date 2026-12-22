@@ -138,3 +138,22 @@ async def tailnet_addresses() -> list[str]:
         except ValueError:
             pass
     return addresses
+
+
+async def tailnet_dns_name() -> tuple[str | None, str | None]:
+    """This machine's Tailscale MagicDNS name and short hostname, or (None, None) if unavailable."""
+    import subprocess
+    import sys
+    no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "tailscale", "status", "--json",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **no_window)
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        data = json.loads(out or b"{}")
+    except (OSError, ValueError, asyncio.TimeoutError):
+        return None, None
+    self_node = data.get("Self") or {}
+    dns = (self_node.get("DNSName") or "").strip().rstrip(".")
+    short = (self_node.get("HostName") or "").strip() or (dns.split(".")[0] if dns else None)
+    return (dns or None), (short or None)
