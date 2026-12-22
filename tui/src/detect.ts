@@ -76,16 +76,29 @@ export async function detect(): Promise<Machine> {
 
   // projects: git folders you touched most recently, and where you started this from
   const dirs: [string, string][] = []
-  for (const root of [join(home, "Projects"), join(home, "src"), join(home, "code"), home]) {
-    if (!existsSync(root)) continue
+  const scan = (root: string, depth: number) => {
+    if (!existsSync(root)) return
     try {
       for (const e of readdirSync(root, { withFileTypes: true })) {
         if (!e.isDirectory() || e.name.startsWith(".")) continue
         const p = join(root, e.name)
-        if (existsSync(join(p, ".git")) && !dirs.some((d) => d[0] === p)) dirs.push([p, "git"])
+        if (existsSync(join(p, ".git"))) {
+          if (!dirs.some((d) => d[0] === p)) dirs.push([p, "git"])
+        } else if (depth > 1) {
+          scan(p, depth - 1)
+        }
       }
     } catch {}
   }
+  for (const [root, depth] of [
+    [join(home, "Projects"), 1],
+    [join(home, "src"), 1],
+    [join(home, "code"), 1],
+    [join(home, "source", "repos"), 1],
+    [join(home, "Documents"), 2],
+    [join(home, "Desktop"), 1],
+    [home, 1],
+  ] as [string, number][]) scan(root, depth)
   const here = process.cwd()
   const sorted = dirs.map((d) => [d, mtime(d[0])] as const).sort((a, b) => b[1] - a[1]).map((d) => d[0]).slice(0, 8)
   if (here !== home && !sorted.some((d) => d[0] === here)) sorted.unshift([here, existsSync(join(here, ".git")) ? "git, you are here" : "you are here"])

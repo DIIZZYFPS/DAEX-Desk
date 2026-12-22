@@ -126,14 +126,16 @@ class ConfigTest(Env, unittest.TestCase):
         cfg, _ = daexconfig.migrate(V1)
         daexconfig.save(cfg)
         path = daexconfig.config_file()
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(json.loads(path.read_text()), cfg)
         self.assertFalse(path.with_name("config.json.tmp").exists())
 
     def test_secrets_are_kept_apart_and_resolved(self):
         daexconfig.set_secret("anthropic", "sk-ant-123456")
         path = daexconfig.secrets_file()
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        if sys.platform != "win32":
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(daexconfig.resolve("secret:anthropic"), "sk-ant-123456")
         self.assertIsNone(daexconfig.resolve("secret:other"))
         os.environ["DAEX_TEST_KEY"] = "from-env"

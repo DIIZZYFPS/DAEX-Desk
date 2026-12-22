@@ -60,18 +60,29 @@ if ($missing) {
 & $python (Join-Path $here "daexcli.py") install
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$bindir = Join-Path $HOME ".local\bin"
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$entries = @($userPath -split ";" | Where-Object { $_ -and $_.Trim() -ne "" })
+if (-not ($entries | Where-Object { $_.TrimEnd("\") -ieq $bindir.TrimEnd("\") })) {
+    $newPath = if ($entries.Count) { ($entries + $bindir) -join ";" } else { $bindir }
+    [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    Write-Host "  added $bindir to your user PATH"
+}
+if (-not (($env:Path -split ";") | Where-Object { $_.TrimEnd("\") -ieq $bindir.TrimEnd("\") })) {
+    $env:Path = "$bindir;$env:Path"
+}
+
 # the rest: packages, checks, build, the Portal
 & $python (Join-Path $here "daexcli.py") update @args
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host ""
-$bindir = Join-Path $HOME ".local\bin"
 $wrapper = Join-Path $bindir "daex.cmd"
 $found = Get-Command daex -ErrorAction SilentlyContinue
 if ($found -and $found.Source -ieq $wrapper) {
     Write-Host "Done. Run: daex"
 } else {
-    Write-Host "Done. Open a new shell (or add $bindir to your user PATH), then run: daex"
+    Write-Host "Done. Open a new shell, then run: daex"
     Write-Host "Until then: $wrapper"
 }
 Write-Host "To hand work to Claude Code, Codex and the like: daex agent list (or pick one in setup)"

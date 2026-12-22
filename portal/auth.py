@@ -101,10 +101,13 @@ def match(identity: dict, devices: list[Device]) -> Device | None:
 
 async def tailscale_whois(address: str) -> dict:
     """{"node": machine name, "login": the Tailscale user}, or {} if Tailscale does not know it."""
+    import subprocess
+    import sys
+    no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
     try:
         proc = await asyncio.create_subprocess_exec(
             "tailscale", "whois", "--json", address,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **no_window)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
         data = json.loads(out or b"{}")
     except (OSError, ValueError, asyncio.TimeoutError):
@@ -118,9 +121,12 @@ async def tailscale_whois(address: str) -> dict:
 
 async def tailnet_addresses() -> list[str]:
     """This machine's Tailscale addresses, to listen on; none if Tailscale is not running."""
+    import subprocess
+    import sys
+    no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
     try:
         proc = await asyncio.create_subprocess_exec(
-            "tailscale", "ip", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            "tailscale", "ip", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **no_window)
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
     except (OSError, asyncio.TimeoutError):
         return []

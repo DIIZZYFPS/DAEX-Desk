@@ -98,7 +98,7 @@ def read(path: Path | None = None) -> tuple[dict, list[str]]:
     A missing file is the defaults; a broken one is the defaults and a problem."""
     path = path or config_file()
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return complete({}), []
     except (OSError, ValueError) as exc:
@@ -323,7 +323,7 @@ def save(cfg: dict, path: Path | None = None) -> None:
 def _private(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     tmp.chmod(0o600)
     tmp.replace(path)
 
@@ -331,7 +331,7 @@ def _private(path: Path, text: str) -> None:
 # ---- secrets ----
 def secrets(path: Path | None = None) -> dict[str, str]:
     try:
-        saved = json.loads((path or secrets_file()).read_text())
+        saved = json.loads((path or secrets_file()).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     keys = saved.get("keys") if isinstance(saved, dict) else None

@@ -33,6 +33,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -192,9 +193,10 @@ def _numbers(text: str) -> tuple[int, ...]:
 
 
 def _version(program: str) -> tuple[int, ...]:
+    no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
     try:
         return _numbers(subprocess.run([program, "--version"], capture_output=True, text=True, timeout=10,
-                                       stdin=subprocess.DEVNULL).stdout)
+                                       stdin=subprocess.DEVNULL, **no_window).stdout)
     except (OSError, subprocess.SubprocessError):
         return ()
 
@@ -215,8 +217,9 @@ def add(spec: AgentSpec) -> str:
     fresh.mkdir(parents=True)
     try:
         (fresh / "package.json").write_text('{"private": true}')
+        no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         done = subprocess.run([npm, "install", "--prefix", str(fresh), "--save-exact", "--no-audit", "--no-fund", "--loglevel=error", spec.package],
-                              cwd=fresh, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=1800)
+                              cwd=fresh, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=1800, **no_window)
         if done.returncode:
             raise InstallError("npm could not install it: " + " ".join((done.stderr or done.stdout).split())[-400:])
         (fresh / "daex.json").write_text(json.dumps({"node": str(Path(node).parent)}))

@@ -88,10 +88,19 @@ describe("connector and Portal", () => {
     const { saveConfig } = await import("../src/config")
     saveConfig(testConfig(), join(dir, "config/daex/config.json"))
   })
-  afterAll(() => {
-    if (agentMod?.startedPortal) process.kill(agentMod.startedPortal, "SIGTERM")
+  afterAll(async () => {
+    if (agentMod?.startedPortal) {
+      try { process.kill(agentMod.startedPortal, "SIGTERM") } catch {}
+    }
     server.stop(true)
-    rmSync(dir, { recursive: true, force: true })
+    for (let i = 0; i < 10; i++) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+        break
+      } catch {
+        await Bun.sleep(100)
+      }
+    }
   })
 
   function testConfig(): Config {

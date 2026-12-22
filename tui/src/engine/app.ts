@@ -97,7 +97,7 @@ export interface Env {
   quit(): void
   /** settings were kept: write them and apply */
   save(cfg: Config): void
-  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey" | "signIn" | "config" | "reload" | "agents"> & { detect(): void }
+  setup: Pick<SetupHost, "machine" | "check" | "folder" | "tilde" | "hasKey" | "signIn" | "cancelSignIn" | "listModels" | "config" | "reload" | "agents"> & { detect(): void }
   /** a Mac's keys, and whether Option's symbols are known; default: neither (keys.ts) */
   keys?: { mac: boolean; symbols: boolean }
   /** what the menus of the slash commands reach outside for */
@@ -206,7 +206,7 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
   const startsIn = () => env.folder?.() ?? cfg?.root ?? ""
   // what the conversation can look at: the open project, or the setup's folder until the agent says
   const folder = () =>
-    agent.project !== undefined ? agent.project ?? "" : startsIn().split("/").filter(Boolean).at(-1) ?? ""
+    agent.project !== undefined ? agent.project ?? "" : startsIn().split(/[\\/]/).filter(Boolean).at(-1) ?? ""
 
   function textFrame(): Cells {
     if (chat.wants) (him = false), (chat.wants = false)
@@ -1193,10 +1193,15 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
     if (cmd === "/agent" && !/\s/.test(arg)) return agent.agents.filter((a) => a.installed && a.name.startsWith(q)).map((a) => ({ name: `/agent ${a.name} `, does: a.title }))
     if (cmd === "/theme") return SCHEME_NAMES.filter((n) => n.startsWith(q)).map((n) => ({ name: `/theme ${n}`, does: "" }))
     if (cmd === "/project") {
-      if (/^['"]?(~|\.|\/)/.test(arg) || /[\\/]/.test(arg)) {
+      if (/^['"]?(~|\.|\/|[a-zA-Z]:)/.test(arg) || /[\\/]/.test(arg)) {
         const of = `${agent.root ?? startsIn()}\n${arg}`
         if (folders.of !== of || art.t - folders.at > 2) folders = { of, at: art.t, found: env.menus?.completeFolder?.(arg, agent.root ?? startsIn()) ?? [] }
-        return folders.found.map((p) => ({ name: `/project ${env.setup.tilde(p)}`, does: agent.projects.find((o) => o.root === p)?.name ?? (env.setup.tilde(p) === "~" ? "your whole home folder" : ""), tab: `/project ${env.setup.tilde(p).replace(/\/$/, "")}/` }))
+        return folders.found.map((p) => {
+          const shownPath = env.setup.tilde(p)
+          const trail = p.includes("\\") ? "\\" : "/"
+          const label = agent.projects.find((o) => o.root === p)?.name ?? (shownPath === "~" ? "your whole home folder" : "Tab drills in · Enter opens")
+          return { name: `/project ${shownPath}`, does: label, tab: `/project ${shownPath.replace(/[\\/]$/, "")}${trail}` }
+        })
       }
       return [...agent.projects.map((p) => ({ name: `/project ${p.name}`, does: env.setup.tilde(p.root) })), { name: "/project none", does: "put the open project away" }].filter((c) => c.name.slice(9).toLowerCase().startsWith(q))
     }
@@ -1239,7 +1244,11 @@ export function createApp(env: Env, cfg: Config | null, log: Entry[] = []) {
       G.fill(x, x + W, y, bg)
       if (c.title) return void G.str(x + 2, y, c.head!, SOFT, bg)
       const now = (c.now ?? "").slice(0, 22), room = W - col - 2 - (now ? now.length + 2 : 0)
-      G.str(x + 2, y, c.name.slice(0, W - 4), on ? WHITE : accent, bg)
+      const maxName = W - 4
+      const label = c.name.length > maxName && c.name.startsWith("/project ")
+        ? "/project …" + c.name.slice(-(maxName - 10))
+        : c.name.slice(0, maxName)
+      G.str(x + 2, y, label, on ? WHITE : accent, bg)
       if (room > 6) G.str(x + col, y, shown(c.does).slice(0, room), on ? WHITE : DIM, bg)
       if (now) G.str(x + W - 2 - now.length, y, now, on ? WHITE : SOFT, bg)
       hits.push([x, y, W, () => runSuggested(c)])

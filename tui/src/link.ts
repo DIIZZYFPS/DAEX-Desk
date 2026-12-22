@@ -18,12 +18,13 @@ export interface Link {
   quant: number
 }
 
-export function link(env = process.env): Link {
+export function link(env = process.env, platform = process.platform): Link {
   const remote = env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY ? "ssh" : ""
   const mux = env.TMUX ? "tmux" : env.ZELLIJ ? "zellij" : env.STY ? "screen" : ""
-  const term = env.KITTY_WINDOW_ID ? "kitty" : env.TERM_PROGRAM || env.TERM || "unknown"
-  const truecolor = /truecolor|24bit/.test(env.COLORTERM ?? "") || term === "kitty" || !!env.OPENTUI_FORCE_TRUECOLOR
-  const utf8 = /utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "")
+  const wt = !!env.WT_SESSION
+  const term = env.KITTY_WINDOW_ID ? "kitty" : env.TERM_PROGRAM || (wt ? "windows-terminal" : env.TERM || (platform === "win32" ? "windows" : "unknown"))
+  const truecolor = /truecolor|24bit/.test(env.COLORTERM ?? "") || term === "kitty" || wt || env.TERM_PROGRAM === "vscode" || env.TERM_PROGRAM === "WezTerm" || !!env.OPENTUI_FORCE_TRUECOLOR
+  const utf8 = /utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "") || wt || (platform === "win32" && !remote)
   const kbps = Number(env.DAEX_TUI_KBPS) // an explicit budget wins, in kilobytes a second
   // an explicit pace wins too: "live,rest,blur" frames a second, e.g. DAEX_TUI_FPS=60,30,2
   const [live, rest, blur] = (env.DAEX_TUI_FPS ?? "").split(",").map(Number)

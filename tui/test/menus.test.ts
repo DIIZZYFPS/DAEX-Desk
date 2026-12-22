@@ -303,7 +303,8 @@ describe("/project with a folder", () => {
 
   test("typed, pasted or relative, it is found", () => {
     const two = join(home, "Projects/alpha two")
-    for (const t of ["~/Projects/alpha two", `'${two}'`, two.replace(" ", "\\ "), "Projects/alpha two", "./Projects/alpha two/"]) expect(find(t)).toEqual({ path: two })
+    const candidates = ["~/Projects/alpha two", `'${two}'`, ...(process.platform === "win32" ? [] : [two.replace(" ", "\\ ")]), "Projects/alpha two", "./Projects/alpha two/"]
+    for (const t of candidates) expect(find(t)).toEqual({ path: two })
     expect(expand("~", "/", home)).toBe(home)
     expect(find("~")).toEqual({ path: home, home: true })
     for (const t of ["/", ".."]) expect(find(t)).toHaveProperty("problem")
@@ -328,7 +329,7 @@ describe("/project with a folder", () => {
     expect(h.calls).toEqual([`open ${home}`, `open ${home}`]) // it is one of the projects now
   })
   test("it completes", () => {
-    const of = (t: string) => complete(t, home, 8, home).map((p) => p.slice(home.length + 1))
+    const of = (t: string) => complete(t, home, 8, home).map((p) => p.slice(home.length + 1).replaceAll("\\", "/"))
     expect(of("~/P")).toEqual(["Pictures", "Projects"])
     expect(of("~/Projects/")).toEqual(["Projects", "Projects/Alpha", "Projects/alpha two"])
     expect(of("~/Projects/al")).toEqual(["Projects/Alpha", "Projects/alpha two"])

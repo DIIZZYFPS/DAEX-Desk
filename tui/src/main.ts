@@ -11,10 +11,10 @@ import { LinkProbe } from "./probe"
 import { appendFileSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { userInfo } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import MAPS from "../assets/maps.png" with { type: "file" }
 import { AgentConnector, getUsage, listDevices, listSessions, locateAgent, portalHealth, portalPort, tryAgent } from "./agent"
-import { complete, findFolder } from "./folders"
+import { complete, expand, findFolder } from "./folders"
 import { CONFIG_FILE, WINDOW_FILE, folderHere, hasSecret, listedProjects, loadConfig, persist, readJson, resolveKey, saveColours, tilde, writeJson } from "./config"
 import { detect, listModels } from "./detect"
 import { createApp, type Config, type Machine, type Remembered } from "./engine/app"
@@ -22,9 +22,20 @@ import { bytesFor, link } from "./link"
 import { readPng } from "./png"
 import { fromTerminal, macKeys } from "./keys"
 
+const USAGE = [
+  "DAEX in a terminal, on OpenTUI: a chat with the agent, with Icarus falling beside it.",
+  "",
+  "  daex [folder]                a new session, about that folder (or none open yet)",
+  "    --continue                 go back to the latest session instead (/resume picks any)",
+  "    --setup                    run setup again          --fresh   ignore the remembered window",
+  "    --still                    no motion                --stats   timing and output in a corner",
+  "",
+  "Ctrl+C stops an answer, or leaves when there is none. Ctrl+Q always leaves.",
+].join("\n")
+
 const argv = process.argv.slice(2), arg = (s: string) => argv.includes(s)
 if (arg("--help") || arg("-h")) {
-  console.log(readFileSync(import.meta.path, "utf8").split("\n").slice(0, 9).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
+  console.log(USAGE)
   process.exit(0)
 }
 if (!process.stdout.isTTY || !process.stdin.isTTY) {
@@ -257,7 +268,7 @@ const app = createApp(
         })
       },
       folder: (v) => {
-        const p = resolve(v.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"))
+        const p = expand(v, process.cwd())
         try {
           return statSync(p).isDirectory() ? p : null
         } catch {
@@ -307,6 +318,17 @@ const app = createApp(
         }
       },
       cancelSignIn: () => cancelLogin(),
+      listModels: async (endpoint, kind, keyOrRef) => {
+        const key = keyOrRef && (keyOrRef.startsWith("secret:") || keyOrRef.startsWith("env:")) ? resolveKey(keyOrRef) : keyOrRef
+        if (!key) return []
+        try {
+          return await listModels(endpoint, 8000, { kind, key })
+        } catch {
+          return []
+        } finally {
+          wake()
+        }
+      },
       check: async (i, c) => {
         if (i === 0 && c.kind === "chatgpt") {
           const s = (await daexLines(["login", "chatgpt", "--status", "--json"])).at(-1)
@@ -339,12 +361,11 @@ const app = createApp(
           }
         }
         const res = await tryAgent(c)
-        const name = c.root.split("/").filter(Boolean).at(-1)
         if (!res.ok) return { ok: false, text: "The agent did not start.", detail: res.detail }
         cfg = { ...c }
-        opened = c.root
+        if (c.root) opened = c.root
         startAgent(cfg)
-        return { ok: true, text: `the agent starts, and can read ${name}` }
+        return { ok: true, text: c.root ? `the agent starts, and can read ${basename(c.root)}` : "the agent starts" }
       },
     },
   },

@@ -97,6 +97,8 @@ class Session:
         async with self._lock:
             if self.running or self.deleted:
                 return
+            import subprocess
+            no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
             self._proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-u", *self._command(),
                 "--session", self.row.id, "--conversation", self.row.conversation,
@@ -104,7 +106,8 @@ class Session:
                 "--grants", ",".join(self.team.allowed(self)) if self.team else "",
                 "--turns-from", str(self.last_turn),
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+                stderr=asyncio.subprocess.PIPE, **no_window,
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"},
                 limit=2**20,
             )
             self._ready = asyncio.get_running_loop().create_future()

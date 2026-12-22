@@ -43,7 +43,7 @@ def load(path: Path | None = None) -> list[Project]:
     Folders that are gone are left out; the setup's folder comes first if it is not listed."""
     path = path or projects_file()
     try:
-        saved = json.loads(path.read_text()).get("projects") or []
+        saved = json.loads(path.read_text(encoding="utf-8")).get("projects") or []
     except (OSError, ValueError, AttributeError):
         saved = []
     out: list[Project] = []
@@ -52,7 +52,7 @@ def load(path: Path | None = None) -> list[Project]:
             root = str(Path(str(p["root"])).expanduser().resolve())
             out.append(Project(str(p.get("name") or name_for(root)), root))
     try:
-        setup_root = json.loads((path.parent / "config.json").read_text()).get("root")
+        setup_root = json.loads((path.parent / "config.json").read_text(encoding="utf-8")).get("root")
     except (OSError, ValueError, AttributeError):
         setup_root = None
     if setup_root and not any(_same(p.root, setup_root) for p in out):
@@ -109,7 +109,7 @@ def remove(name: str, path: Path | None = None) -> bool:
 
 def _saved(path: Path) -> list[dict]:
     try:
-        saved = json.loads(path.read_text()).get("projects") or []
+        saved = json.loads(path.read_text(encoding="utf-8")).get("projects") or []
     except (OSError, ValueError, AttributeError):
         return []
     return [p for p in saved if isinstance(p, dict) and p.get("root")]
@@ -118,7 +118,7 @@ def _saved(path: Path) -> list[dict]:
 def _write(path: Path, projects: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"projects": projects}, indent=1) + "\n")
+    tmp.write_text(json.dumps({"projects": projects}, indent=1) + "\n", encoding="utf-8")
     tmp.chmod(0o600)
     tmp.replace(path)
 

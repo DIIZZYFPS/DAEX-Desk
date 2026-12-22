@@ -40,7 +40,7 @@ export async function locateAgent(): Promise<AgentHome> {
       return false
     }
   }) ?? null
-  if (!python) return { python: candidates[0], dir, problem: "python 3.10 or newer is needed" }
+  if (!python) return { python: candidates[0] ?? null, dir, problem: "python 3.10 or newer is needed" }
   if (!dir) return { python, dir, problem: `agent code not found: set DAEX_HOME to the folder with ${MODULES.join(", ")}` }
   return { python, dir, problem: "" }
 }

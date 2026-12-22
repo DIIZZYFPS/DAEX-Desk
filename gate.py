@@ -65,7 +65,11 @@ SENSITIVE_PATHS = [
 DANGEROUS = re.compile(
     r"(\brm\s+-[a-z]*[rf]|\bsudo\b|\bsu\b|\bdd\b|\bmkfs|\bchmod\s+-R|\bchown\b|"
     r"\bgit\s+(push|reset\s+--hard|clean|filter-branch)|\b(curl|wget)\b[^|]*\|\s*(ba|z)?sh|"
-    r">\s*/dev/(?!null\b)|\bshutdown\b|\breboot\b|\bsystemctl\b|\bkill(all)?\b|:\(\)\s*\{)"
+    r"\b(irm|iwr|Invoke-RestMethod|Invoke-WebRequest)\b[^|]*\|\s*(iex|Invoke-Expression)\b|"
+    r"\b(del|erase)\s+(/[sqf]\s+)*|\b(rd|rmdir)\s+/[sq]|\bRemove-Item\b.*-(Recurse|Force)\b|"
+    r"\bformat\s+[a-z]:|\breg\s+(delete|add)\b|\btaskkill\b|\bStop-Process\b|"
+    r">\s*/dev/(?!null\b)|\bshutdown\b|\breboot\b|\bsystemctl\b|\bkill(all)?\b|:\(\)\s*\{)",
+    re.I,
 )
 
 MODES = ("read", "ask", "auto")
@@ -84,21 +88,23 @@ KINDS = {
 # In auto mode, commands that ask although they are not DANGEROUS: the kind ("": none, so it always
 # asks), and why.
 _START = r"(?:^|[\s;&|({\\'\"/])"  # a word that starts a command or follows one
-RISKY = [(re.compile(pattern), kind, why) for pattern, kind, why in [
-    (_START + r"(rm|rmdir|unlink|shred|truncate)\b|\s-delete\b|"
+RISKY = [(re.compile(pattern, re.I), kind, why) for pattern, kind, why in [
+    (_START + r"(rm|rmdir|unlink|shred|truncate|del|erase|rd|Remove-Item|ri|Clear-Content)\b|\s-delete\b|"
      r"\bgit\b.*\b(rm|restore|checkout|switch|stash|rebase|reset|branch\s+-[dD]|config)\b",
      "", "it deletes or discards something"),
     (_START + r"(ssh|scp|sftp|rsync|nc|ncat|telnet|ftp|gh|docker|podman|kubectl)\b",
      "", "it can act on another machine or service"),
-    (_START + r"(curl|wget)\b|\bgit\b.*\b(fetch|pull|clone|remote)\b", "network", "it reaches beyond this machine"),
-    (_START + r"(pip3?|pipx|uv|npm|npx|pnpm|yarn|bun|bunx|cargo|gem|go|apt|apt-get|pacman|yay|paru|dnf|brew)\b"
+    (_START + r"(curl|wget|irm|iwr|Invoke-WebRequest|Invoke-RestMethod)\b|\bgit\b.*\b(fetch|pull|clone|remote)\b",
+     "network", "it reaches beyond this machine"),
+    (_START + r"(pip3?|pipx|uv|npm|npx|pnpm|yarn|bun|bunx|cargo|gem|go|apt|apt-get|pacman|yay|paru|dnf|brew|winget|choco|scoop)\b"
      r".*\s(install|i|add|get|remove|uninstall|publish|dlx|-[SRU]\w*)\b|" + _START + r"(npx|bunx)\b|"
      r"\bmake\b.*\binstall\b",
      "", "it installs or removes software"),
-    (_START + r"(eval|exec|source|xargs|env|printenv|(ba|z|fi|da|k)?sh)\b|\$\(|`|[<>]\(|\s-exec(dir)?\b|"
+    (_START + r"(eval|exec|source|xargs|env|printenv|(ba|z|fi|da|k)?sh|Invoke-Expression|iex)\b|\$\(|`|[<>]\(|\s-exec(dir)?\b|"
+     r"\b(powershell|pwsh)\b.*\s-(c|command|e|enc|encodedcommand)\b|\bcmd(\.exe)?\s+/c\b|"
      r"\b(python|perl|ruby|node|bun|deno|php)[\d.]*\s+(-\S+\s+)*-{1,2}(c|e|r|p|eval|print)\b|<<",
      "scripts", "it runs something that cannot be checked"),
-    (_START + r"(crontab|at|nohup|setsid|disown|systemd-run)\b", "", "it leaves something running"),
+    (_START + r"(crontab|at|nohup|setsid|disown|systemd-run|Start-Process|schtasks)\b", "", "it leaves something running"),
 ]]
 # `curl ADDRESS | head` only reads a page, if curl is given nothing else and these are all that follows.
 CURL_FLAG = re.compile(r"-[sSLfI]+|--(silent|show-error|location|fail|head|compressed)")
@@ -165,7 +171,7 @@ def describe(tool: str, args: dict, root: Path) -> Request:
         rel = str(target.relative_to(root.resolve()))
     except ValueError:
         rel = path  # the tool refuses it anyway; the request still says what was asked
-    old = target.read_text(errors="replace") if target.is_file() else None
+    old = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
     if tool == "write_file":
         new = str(args.get("content", ""))
         if old is None:
@@ -415,7 +421,7 @@ class Policy:
         if not self.path or not self.path.exists():
             return
         try:
-            saved = json.loads(self.path.read_text())
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return  # a broken file leaves the strict default
         self.default = "deny" if saved.get("default") == "deny" else "ask"
@@ -466,7 +472,7 @@ class Policy:
                 "allow": self.allow, "deny": self.deny}
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         tmp.chmod(0o600)
         tmp.replace(self.path)
         return rule

@@ -179,7 +179,7 @@ def _save_checked(cfg: dict) -> int:
 def migrate_config(verbose: bool = False) -> int:
     path = daexconfig.config_file()
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         if verbose:
             ok("no config yet: setup in the TUI writes one")
@@ -202,12 +202,17 @@ def migrate_config(verbose: bool = False) -> int:
 
 
 def edit_config() -> int:
+    import shlex
     path = daexconfig.config_file()
     if not path.exists():
         daexconfig.save(daexconfig.load())
-    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or ("notepad" if WIN else "nano")
+    parts = [p.strip('"') for p in shlex.split(editor, posix=not WIN)] or (["notepad"] if WIN else ["nano"])
     while True:
-        subprocess.call([*editor.split(), str(path)])
+        try:
+            subprocess.call([*parts, str(path)])
+        except FileNotFoundError:
+            return die(f"editor {parts[0]!r} not found (set EDITOR or VISUAL)")
         cfg, problems = daexconfig.read()
         if not problems:
             ok("the config is valid; the Portal applies it within seconds")
@@ -454,6 +459,9 @@ def _test_one(prov, name: str, spec: dict, live: bool) -> int:
 
 def _tilde(p: Path | str) -> str:
     s, home = str(p), str(Path.home())
+    if WIN:
+        ns, nh = os.path.normcase(s), os.path.normcase(home)
+        return "~" + s[len(home):] if ns == nh or ns.startswith(nh + "\\") or ns.startswith(nh + "/") else s
     return "~" + s[len(home):] if s == home or s.startswith(home + "/") else s
 
 
@@ -585,9 +593,14 @@ def checkout_code() -> str:
     return h.hexdigest()[:16]
 
 
+def _no_window() -> dict:
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if WIN else {}
+
+
 def git(*args: str) -> str:
     try:
-        return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True, timeout=30).stdout.strip()
+        return subprocess.run(["git", "-C", str(REPO), *args], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=30, **_no_window()).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -680,18 +693,24 @@ def listener_pid(port: int) -> int | None:
 
 def stop_pid(pid: int) -> None:
     import signal
+    if WIN:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        if not _wait_for(lambda: not _alive(pid), 5):
+            _run(["taskkill", "/T", "/F", "/PID", str(pid)])
+            _wait_for(lambda: not _alive(pid), 5)
+        return
     try:
         os.kill(pid, signal.SIGTERM)
-    except OSError:
+    except ProcessLookupError:
         return
     if not _wait_for(lambda: not _alive(pid), 10):
-        if WIN:
-            _run(["taskkill", "/F", "/PID", str(pid)])
-        else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def _alive(pid: int) -> bool:
@@ -726,13 +745,13 @@ def start_portal(port: int) -> bool:
     else:
         from portal.config import state_dir
         state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
-        detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS | subprocess.CREATE_NO_WINDOW}
+        detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
                   if WIN else {"start_new_session": True})
-        with open(state_dir() / "portal.log", "a") as log:  # the Portal keeps its own copy
+        with open(state_dir() / "portal.log", "a", encoding="utf-8") as log:  # the Portal keeps its own copy
             _started.append(subprocess.Popen(
                 [sys.executable, "-m", "portal", "serve", "--port", str(port)], cwd=REPO,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, **detach,
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}))
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"}))
     return _wait_for(lambda: health(port) is not None, 20)
 
 
@@ -764,9 +783,9 @@ def restart_portal(port: int, wait: int = 120, force: bool = False) -> int:
     old_pid = (before.get("pid") or listener_pid(port)) if before else None
     if old_pid and (not unit["installed"] or old_pid != unit["pid"]):
         stop_pid(int(old_pid))  # a Portal the unit did not start: it would hold the port
-        if not _wait_for(lambda: health(port) is None, 10):
+        if not _wait_for(lambda: (h := health(port)) is None or h.get("pid") != old_pid, 10):
             return die(f"the old Portal (pid {old_pid}) did not stop")
-    if not start_portal(port):
+    if (health(port) is None or unit["installed"]) and not start_portal(port):
         from portal.config import state_dir
         hint = "" if WIN else f" or journalctl --user -u {UNIT_NAME}"
         return die(f"the Portal did not come back on port {port}; see {_tilde(state_dir() / 'portal.log')}{hint}")
@@ -797,8 +816,9 @@ def _step(name: str) -> None:
 
 def _run(cmd: list[str], cwd: Path | None = None, quiet: bool = False, timeout: int = 900) -> tuple[int, str]:
     try:  # cwd: the checkout as it is now (REPO is read when called, not when defined)
-        out = subprocess.run(cmd, cwd=cwd or REPO, capture_output=True, text=True, timeout=timeout,
-                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        out = subprocess.run(cmd, cwd=cwd or REPO, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=timeout, **_no_window(),
+                             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"})
     except subprocess.TimeoutExpired:
         return 1, f"{' '.join(cmd)} took longer than {timeout}s"
     except OSError as exc:
@@ -854,7 +874,7 @@ def update_cmd(args) -> int:
     tui = REPO / "tui"
     stamps = {}
     try:
-        stamps = json.loads(_stamp_file().read_text())
+        stamps = json.loads(_stamp_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
     lock = hashlib.sha256(b"".join((tui / f).read_bytes() for f in ("package.json", "bun.lock") if (tui / f).exists())).hexdigest()
@@ -919,7 +939,7 @@ def update_cmd(args) -> int:
                        "and the Portal runs that")
     _stamp_file().parent.mkdir(parents=True, exist_ok=True)
     _stamp_file().write_text(json.dumps({"lock": lock, "commit": git("rev-parse", "HEAD"), "previous": before,
-                                         "code": checkout_code(), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n")
+                                         "code": checkout_code(), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}) + "\n", encoding="utf-8")
     print(f"\n{'done' if not code else 'finished with problems'} in {time.time() - started:.0f}s")
     if not code and not args.tests:
         print(_c("2", "the test suites are not run here: daex doctor --tests runs them"))
@@ -1194,7 +1214,7 @@ class Doctor:
             self.bad_(f"no config at {_tilde(path)}", "run daex (the TUI) to set up, or daex config provider add")
             return None
         try:
-            raw = json.loads(path.read_text())
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             self.bad_(f"{_tilde(path)} cannot be read: {exc}", "daex config edit")
             return None

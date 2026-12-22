@@ -375,8 +375,10 @@ class Doing:
     @staticmethod
     async def _daex(*args: str) -> dict:
         """`daex ... --json`, as the TUI asks it."""
+        import subprocess
+        no_window = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         proc = await asyncio.create_subprocess_exec(sys.executable, str(REPO / "daexcli.py"), *args, cwd=REPO,
-                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                                                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **no_window)
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), 60)
             return json.loads(out)

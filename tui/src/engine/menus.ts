@@ -118,7 +118,7 @@ export function createMenus(x: Ctx) {
     }
     const p: Menu = {
       title: "MODEL", choices: [], note: "asking your providers…",
-      hint: "Enter switch · Tab main, worker, lead · Esc leave",
+      hint: "Enter switch · Tab main, worker, lead · /settings adds providers · Esc leave",
       pick: (c) => void use(c),
       key: (k) => {
         if (k !== "Tab" || !listed) return false
@@ -260,7 +260,7 @@ export function createMenus(x: Ctx) {
         ...(a.project ? [{ id: "", name: "none", does: "put the open one away" }] : []),
       ],
       hint: "Enter open · Esc leave",
-      pick: (c) => (c.id === "/" ? x.type("/project ~/") : x.openProject(c.id || null)),
+      pick: (c) => (c.id === "/" ? x.type(process.platform === "win32" ? "/project ~\\" : "/project ~/") : x.openProject(c.id || null)),
     })
   }
   /** before a home folder is opened: it holds far more than a project */

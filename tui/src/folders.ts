@@ -30,11 +30,13 @@ const real = (p: string) => {
   }
 }
 
+const norm = (p: string) => (sep === "\\" ? p.toLowerCase() : p)
+
 /** `home`: it is the user's home folder, which is only opened once they say they trust it */
 export function findFolder(typed: string, base: string, home = homedir()): { path: string; home?: true } | { problem: string } {
   const path = expand(typed, base, home)
   if (!isDir(path)) return { problem: `There is no folder ${path}.` }
-  const at = real(path), own = real(home)
+  const at = norm(real(path)), own = norm(real(home))
   if (at === own) return { path, home: true }
   if (own.startsWith(at.endsWith(sep) ? at : at + sep)) return { problem: `${path} is the whole machine's: name a folder in it.` }
   return { path }
